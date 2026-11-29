@@ -133,6 +133,7 @@ var routeCalls = []struct {
 	{"POST /v1/reconciliations/{id}/confirm", "/v1/reconciliations/nope/confirm", `{}`},
 	{"POST /v1/reconciliations/{id}/reopen", "/v1/reconciliations/nope/reopen", `{}`},
 	{"GET /v1/admin/invariants", "/v1/admin/invariants", ""},
+	{"POST /v1/admin/keys/reload", "/v1/admin/keys/reload", ""},
 }
 
 // TestEveryRouteNeedsItsPermission calls every route with a key holding
@@ -371,8 +372,8 @@ func TestAccountScopes(t *testing.T) {
 // idempotency space of the same secret given in LEDGERD_API_KEYS, so moving
 // a key into the key file does not replay or refuse anything differently.
 func TestIdempotencyScopeIsTheSecret(t *testing.T) {
-	a := newKeyset(EnvKeys([]string{apiKey}))
-	b := newKeyset([]KeySpec{{ID: "renamed", Secret: apiKey, Permissions: []Permission{PermWrite}}})
+	a := newKeyset(EnvKeys([]string{apiKey}), 1)
+	b := newKeyset([]KeySpec{{ID: "renamed", Secret: apiKey, Permissions: []Permission{PermWrite}}}, 1)
 	if a.lookup(apiKey).scope != b.lookup(apiKey).scope {
 		t.Fatal("the idempotency scope depends on more than the secret")
 	}
@@ -389,7 +390,7 @@ func BenchmarkKeyLookup(b *testing.B) {
 		for i := range specs {
 			specs[i] = KeySpec{ID: fmt.Sprint("k", i), Secret: fmt.Sprintf("secret-%016d", i), Permissions: []Permission{PermRead}}
 		}
-		ks := newKeyset(specs)
+		ks := newKeyset(specs, 1)
 		tok := specs[n/2].Secret
 		b.Run(fmt.Sprint(n, "-keys"), func(b *testing.B) {
 			for b.Loop() {

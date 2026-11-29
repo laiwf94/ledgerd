@@ -47,12 +47,18 @@ func (f *fixture) openStream(query, lastID string) *sseStream {
 
 func openStreamAt(t testing.TB, base, query, lastID string) (*sseStream, int, string) {
 	t.Helper()
+	return openStreamWith(t, base, query, lastID, apiKey)
+}
+
+// openStreamWith opens a stream authenticated with the secret.
+func openStreamWith(t testing.TB, base, query, lastID, secret string) (*sseStream, int, string) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	req, err := http.NewRequestWithContext(ctx, "GET", base+"/v1/entries/stream?"+query, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Authorization", "Bearer "+secret)
 	req.Header.Set("Accept", "text/event-stream")
 	if lastID != "" {
 		req.Header.Set(lastEventIDHeader, lastID)

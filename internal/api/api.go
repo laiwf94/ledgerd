@@ -57,6 +57,10 @@ type Config struct {
 	// Keys are scoped API keys, usually from a key file (see ParseKeyFile).
 	// APIKeys and Keys together must not be empty.
 	Keys []KeySpec
+	// LoadKeys, when set, reads the scoped keys again for ReloadKeys and
+	// POST /v1/admin/keys/reload, usually from the key file. APIKeys stay
+	// as they are across reloads.
+	LoadKeys func() ([]KeySpec, error)
 	// AdminToken guards /v1/admin. When empty, admin endpoints answer only
 	// requests from a loopback address that carry a valid API key with the
 	// admin permission.
@@ -65,8 +69,9 @@ type Config struct {
 	Metrics    *metrics.Registry
 	Timeout    time.Duration
 	// CursorSecret signs listing cursors. When empty the signing key is
-	// derived from the API key secrets, so cursors survive restarts but stop
-	// working when the key set changes.
+	// derived from the API key secrets at start, so cursors survive restarts
+	// but stop working when the key set changes; a reload keeps the key the
+	// server started with, so cursors outlive a reload.
 	CursorSecret string
 	// StreamHeartbeat is how long an idle entry stream waits before it
 	// sends a heartbeat; DefaultStreamHeartbeat when zero.
@@ -88,6 +93,7 @@ type Config struct {
 type Server struct {
 	l       *ledger.Ledger
 	keys    atomic.Pointer[keyset]
+	reload  keyReloader
 	admin   *[sha256.Size]byte
 	log     *slog.Logger
 	m       *metrics.Registry
@@ -126,7 +132,8 @@ func New(cfg Config) (*Server, error) {
 	}
 	s := &Server{l: cfg.Ledger, log: cfg.Logger, m: cfg.Metrics, timeout: cfg.Timeout, recon: make(chan struct{}, MaxConcurrentReconciles),
 		cursors: newCursorCodec(cfg.CursorSecret, secretsOf(keys))}
-	s.keys.Store(newKeyset(keys))
+	s.keys.Store(newKeyset(keys, 1))
+	s.reload = keyReloader{env: EnvKeys(cfg.APIKeys), load: cfg.LoadKeys, adminToken: cfg.AdminToken}
 	if cfg.AdminToken != "" {
 		sum := sha256.Sum256([]byte(cfg.AdminToken))
 		s.admin = &sum
@@ -148,6 +155,7 @@ func New(cfg Config) (*Server, error) {
 		_, _ = rand.Read(seed)
 		s.signer, _ = export.NewSigner(seed)
 	}
+	s.initReloadMetrics()
 	s.mExports = s.m.Counter("ledgerd_exports_total", "", "Journal exports completed with a manifest.")
 	s.mExportFailed = s.m.Counter("ledgerd_exports_failed_total", "", "Journal exports that ended before their manifest.")
 	s.mExportEntries = s.m.Counter("ledgerd_export_entries_total", "", "Entries written by completed journal exports.")
@@ -196,6 +204,7 @@ func New(cfg Config) (*Server, error) {
 	s.route("POST /v1/reconciliations/{id}/confirm", s.reviewRecon(false), authReconcile)
 	s.route("POST /v1/reconciliations/{id}/reopen", s.reviewRecon(true), authReconcile)
 	s.route("GET /v1/admin/invariants", s.invariants, authOperator)
+	s.route("POST /v1/admin/keys/reload", s.reloadKeys, authOperator)
 	s.route("/", func(http.ResponseWriter, *http.Request) error {
 		return &apiError{http.StatusNotFound, "not_found", "no such endpoint"}
 	}, authNone)
@@ -333,6 +342,7 @@ func (s *Server) route(pattern string, h handler, mode authMode, bodyLimit ...in
 			}
 			if p != nil {
 				keyID = p.id
+				r = r.WithContext(context.WithValue(r.Context(), principalKey, p))
 			}
 		default:
 			p := s.authorized(r)

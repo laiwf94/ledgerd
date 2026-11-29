@@ -10,7 +10,8 @@
 //	LEDGERD_DATA_DIR         directory for the log; empty keeps data in memory only
 //	LEDGERD_API_KEYS         comma-separated bearer keys, each at least 16 characters, with every permission
 //	LEDGERD_KEY_FILE         JSON file of scoped API keys with permissions and account prefixes (see README);
-//	                         LEDGERD_API_KEYS, LEDGERD_KEY_FILE or both must give at least one key
+//	                         LEDGERD_API_KEYS, LEDGERD_KEY_FILE or both must give at least one key;
+//	                         SIGHUP or POST /v1/admin/keys/reload reads the key file again without a restart
 //	LEDGERD_ADMIN_TOKEN      bearer token for /v1/admin; when unset, admin endpoints answer loopback clients only
 //	LEDGERD_CURSOR_SECRET    signs listing cursors, at least 16 characters; when unset the key is derived from the API keys
 //	LEDGERD_IDEMPOTENCY_TTL  how long idempotency keys are kept, e.g. 24h (default 24h, at most 720h)
@@ -70,6 +71,7 @@ type config struct {
 	dataDir    string
 	apiKeys    []string
 	keys       []api.KeySpec
+	keyFile    string
 	adminToken string
 	cursorKey  string
 	exportSeed []byte
@@ -104,7 +106,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 		if err != nil {
 			return c, fmt.Errorf("LEDGERD_KEY_FILE: %w", err)
 		}
-		c.keys = keys
+		c.keys, c.keyFile = keys, path
 	}
 	if len(c.apiKeys) == 0 && len(c.keys) == 0 {
 		return c, errors.New("LEDGERD_API_KEYS or LEDGERD_KEY_FILE is required (comma-separated keys of at least 16 characters, or a JSON key file)")
@@ -264,11 +266,32 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 	}
 	defer hooks.Close() // before the ledger closes: a delivery in flight is sent again on the next start
 
-	srv, err := api.New(api.Config{Ledger: l, APIKeys: cfg.apiKeys, Keys: cfg.keys, AdminToken: cfg.adminToken, CursorSecret: cfg.cursorKey,
-		ExportSigner: signer, Logger: log, Metrics: reg})
+	var loadKeys func() ([]api.KeySpec, error)
+	if cfg.keyFile != "" {
+		loadKeys = func() ([]api.KeySpec, error) { return api.LoadKeyFile(cfg.keyFile) }
+	}
+	srv, err := api.New(api.Config{Ledger: l, APIKeys: cfg.apiKeys, Keys: cfg.keys, LoadKeys: loadKeys, AdminToken: cfg.adminToken,
+		CursorSecret: cfg.cursorKey, ExportSigner: signer, Logger: log, Metrics: reg})
 	if err != nil {
 		return err
 	}
+	// SIGHUP reads the key file again. A bad file is logged and the keys in
+	// use stay; requests are served throughout.
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
+	hupDone := make(chan struct{})
+	defer close(hupDone)
+	go func() {
+		for {
+			select {
+			case <-hup:
+				_, _ = srv.ReloadKeys(api.ReloadBySignal, "signal")
+			case <-hupDone:
+				return
+			}
+		}
+	}()
 	hs := &http.Server{
 		Addr:              cfg.addr,
 		Handler:           srv,

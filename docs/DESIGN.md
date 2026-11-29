@@ -2263,7 +2263,7 @@ accounts, so all of these also cross power cuts and snapshots.
 | Log record | 16 MiB | Sized for the largest batch; validation guarantees every accepted command fits (tested). Other commands encode to under 256 KiB. |
 | Group commit | 1,024 commands per fsync | |
 | Balance monitors | 100,000, at most 1,000 per account; description 256 chars | Every line on an account is evaluated against each of its monitors on the writer. |
-| API keys | 1,000 keys, 64 account prefixes each, key file 1 MiB | Every request compares its token with every key in constant time. |
+| API keys | 1,000 keys, 64 account prefixes each, key file 1 MiB | Every request compares its token with every key in constant time; a reload of 1,000 keys takes about 3 ms. |
 | Request deadline | 5 s | A timed-out write may still commit; retry with the key to find out. |
 
 ## API keys and scopes
@@ -2323,6 +2323,35 @@ with every key's in constant time, selecting the match with
 `subtle.ConstantTimeSelect`, so the time taken depends only on the number of
 keys. On the 4-vCPU VM that is 0.16 µs with 4 keys and 23 µs with the
 maximum of 1,000 (`BenchmarkKeyLookup`).
+
+### Reloading keys
+
+The key set is an immutable `keyset` behind an `atomic.Pointer`. A request
+loads the pointer once, in the route wrapper, and keeps the `principal` it
+found (a pointer into that set, which nothing ever writes) in its context
+until it finishes. A reload, from `SIGHUP` or `POST /v1/admin/keys/reload`,
+reads the key file, checks it with `CheckKeys` together with the
+`LEDGERD_API_KEYS` keys and the admin token, builds a new set and stores
+it; nothing is applied unless every check passes, so a bad edit leaves the
+running keys alone. Reloads take a mutex so generations and the
+added/removed/changed lists in the audit line follow each other. The swap
+costs readers nothing: authentication is one atomic load, as before.
+
+Long-lived requests are the one place where "finish on the old set" would
+be wrong, since an entry stream can stay open for days on a key that was
+revoked. Each set has a `replaced` channel that the reload closes after
+storing the new one. A stream selects on it while it waits for entries and
+checks it between pages; when it fires, the stream looks its key up by ID
+in the new set and carries on only if the secret, permissions and prefixes
+are unchanged. Otherwise it ends (`ledgerd_entry_stream_revoked_total`) and
+the client reconnects, authenticating against the new set and its new
+scope. Closing the channel wakes every stream at once without the reload
+having to know which streams exist.
+
+The cursor signing key is derived from the key secrets at start when
+`LEDGERD_CURSOR_SECRET` is unset, and a reload keeps it: cursors handed out
+before a reload still work after it, and only a restart with a different
+key set invalidates them.
 
 ## Hardening
 

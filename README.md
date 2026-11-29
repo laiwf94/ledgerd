@@ -197,6 +197,24 @@ strict JSON (an unknown field such as a misspelt `acounts` stops the server
 from starting); secrets are at least 16 characters and distinct; at most
 1,000 keys of 64 prefixes each.
 
+To add, rotate or retire keys without a restart, edit the file (writing a
+new file and renaming it over the old one, so a reload never reads half of
+it) and send `SIGHUP`, or call `POST /v1/admin/keys/reload`. The file is
+checked exactly as at start, together with `LEDGERD_API_KEYS`, which a
+reload keeps; a file that fails any check changes nothing, and the endpoint
+answers 422 `invalid_key_file` with the reason. A good file replaces the
+whole key set at once and the endpoint answers with the new `generation`
+and the IDs `added`, `removed` and `changed` (same ID, new secret,
+permissions or prefixes). Requests already admitted finish with the key
+they were admitted with; the next request sees the new set. A live entry
+stream whose key is removed or changed is closed, and its client
+reconnects with the new key. Every reload, and every failed one, writes an
+audit log line (`"audit":true`, with what started it and who) naming the
+keys by ID. Rotating a secret: add the new secret under a new ID, reload,
+move clients over, remove the old ID and reload again. `ledgerd_api_keys`,
+`ledgerd_api_key_generation` and `ledgerd_api_key_reloads_total{result}`
+show the state; a reload of 1,000 keys takes about 3 ms.
+
 | Endpoint | Purpose |
 |---|---|
 | `POST /v1/accounts` | Open an account; `"exchange": true` for a currency exchange account. |
@@ -238,6 +256,7 @@ from starting); secrets are at least 16 characters and distinct; at most
 | `POST /v1/transfers/{id}/extend` | Move a pending transfer's timeout to `{"timeout_seconds":n}` from now; it must be later than the current one. |
 | `POST /v1/transfers/{id}/reverse` | Reverse a posted transfer, fully or partly, as a new linked transfer. |
 | `GET /v1/admin/invariants` | Run the invariant checker. Admin token, or loopback with an `admin` key without one. |
+| `POST /v1/admin/keys/reload` | Read `LEDGERD_KEY_FILE` again and swap the key set, as `SIGHUP` does; 409 `no_key_file` without one, 422 `invalid_key_file` for a file that fails a check. Admin token, or loopback with an `admin` key without one. |
 | `GET /healthz`, `GET /readyz`, `GET /metrics` | Liveness, readiness (fails after a storage error), Prometheus metrics. |
 
 Listings return one page at a time. Pass `next_cursor` back unchanged with

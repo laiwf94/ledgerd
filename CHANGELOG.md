@@ -26,6 +26,16 @@ current formats.
   checked whole before storage opens. `LEDGERD_API_KEYS` keys keep every
   permission and are named `env-1`, `env-2`...; either source may be used
   alone. Request logs carry the key's `id`.
+- Key reload without a restart: `SIGHUP` or `POST /v1/admin/keys/reload`
+  reads `LEDGERD_KEY_FILE` again, checks it as at start and swaps the whole
+  key set atomically; a bad file changes nothing (422 `invalid_key_file`).
+  Requests in flight finish on the key they were admitted with, entry
+  streams whose key is removed or changed are closed, and every reload or
+  failed reload writes an audit log line naming the keys added, removed and
+  changed. New metrics `ledgerd_api_keys`, `ledgerd_api_key_generation`,
+  `ledgerd_api_key_reloads_total{result}` and
+  `ledgerd_entry_stream_revoked_total`. A reload of 1,000 keys takes about
+  3 ms.
 - `GET /v1/accounts?prefix=` lists the accounts whose ID begins with the
   prefix, walking only those.
 

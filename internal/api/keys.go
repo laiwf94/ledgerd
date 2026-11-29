@@ -201,6 +201,15 @@ type principal struct {
 	scope    string
 	perms    uint8
 	prefixes []string
+	// hash is the secret's SHA-256, so a reload can tell whether a key
+	// held by an open stream is still in the set unchanged.
+	hash [sha256.Size]byte
+}
+
+// same reports whether two principals are the same key with the same
+// secret, permissions and prefixes.
+func (p *principal) same(q *principal) bool {
+	return p.id == q.id && p.hash == q.hash && p.perms == q.perms && slices.Equal(p.prefixes, q.prefixes)
 }
 
 func permBit(p Permission) uint8 {
@@ -229,18 +238,24 @@ func (p *principal) scopeText() string {
 	return "accounts beginning with " + strings.Join(p.prefixes, ", ")
 }
 
-// keyset is an immutable set of keys, looked up by secret.
+// keyset is an immutable set of keys, looked up by secret. A reload
+// replaces the whole set and closes the old one's replaced channel; a
+// request keeps the principal it authenticated with until it finishes.
 type keyset struct {
 	hashes [][sha256.Size]byte
 	keys   []principal
+	// generation counts the sets a server has had: 1 at start.
+	generation uint64
+	replaced   chan struct{}
 }
 
-func newKeyset(specs []KeySpec) *keyset {
-	ks := &keyset{hashes: make([][sha256.Size]byte, len(specs)), keys: make([]principal, len(specs))}
+func newKeyset(specs []KeySpec, generation uint64) *keyset {
+	ks := &keyset{hashes: make([][sha256.Size]byte, len(specs)), keys: make([]principal, len(specs)),
+		generation: generation, replaced: make(chan struct{})}
 	for i, k := range specs {
 		sum := sha256.Sum256([]byte(k.Secret))
 		ks.hashes[i] = sum
-		p := principal{id: k.ID, scope: hex.EncodeToString(sum[:8]), prefixes: slices.Clone(k.Accounts)}
+		p := principal{id: k.ID, scope: hex.EncodeToString(sum[:8]), prefixes: slices.Clone(k.Accounts), hash: sum}
 		for _, perm := range k.Permissions {
 			p.perms |= permBit(perm)
 		}
@@ -262,6 +277,22 @@ func (ks *keyset) lookup(tok string) *principal {
 		return nil
 	}
 	return &ks.keys[found]
+}
+
+// byID returns the key with the ID, or nil.
+func (ks *keyset) byID(id string) *principal {
+	for i := range ks.keys {
+		if ks.keys[i].id == id {
+			return &ks.keys[i]
+		}
+	}
+	return nil
+}
+
+// holds reports whether the set has the key unchanged.
+func (ks *keyset) holds(p *principal) bool {
+	q := ks.byID(p.id)
+	return q != nil && q.same(p)
 }
 
 func caller(r *http.Request) *principal {

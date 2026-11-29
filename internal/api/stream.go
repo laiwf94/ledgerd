@@ -63,7 +63,7 @@ type streams struct {
 	stopOnce  sync.Once
 	open      atomic.Int64
 
-	mEvents, mAlerts, mSlow, mRefused *metrics.Counter
+	mEvents, mAlerts, mSlow, mRefused, mRevoked *metrics.Counter
 }
 
 func newStreams(cfg Config, m *metrics.Registry) *streams {
@@ -84,6 +84,7 @@ func newStreams(cfg Config, m *metrics.Registry) *streams {
 	st.mAlerts = m.Counter("ledgerd_entry_stream_alerts_total", "", "Balance alerts sent with entries on live entry streams.")
 	st.mSlow = m.Counter("ledgerd_entry_stream_slow_disconnects_total", "", "Entry streams closed because the consumer did not read in time.")
 	st.mRefused = m.Counter("ledgerd_entry_stream_refused_total", "", "Entry streams refused because the stream limit was reached.")
+	st.mRevoked = m.Counter("ledgerd_entry_stream_revoked_total", "", "Entry streams closed because a key reload removed or changed their API key.")
 	return st
 }
 
@@ -135,6 +136,20 @@ func (s *Server) streamEntries(w http.ResponseWriter, r *http.Request) error {
 		st.open.Add(-1)
 		<-st.slots
 	}()
+	// A reload that removes or changes the stream's key ends the stream.
+	kw := s.watchKey(r)
+	if !kw.valid() {
+		return &apiError{http.StatusUnauthorized, "unauthenticated", "the API key was revoked or changed by a reload"}
+	}
+	revoked := func() bool {
+		if kw.valid() {
+			return false
+		}
+		st.mRevoked.Inc()
+		s.log.Info("closing an entry stream: its API key was revoked or changed by a reload",
+			"request_id", r.Context().Value(requestIDKey), "key", kw.p.id, "position", after)
+		return true
+	}
 
 	// The server's write timeout covers a whole response; every write of a
 	// stream gets its own deadline instead.
@@ -209,6 +224,11 @@ func (s *Server) streamEntries(w http.ResponseWriter, r *http.Request) error {
 				}
 				heartbeat.Reset(st.heartbeat)
 				continue
+			case <-kw.replaced():
+				if revoked() {
+					return nil
+				}
+				continue
 			case <-r.Context().Done():
 				return nil
 			case <-st.stop:
@@ -221,6 +241,10 @@ func (s *Server) streamEntries(w http.ResponseWriter, r *http.Request) error {
 			return nil
 		case <-st.stop:
 			return nil
+		case <-kw.replaced():
+			if revoked() {
+				return nil
+			}
 		default:
 		}
 		grown = s.l.EntriesGrown()
