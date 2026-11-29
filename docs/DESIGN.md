@@ -1033,7 +1033,9 @@ of `metadata[key]=value` pairs, and an account must match all of them. The
 listing walks the smallest index set that every match must be in (all
 accounts, the currency's set, or a metadata pair's set) and checks the other
 filters on each account; a filter value no account has answers at once with
-an empty page.
+an empty page. `prefix=` needs no index of its own: every set is in ID order,
+so the walk starts at the prefix and stops at the first ID past it, and costs
+the accounts with the prefix rather than a scan.
 
 A page is read under one read lock, so every balance on it is as of the same
 journal entry, returned as `as_of_seq`. It resumes after the last ID the
@@ -2261,16 +2263,77 @@ accounts, so all of these also cross power cuts and snapshots.
 | Log record | 16 MiB | Sized for the largest batch; validation guarantees every accepted command fits (tested). Other commands encode to under 256 KiB. |
 | Group commit | 1,024 commands per fsync | |
 | Balance monitors | 100,000, at most 1,000 per account; description 256 chars | Every line on an account is evaluated against each of its monitors on the writer. |
+| API keys | 1,000 keys, 64 account prefixes each, key file 1 MiB | Every request compares its token with every key in constant time. |
 | Request deadline | 5 s | A timed-out write may still commit; retry with the key to find out. |
+
+## API keys and scopes
+
+A key (`internal/api/keys.go`) is an ID, a secret, a set of permissions
+(`read`, `write`, `reconcile`, `admin`) and optionally account ID prefixes.
+Keys come from `LEDGERD_API_KEYS`, each with every permission and no
+prefixes and named `env-1`, `env-2`..., and from the JSON file named by
+`LEDGERD_KEY_FILE`. The file is decoded strictly and checked whole before
+storage is opened: IDs valid and distinct, secrets at least 16 characters,
+distinct and different from the admin token, permissions known and not
+repeated, prefixes valid account IDs. A bad file stops the server; there is
+no partial key set.
+
+Authorization happens in three places, all in the API layer and all before
+the ledger sees a command:
+
+1. The route table gives every route exactly one permission (`authRead`,
+   `authWrite`, `authReconcile`, `authAdmin`; `/v1/admin` is `authOperator`,
+   which takes the admin token when one is set and otherwise an `admin` key
+   from loopback). The route wrapper refuses a key without it. A test calls
+   every registered route with a key holding each single permission and
+   fails if a route has no case, so a new route cannot ship without one.
+2. Every command goes through `Server.do`, which calls `authorizeCommand`
+   first. It lists the accounts the command touches: the new account; every
+   posting and precondition account of a transfer, or of every transfer in
+   a batch; the postings of the transfer a post, void, increase, extend or
+   reverse names (looked up; a transfer's postings never change); the
+   account of a status change, limit, monitor or saved run; the monitor's
+   or run's account for deletes and reviews. Any account outside the key's
+   prefixes refuses the command. A command it does not know needs an
+   unscoped key, so adding a command cannot open a gap.
+3. Reads check in their handlers: an account path, the `prefix=` of the
+   account listing, and the `account=` (and, with `alerts=`, the
+   `alert_account=`) of listings and feeds, which a scoped key must give.
+   Endpoints over every account (metrics, the export, webhooks, which can
+   deliver every entry) are wrapped in `wholeLedger` and need an unscoped
+   key.
+
+An account the caller named is refused with 403 whether it exists or not,
+which tells the caller nothing. A transfer, monitor or run the caller named
+by its own ID and that touches an account outside the scope answers with
+the ledger's own not-found error, byte for byte, so a scoped key cannot
+probe which IDs other tenants used. A transfer counts as outside the scope
+if any of its postings is: a tenant key does not see the transfers between
+its accounts and the platform's unless the platform account is in its
+prefixes too. Entries matched by `account=` show every line of the entry,
+counterparty accounts included, as a statement does.
+
+The idempotency scope of a request is a fingerprint of the key's secret,
+not its ID, so a key moved from `LEDGERD_API_KEYS` into the file keeps its
+idempotency space and two keys never share one. Each request log line
+carries `key` (the ID); secrets are never logged.
+
+Authentication hashes the bearer token with SHA-256 and compares the digest
+with every key's in constant time, selecting the match with
+`subtle.ConstantTimeSelect`, so the time taken depends only on the number of
+keys. On the 4-vCPU VM that is 0.16 µs with 4 keys and 23 µs with the
+maximum of 1,000 (`BenchmarkKeyLookup`).
 
 ## Hardening
 
 - API keys (at least 16 characters) are compared as SHA-256 digests with
   `subtle.ConstantTimeCompare` against every configured key, so timing reveals
-  neither which key nor which prefix matched.
+  neither which key nor which prefix matched. Keys carry permissions and
+  account prefixes; see [API keys and scopes](#api-keys-and-scopes).
 - Admin endpoints need `LEDGERD_ADMIN_TOKEN` (which must differ from every API
   key). Without one they answer only loopback clients that present an API
-  key. Behind a proxy or in a container, set the token.
+  key with the `admin` permission. Behind a proxy or in a container, set the
+  token.
 - Strict JSON: unknown fields, trailing data, floats and strings for amounts
   are refused; bodies are capped before they are read.
 - Errors from storage or bugs return a generic message and the request ID;

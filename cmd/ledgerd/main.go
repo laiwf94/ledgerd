@@ -8,9 +8,11 @@
 //
 //	LEDGERD_ADDR             listen address (default ":8080")
 //	LEDGERD_DATA_DIR         directory for the log; empty keeps data in memory only
-//	LEDGERD_API_KEYS         comma-separated bearer keys, each at least 16 characters (required)
+//	LEDGERD_API_KEYS         comma-separated bearer keys, each at least 16 characters, with every permission
+//	LEDGERD_KEY_FILE         JSON file of scoped API keys with permissions and account prefixes (see README);
+//	                         LEDGERD_API_KEYS, LEDGERD_KEY_FILE or both must give at least one key
 //	LEDGERD_ADMIN_TOKEN      bearer token for /v1/admin; when unset, admin endpoints answer loopback clients only
-//	LEDGERD_CURSOR_SECRET    signs listing cursors, at least 16 characters; when unset the key is derived from LEDGERD_API_KEYS
+//	LEDGERD_CURSOR_SECRET    signs listing cursors, at least 16 characters; when unset the key is derived from the API keys
 //	LEDGERD_IDEMPOTENCY_TTL  how long idempotency keys are kept, e.g. 24h (default 24h, at most 720h)
 //	LEDGERD_MAX_BATCH        most commands sharing one fsync (default 1024; 1 disables group commit)
 //	LEDGERD_SNAPSHOT_EVERY   log records between snapshots (default 100000; 0 disables snapshots)
@@ -67,6 +69,7 @@ type config struct {
 	addr       string
 	dataDir    string
 	apiKeys    []string
+	keys       []api.KeySpec
 	adminToken string
 	cursorKey  string
 	exportSeed []byte
@@ -96,8 +99,15 @@ func loadConfig(getenv func(string) string) (config, error) {
 			c.apiKeys = append(c.apiKeys, k)
 		}
 	}
-	if len(c.apiKeys) == 0 {
-		return c, errors.New("LEDGERD_API_KEYS is required (comma-separated, each at least 16 characters)")
+	if path := getenv("LEDGERD_KEY_FILE"); path != "" {
+		keys, err := api.LoadKeyFile(path)
+		if err != nil {
+			return c, fmt.Errorf("LEDGERD_KEY_FILE: %w", err)
+		}
+		c.keys = keys
+	}
+	if len(c.apiKeys) == 0 && len(c.keys) == 0 {
+		return c, errors.New("LEDGERD_API_KEYS or LEDGERD_KEY_FILE is required (comma-separated keys of at least 16 characters, or a JSON key file)")
 	}
 	c.adminToken = getenv("LEDGERD_ADMIN_TOKEN")
 	c.cursorKey = getenv("LEDGERD_CURSOR_SECRET")
@@ -223,7 +233,7 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 		return err
 	}
 	// Reject bad secrets before opening storage, which can take seconds to recover.
-	if err := api.CheckSecrets(cfg.apiKeys, cfg.adminToken); err != nil {
+	if err := api.CheckSecrets(cfg.apiKeys, cfg.keys, cfg.adminToken); err != nil {
 		return err
 	}
 	log := slog.New(slog.NewJSONHandler(logOut, &slog.HandlerOptions{Level: cfg.logLevel, ReplaceAttr: utcTime}))
@@ -254,7 +264,7 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 	}
 	defer hooks.Close() // before the ledger closes: a delivery in flight is sent again on the next start
 
-	srv, err := api.New(api.Config{Ledger: l, APIKeys: cfg.apiKeys, AdminToken: cfg.adminToken, CursorSecret: cfg.cursorKey,
+	srv, err := api.New(api.Config{Ledger: l, APIKeys: cfg.apiKeys, Keys: cfg.keys, AdminToken: cfg.adminToken, CursorSecret: cfg.cursorKey,
 		ExportSigner: signer, Logger: log, Metrics: reg})
 	if err != nil {
 		return err

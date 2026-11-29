@@ -142,6 +142,9 @@ func (s *Server) listRecons(w http.ResponseWriter, r *http.Request) error {
 		}
 		f.Account = v
 	}
+	if err := requireFilter(r, "account", f.Account); err != nil {
+		return err
+	}
 	page, err := s.l.Recons(f, after, q.limit)
 	if err != nil {
 		return err
@@ -153,6 +156,9 @@ func (s *Server) listRecons(w http.ResponseWriter, r *http.Request) error {
 func (s *Server) getRecon(w http.ResponseWriter, r *http.Request) error {
 	id, err := pathID(r)
 	if err != nil {
+		return err
+	}
+	if err := s.requireRecon(r, id); err != nil {
 		return err
 	}
 	run, err := s.l.Recon(id)
@@ -190,6 +196,9 @@ func (s *Server) reconAging(w http.ResponseWriter, r *http.Request) error {
 	account := vals.Get("account")
 	if vals.Has("account") && !ledger.ValidID(account) {
 		return badRequest("%q is not a valid account id", account)
+	}
+	if err := requireFilter(r, "account", account); err != nil {
+		return err
 	}
 	asOf := vals.Get("as_of")
 	if vals.Has("as_of") && asOf == "" {

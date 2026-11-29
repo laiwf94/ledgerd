@@ -97,6 +97,15 @@ var listFilters = []AccountFilter{
 	{Currency: "JPY", Metadata: map[string]string{"tier": "silver"}},
 	{Currency: "USD", Metadata: map[string]string{"tier": "gold", "region": "eu"}},
 	{Metadata: map[string]string{"tier": "gold", "region": "us"}},
+	{Prefix: "a"},
+	{Prefix: "acct-0"},
+	{Prefix: "acct-12"},
+	{Prefix: "acct-9"},
+	{Prefix: "bank"}, // an account's whole ID: the walk starts on it
+	{Prefix: "acct-5", Currency: "EUR"},
+	{Prefix: "acct-3", Metadata: map[string]string{"tier": "gold"}},
+	{Prefix: "zz"},
+	{Prefix: "B"}, // sorts before every ID
 }
 
 // fund opens a USD funding account (added to defs) and moves money from it
@@ -239,6 +248,9 @@ func (l *Ledger) countBetween(f AccountFilter, after, to string) int {
 		if id > to {
 			break
 		}
+		if id < f.Prefix {
+			continue // a prefix listing starts at the prefix
+		}
 		n++
 	}
 	return n
@@ -265,6 +277,7 @@ func TestListAccountsErrors(t *testing.T) {
 		"empty metadata key": {f: AccountFilter{Metadata: map[string]string{"": "v"}}, limit: 1},
 		"long metadata key":  {f: AccountFilter{Metadata: map[string]string{long: "v"}}, limit: 1},
 		"control in value":   {f: AccountFilter{Metadata: map[string]string{"k": "a\x00"}}, limit: 1},
+		"bad prefix":         {f: AccountFilter{Prefix: "-a"}, limit: 1},
 	}
 	for name, c := range cases {
 		_, err := e.l.ListAccounts(c.f, c.after, c.limit)
@@ -286,6 +299,43 @@ func TestListAccountsErrors(t *testing.T) {
 	p, _ = e.l.ListAccounts(AccountFilter{}, "", 4)
 	if len(p.Accounts) != 4 || p.Next != "equity" {
 		t.Fatalf("page of 4: %v next %q", ids(p.Accounts), p.Next)
+	}
+}
+
+// TestListAccountsByPrefix checks that a prefix listing walks only the
+// accounts with the prefix: with a scan budget of one it still returns
+// every match, one per page, and never a position outside the prefix.
+func TestListAccountsByPrefix(t *testing.T) {
+	e := newEnv(t, false)
+	for _, id := range []string{"m", "m:1", "m:1:a", "m:2", "m_", "ma", "n"} {
+		e.do(Command{CreateAccount: &AccountSpec{ID: id, Currency: "USD", NormalBalance: Credit}})
+	}
+	saved := listScanBudget
+	listScanBudget = func(int) int { return 1 }
+	defer func() { listScanBudget = saved }()
+	for prefix, want := range map[string]string{"m:": "[m:1 m:1:a m:2]", "m": "[m m:1 m:1:a m:2 m_ ma]", "m:1": "[m:1 m:1:a]", "o": "[]"} {
+		var got []string
+		after, pages := "", 0
+		for {
+			p, err := e.l.ListAccounts(AccountFilter{Prefix: prefix}, after, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, ids(p.Accounts)...)
+			if pages++; p.Next == "" {
+				break
+			}
+			if len(p.Next) < len(prefix) || p.Next[:len(prefix)] != prefix {
+				t.Fatalf("prefix %s: position %q is outside the prefix", prefix, p.Next)
+			}
+			after = p.Next
+		}
+		if fmt.Sprint(got) != want && !(want == "[]" && got == nil) {
+			t.Errorf("prefix %s: %v, want %s", prefix, got, want)
+		}
+		if n := len(got); pages > n+1 {
+			t.Errorf("prefix %s: %d pages for %d accounts", prefix, pages, n)
+		}
 	}
 }
 

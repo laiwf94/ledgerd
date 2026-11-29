@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/laiwf94/ledgerd/internal/export"
@@ -49,16 +50,22 @@ const (
 
 // Config configures a Server.
 type Config struct {
-	Ledger  *ledger.Ledger
-	APIKeys []string // bearer tokens accepted by /v1; must not be empty
+	Ledger *ledger.Ledger
+	// APIKeys are bearer tokens with every permission over every account,
+	// named env-1, env-2 and so on (see EnvKeys).
+	APIKeys []string
+	// Keys are scoped API keys, usually from a key file (see ParseKeyFile).
+	// APIKeys and Keys together must not be empty.
+	Keys []KeySpec
 	// AdminToken guards /v1/admin. When empty, admin endpoints answer only
-	// requests from a loopback address that carry a valid API key.
+	// requests from a loopback address that carry a valid API key with the
+	// admin permission.
 	AdminToken string
 	Logger     *slog.Logger
 	Metrics    *metrics.Registry
 	Timeout    time.Duration
 	// CursorSecret signs listing cursors. When empty the signing key is
-	// derived from the API keys, so cursors survive restarts but stop
+	// derived from the API key secrets, so cursors survive restarts but stop
 	// working when the key set changes.
 	CursorSecret string
 	// StreamHeartbeat is how long an idle entry stream waits before it
@@ -80,7 +87,7 @@ type Config struct {
 // Server is the HTTP API.
 type Server struct {
 	l       *ledger.Ledger
-	keys    [][sha256.Size]byte
+	keys    atomic.Pointer[keyset]
 	admin   *[sha256.Size]byte
 	log     *slog.Logger
 	m       *metrics.Registry
@@ -91,54 +98,35 @@ type Server struct {
 	streams *streams
 	exports chan struct{}
 	signer  *export.Signer
+	// routes are the patterns registered, with the permission each needs
+	// ("" for none), so tests can check every route.
+	routes map[string]Permission
 
 	mExports, mExportFailed, mExportEntries, mExportBytes *metrics.Counter
 }
 
-// New builds a server. It returns an error for unsafe configuration.
-// CheckSecrets reports whether the API keys and admin token are acceptable to
-// New. Callers can run it before opening storage so a bad configuration fails
-// without touching the data directory.
-func CheckSecrets(apiKeys []string, adminToken string) error {
-	if len(apiKeys) == 0 {
-		return errors.New("api: at least one API key is required")
-	}
-	for _, k := range apiKeys {
-		if len(k) < minSecretLength {
-			return fmt.Errorf("api: API keys must be at least %d characters", minSecretLength)
-		}
-	}
-	if adminToken == "" {
-		return nil
-	}
-	if len(adminToken) < minSecretLength {
-		return fmt.Errorf("api: the admin token must be at least %d characters", minSecretLength)
-	}
-	sum := sha256.Sum256([]byte(adminToken))
-	for _, k := range apiKeys {
-		other := sha256.Sum256([]byte(k))
-		if subtle.ConstantTimeCompare(sum[:], other[:]) == 1 {
-			return errors.New("api: the admin token must differ from every API key")
-		}
-	}
-	return nil
+// CheckSecrets reports whether the API keys, scoped keys and admin token
+// are acceptable to New. Callers can run it before opening storage so a bad
+// configuration fails without touching the data directory.
+func CheckSecrets(apiKeys []string, keys []KeySpec, adminToken string) error {
+	return CheckKeys(append(EnvKeys(apiKeys), keys...), adminToken)
 }
 
+// New builds a server. It returns an error for unsafe configuration.
 func New(cfg Config) (*Server, error) {
 	if cfg.Ledger == nil {
 		return nil, errors.New("api: a ledger is required")
 	}
-	if err := CheckSecrets(cfg.APIKeys, cfg.AdminToken); err != nil {
+	keys := append(EnvKeys(cfg.APIKeys), cfg.Keys...)
+	if err := CheckKeys(keys, cfg.AdminToken); err != nil {
 		return nil, err
 	}
 	if cfg.CursorSecret != "" && len(cfg.CursorSecret) < minSecretLength {
 		return nil, fmt.Errorf("api: the cursor secret must be at least %d characters", minSecretLength)
 	}
 	s := &Server{l: cfg.Ledger, log: cfg.Logger, m: cfg.Metrics, timeout: cfg.Timeout, recon: make(chan struct{}, MaxConcurrentReconciles),
-		cursors: newCursorCodec(cfg.CursorSecret, cfg.APIKeys)}
-	for _, k := range cfg.APIKeys {
-		s.keys = append(s.keys, sha256.Sum256([]byte(k)))
-	}
+		cursors: newCursorCodec(cfg.CursorSecret, secretsOf(keys))}
+	s.keys.Store(newKeyset(keys))
 	if cfg.AdminToken != "" {
 		sum := sha256.Sum256([]byte(cfg.AdminToken))
 		s.admin = &sum
@@ -168,46 +156,46 @@ func New(cfg Config) (*Server, error) {
 	s.mux = http.NewServeMux()
 	s.route("GET /healthz", s.healthz, authNone)
 	s.route("GET /readyz", s.readyz, authNone)
-	s.route("GET /metrics", s.metricsHandler, authKey)
-	s.route("POST /v1/accounts", s.createAccount, authKey)
-	s.route("GET /v1/accounts", s.listAccounts, authKey)
-	s.route("GET /v1/accounts/{id}", s.getAccount, authKey)
-	s.route("GET /v1/accounts/{id}/statement", s.statement, authKey)
-	s.route("POST /v1/accounts/{id}/reconcile", s.reconcile, authKey, recon.MaxBytes)
-	s.route("POST /v1/accounts/{id}/freeze", s.accountStatus(func(c *ledger.Command, sp *ledger.StatusSpec) { c.FreezeAccount = sp }), authKey)
-	s.route("POST /v1/accounts/{id}/unfreeze", s.accountStatus(func(c *ledger.Command, sp *ledger.StatusSpec) { c.UnfreezeAccount = sp }), authKey)
-	s.route("POST /v1/accounts/{id}/close", s.accountStatus(func(c *ledger.Command, sp *ledger.StatusSpec) { c.CloseAccount = sp }), authKey)
-	s.route("POST /v1/accounts/{id}/limits", s.setLimit, authKey)
-	s.route("GET /v1/accounts/{id}/limits", s.limits, authKey)
-	s.route("POST /v1/transfers", s.createTransfer, authKey)
-	s.route("POST /v1/transfers/batch", s.createBatch, authKey, MaxBatchBodyBytes)
-	s.route("GET /v1/transfers", s.listTransfers, authKey)
-	s.route("GET /v1/transfers/{id}", s.getTransfer, authKey)
-	s.route("GET /v1/entries", s.listEntries, authKey)
-	s.route("GET /v1/entries/stream", s.streamEntries, authKey)
-	s.route("POST /v1/transfers/{id}/post", s.postTransfer, authKey)
-	s.route("POST /v1/transfers/{id}/void", s.voidTransfer, authKey)
-	s.route("POST /v1/transfers/{id}/increase", s.increaseTransfer, authKey)
-	s.route("POST /v1/transfers/{id}/extend", s.extendTransfer, authKey)
-	s.route("POST /v1/transfers/{id}/reverse", s.reverseTransfer, authKey)
-	s.route("GET /v1/export", s.exportJournal, authKey)
-	s.route("GET /v1/export/key", s.exportKey, authKey)
-	s.route("POST /v1/webhooks", s.createWebhook, authKey)
-	s.route("GET /v1/webhooks", s.listWebhooks, authKey)
-	s.route("GET /v1/webhooks/{id}", s.getWebhook, authKey)
-	s.route("DELETE /v1/webhooks/{id}", s.deleteWebhook, authKey)
-	s.route("POST /v1/webhooks/{id}/replay", s.replayWebhook, authKey)
-	s.route("POST /v1/balance-monitors", s.createMonitor, authKey)
-	s.route("GET /v1/balance-monitors", s.listMonitors, authKey)
-	s.route("GET /v1/balance-monitors/{id}", s.getMonitor, authKey)
-	s.route("DELETE /v1/balance-monitors/{id}", s.deleteMonitor, authKey)
-	s.route("GET /v1/balance-alerts", s.listAlerts, authKey)
-	s.route("GET /v1/reconciliations", s.listRecons, authKey)
-	s.route("GET /v1/reconciliations/{id}", s.getRecon, authKey)
-	s.route("GET /v1/reconciliations/breaks/aging", s.reconAging, authKey)
-	s.route("POST /v1/reconciliations/{id}/confirm", s.reviewRecon(false), authKey)
-	s.route("POST /v1/reconciliations/{id}/reopen", s.reviewRecon(true), authKey)
-	s.route("GET /v1/admin/invariants", s.invariants, authAdmin)
+	s.route("GET /metrics", wholeLedger(s.metricsHandler), authRead)
+	s.route("POST /v1/accounts", s.createAccount, authWrite)
+	s.route("GET /v1/accounts", s.listAccounts, authRead)
+	s.route("GET /v1/accounts/{id}", s.getAccount, authRead)
+	s.route("GET /v1/accounts/{id}/statement", s.statement, authRead)
+	s.route("POST /v1/accounts/{id}/reconcile", s.reconcile, authReconcile, recon.MaxBytes)
+	s.route("POST /v1/accounts/{id}/freeze", s.accountStatus(func(c *ledger.Command, sp *ledger.StatusSpec) { c.FreezeAccount = sp }), authWrite)
+	s.route("POST /v1/accounts/{id}/unfreeze", s.accountStatus(func(c *ledger.Command, sp *ledger.StatusSpec) { c.UnfreezeAccount = sp }), authWrite)
+	s.route("POST /v1/accounts/{id}/close", s.accountStatus(func(c *ledger.Command, sp *ledger.StatusSpec) { c.CloseAccount = sp }), authWrite)
+	s.route("POST /v1/accounts/{id}/limits", s.setLimit, authWrite)
+	s.route("GET /v1/accounts/{id}/limits", s.limits, authRead)
+	s.route("POST /v1/transfers", s.createTransfer, authWrite)
+	s.route("POST /v1/transfers/batch", s.createBatch, authWrite, MaxBatchBodyBytes)
+	s.route("GET /v1/transfers", s.listTransfers, authRead)
+	s.route("GET /v1/transfers/{id}", s.getTransfer, authRead)
+	s.route("GET /v1/entries", s.listEntries, authRead)
+	s.route("GET /v1/entries/stream", s.streamEntries, authRead)
+	s.route("POST /v1/transfers/{id}/post", s.postTransfer, authWrite)
+	s.route("POST /v1/transfers/{id}/void", s.voidTransfer, authWrite)
+	s.route("POST /v1/transfers/{id}/increase", s.increaseTransfer, authWrite)
+	s.route("POST /v1/transfers/{id}/extend", s.extendTransfer, authWrite)
+	s.route("POST /v1/transfers/{id}/reverse", s.reverseTransfer, authWrite)
+	s.route("GET /v1/export", wholeLedger(s.exportJournal), authRead)
+	s.route("GET /v1/export/key", s.exportKey, authRead)
+	s.route("POST /v1/webhooks", wholeLedger(s.createWebhook), authAdmin)
+	s.route("GET /v1/webhooks", wholeLedger(s.listWebhooks), authAdmin)
+	s.route("GET /v1/webhooks/{id}", wholeLedger(s.getWebhook), authAdmin)
+	s.route("DELETE /v1/webhooks/{id}", wholeLedger(s.deleteWebhook), authAdmin)
+	s.route("POST /v1/webhooks/{id}/replay", wholeLedger(s.replayWebhook), authAdmin)
+	s.route("POST /v1/balance-monitors", s.createMonitor, authWrite)
+	s.route("GET /v1/balance-monitors", s.listMonitors, authRead)
+	s.route("GET /v1/balance-monitors/{id}", s.getMonitor, authRead)
+	s.route("DELETE /v1/balance-monitors/{id}", s.deleteMonitor, authWrite)
+	s.route("GET /v1/balance-alerts", s.listAlerts, authRead)
+	s.route("GET /v1/reconciliations", s.listRecons, authRead)
+	s.route("GET /v1/reconciliations/{id}", s.getRecon, authRead)
+	s.route("GET /v1/reconciliations/breaks/aging", s.reconAging, authRead)
+	s.route("POST /v1/reconciliations/{id}/confirm", s.reviewRecon(false), authReconcile)
+	s.route("POST /v1/reconciliations/{id}/reopen", s.reviewRecon(true), authReconcile)
+	s.route("GET /v1/admin/invariants", s.invariants, authOperator)
 	s.route("/", func(http.ResponseWriter, *http.Request) error {
 		return &apiError{http.StatusNotFound, "not_found", "no such endpoint"}
 	}, authNone)
@@ -221,17 +209,35 @@ type handler func(w http.ResponseWriter, r *http.Request) error
 
 type authMode int
 
+// The modes. Each key mode needs a valid API key holding its permission;
+// authOperator is /v1/admin, which takes the admin token when one is set.
 const (
 	authNone authMode = iota
-	authKey
+	authRead
+	authWrite
+	authReconcile
 	authAdmin
+	authOperator
 )
+
+// permission is the key permission a mode needs.
+func (m authMode) permission() Permission {
+	switch m {
+	case authRead:
+		return PermRead
+	case authWrite:
+		return PermWrite
+	case authReconcile:
+		return PermReconcile
+	}
+	return PermAdmin
+}
 
 type ctxKey int
 
 const (
 	requestIDKey ctxKey = iota
-	scopeKey
+	principalKey
 )
 
 var requestIDRe = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
@@ -277,6 +283,14 @@ func (s *Server) route(pattern string, h handler, mode authMode, bodyLimit ...in
 		limit = bodyLimit[0]
 	}
 	path := pattern[strings.IndexByte(pattern, ' ')+1:]
+	if s.routes == nil {
+		s.routes = map[string]Permission{}
+	}
+	if mode == authNone {
+		s.routes[pattern] = ""
+	} else {
+		s.routes[pattern] = mode.permission()
+	}
 	latency := s.m.Histogram("ledgerd_http_request_duration_seconds", `route="`+path+`"`, "HTTP request latency.")
 	s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -287,6 +301,7 @@ func (s *Server) route(pattern string, h handler, mode authMode, bodyLimit ...in
 		sw.Header().Set("X-Content-Type-Options", "nosniff")
 		ctx := context.WithValue(r.Context(), requestIDKey, id)
 		r = r.WithContext(ctx)
+		var keyID string // logged, so every request names the key that made it
 		defer func() {
 			if p := recover(); p != nil {
 				s.log.Error("panic", "request_id", id, "route", path, "panic", fmt.Sprint(p))
@@ -305,23 +320,33 @@ func (s *Server) route(pattern string, h handler, mode authMode, bodyLimit ...in
 				lvl = slog.LevelError
 			}
 			s.log.Log(ctx, lvl, "request", "request_id", id, "method", r.Method, "route", path,
-				"status", code, "replayed", sw.Header().Get(replayedHeader) == "true",
+				"key", keyID, "status", code, "replayed", sw.Header().Get(replayedHeader) == "true",
 				"duration_ms", float64(time.Since(start).Microseconds())/1000)
 		}()
 		switch mode {
-		case authKey:
-			scope, ok := s.authorized(r)
-			if !ok {
+		case authNone:
+		case authOperator:
+			p, err := s.adminAllowed(r)
+			if err != nil {
+				s.fail(sw, r, err)
+				return
+			}
+			if p != nil {
+				keyID = p.id
+			}
+		default:
+			p := s.authorized(r)
+			if p == nil {
 				sw.Header().Set("WWW-Authenticate", `Bearer realm="ledgerd"`)
 				writeError(sw, r, http.StatusUnauthorized, "unauthenticated", "missing or invalid API key")
 				return
 			}
-			r = r.WithContext(context.WithValue(r.Context(), scopeKey, scope))
-		case authAdmin:
-			if err := s.adminAllowed(r); err != nil {
-				s.fail(sw, r, err)
+			keyID = p.id
+			if perm := mode.permission(); !p.has(perm) {
+				s.fail(sw, r, errPermission(p, perm))
 				return
 			}
+			r = r.WithContext(context.WithValue(r.Context(), principalKey, p))
 		}
 		if r.Method == http.MethodPost {
 			r.Body = http.MaxBytesReader(sw, r.Body, limit)
@@ -332,39 +357,40 @@ func (s *Server) route(pattern string, h handler, mode authMode, bodyLimit ...in
 	})
 }
 
-// authorized compares the bearer token against every key in constant time
-// and returns the caller's idempotency scope: a fingerprint of its key, so
-// two clients can never see each other's idempotent results.
-func (s *Server) authorized(r *http.Request) (string, bool) {
+// authorized returns the key the bearer token belongs to, or nil. The
+// token is compared with every key in constant time.
+func (s *Server) authorized(r *http.Request) *principal {
 	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !ok || tok == "" {
-		return "", false
+		return nil
 	}
-	sum := sha256.Sum256([]byte(tok))
-	match := 0
-	for _, k := range s.keys {
-		match |= subtle.ConstantTimeCompare(sum[:], k[:])
-	}
-	return hex.EncodeToString(sum[:8]), match == 1
+	return s.keys.Load().lookup(tok)
 }
 
-func (s *Server) adminAllowed(r *http.Request) error {
+// adminAllowed admits a request to /v1/admin: with the admin token when one
+// is set, otherwise from loopback with an API key holding the admin
+// permission, which it returns.
+func (s *Server) adminAllowed(r *http.Request) (*principal, error) {
 	if s.admin != nil {
 		tok, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		sum := sha256.Sum256([]byte(tok))
 		if subtle.ConstantTimeCompare(sum[:], s.admin[:]) != 1 {
-			return &apiError{http.StatusUnauthorized, "unauthenticated", "missing or invalid admin token"}
+			return nil, &apiError{http.StatusUnauthorized, "unauthenticated", "missing or invalid admin token"}
 		}
-		return nil
+		return nil, nil
 	}
-	if _, ok := s.authorized(r); !ok {
-		return &apiError{http.StatusUnauthorized, "unauthenticated", "missing or invalid API key"}
+	p := s.authorized(r)
+	if p == nil {
+		return nil, &apiError{http.StatusUnauthorized, "unauthenticated", "missing or invalid API key"}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if ip := net.ParseIP(host); err != nil || ip == nil || !ip.IsLoopback() {
-		return &apiError{http.StatusForbidden, "permission_denied", "admin endpoints are served only on loopback unless LEDGERD_ADMIN_TOKEN is set"}
+		return p, &apiError{http.StatusForbidden, "permission_denied", "admin endpoints are served only on loopback unless LEDGERD_ADMIN_TOKEN is set"}
 	}
-	return nil
+	if !p.has(PermAdmin) {
+		return p, errPermission(p, PermAdmin)
+	}
+	return p, nil
 }
 
 // apiError carries an HTTP status and stable code.
@@ -515,13 +541,18 @@ func idem(r *http.Request, params any) (*ledger.Idem, error) {
 	fmt.Fprintf(h, "%s %s\n", r.Method, r.URL.Path)
 	h.Write(canon)
 	i := &ledger.Idem{Key: k}
-	i.Scope, _ = r.Context().Value(scopeKey).(string)
+	if p := caller(r); p != nil {
+		i.Scope = p.scope
+	}
 	copy(i.Hash[:], h.Sum(nil))
 	return i, nil
 }
 
 // do runs a command with the request's idempotency key, marking replays.
 func (s *Server) do(w http.ResponseWriter, r *http.Request, cmd ledger.Command, params any) (ledger.Outcome, error) {
+	if err := s.authorizeCommand(r, &cmd); err != nil {
+		return ledger.Outcome{}, err
+	}
 	id, err := idem(r, params)
 	if err != nil {
 		return ledger.Outcome{}, err
@@ -614,6 +645,9 @@ func (s *Server) getAccount(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	if err := requireAccount(r, id); err != nil {
+		return err
+	}
 	asOf, err := queryUint(r, "as_of_seq", 0, 1<<63)
 	if err != nil {
 		return err
@@ -672,6 +706,9 @@ func (s *Server) limits(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	if err := requireAccount(r, id); err != nil {
+		return err
+	}
 	cur, changes, err := s.l.LimitHistory(id)
 	if err != nil {
 		return err
@@ -683,6 +720,9 @@ func (s *Server) limits(w http.ResponseWriter, r *http.Request) error {
 func (s *Server) statement(w http.ResponseWriter, r *http.Request) error {
 	id, err := pathID(r)
 	if err != nil {
+		return err
+	}
+	if err := requireAccount(r, id); err != nil {
 		return err
 	}
 	after, err := queryUint(r, "after_seq", 0, 1<<63)
@@ -770,6 +810,9 @@ func (s *Server) getTransfer(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	if err := s.requireTransfer(r, id); err != nil {
+		return err
+	}
 	tr, err := s.l.Transfer(id)
 	if err != nil {
 		return err
@@ -855,6 +898,9 @@ func (s *Server) reverseTransfer(w http.ResponseWriter, r *http.Request) error {
 func (s *Server) reconcile(w http.ResponseWriter, r *http.Request) error {
 	id, err := pathID(r)
 	if err != nil {
+		return err
+	}
+	if err := requireAccount(r, id); err != nil {
 		return err
 	}
 	camt, err := statementType(r)

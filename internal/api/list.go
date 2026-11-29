@@ -80,9 +80,12 @@ func (s *Server) position(kind cursorKind, q listQuery) (string, error) {
 func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) error {
 	q, err := parseListQuery(r, func(name string) bool {
 		_, meta := metadataParam(name)
-		return name == "currency" || meta
+		return name == "currency" || name == "prefix" || meta
 	})
 	if err != nil {
+		return err
+	}
+	if err := requireFilter(r, "prefix", q.filters["prefix"]); err != nil {
 		return err
 	}
 	var f ledger.AccountFilter
@@ -97,7 +100,11 @@ func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) error {
 		if v == "" {
 			return badRequest("%s must not be empty", name)
 		}
-		f.Currency = v
+		if name == "prefix" {
+			f.Prefix = v
+		} else {
+			f.Currency = v
+		}
 	}
 	after, err := s.position(cursorAccounts, q)
 	if err != nil {
@@ -148,6 +155,9 @@ func (s *Server) listTransfers(w http.ResponseWriter, r *http.Request) error {
 			return badRequest("order must be asc or desc")
 		}
 		delete(q.filters, "order")
+	}
+	if err := requireFilter(r, "account", q.filters["account"]); err != nil {
+		return err
 	}
 	var f ledger.TransferFilter
 	for name, v := range q.filters {
@@ -286,6 +296,16 @@ func parseEntryQuery(r *http.Request, paged bool) (ledger.EntryFilter, uint64, i
 			f.AlertMonitor = v
 		case "alert_account":
 			f.AlertAccount = v
+		}
+	}
+	if err := requireFilter(r, "account", f.Account); err != nil {
+		return f, 0, 0, err
+	}
+	if f.Alerts != "" {
+		// Alerts select entries of their own, so a scoped key names the
+		// account whose monitors it wants.
+		if err := requireFilter(r, "alert_account", f.AlertAccount); err != nil {
+			return f, 0, 0, err
 		}
 	}
 	return f, after, q.limit, nil

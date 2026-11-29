@@ -178,6 +178,27 @@ func (s *ordset[K]) ascend(after K, all bool) iter.Seq[K] {
 	}
 }
 
+// ascendFrom yields the keys at least from in increasing order.
+func (s *ordset[K]) ascendFrom(from K) iter.Seq[K] {
+	return func(yield func(K) bool) {
+		if s == nil {
+			return
+		}
+		ci := s.chunkFor(from)
+		i := 0
+		if ci < len(s.chunks) {
+			i, _ = slices.BinarySearch(s.chunks[ci], from)
+		}
+		for ; ci < len(s.chunks); ci, i = ci+1, 0 {
+			for _, k := range s.chunks[ci][i:] {
+				if !yield(k) {
+					return
+				}
+			}
+		}
+	}
+}
+
 // descend yields the keys less than before in decreasing order, or every key
 // when all is true.
 func (s *ordset[K]) descend(before K, all bool) iter.Seq[K] {

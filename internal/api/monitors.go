@@ -40,6 +40,9 @@ func (s *Server) listMonitors(w http.ResponseWriter, r *http.Request) error {
 	if filtered && !ledger.ValidID(acct) {
 		return badRequest("%q is not a valid account id", acct)
 	}
+	if err := requireFilter(r, "account", acct); err != nil {
+		return err
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"monitors": s.l.Monitors(acct), "alert_head_seq": s.l.AlertHead()})
 	return nil
 }
@@ -47,6 +50,9 @@ func (s *Server) listMonitors(w http.ResponseWriter, r *http.Request) error {
 func (s *Server) getMonitor(w http.ResponseWriter, r *http.Request) error {
 	id, err := pathID(r)
 	if err != nil {
+		return err
+	}
+	if err := s.requireMonitor(r, id); err != nil {
 		return err
 	}
 	m, err := s.l.Monitor(id)
@@ -97,6 +103,9 @@ func (s *Server) listAlerts(w http.ResponseWriter, r *http.Request) error {
 		case "account":
 			f.Account = v
 		}
+	}
+	if err := requireFilter(r, "account", f.Account); err != nil {
+		return err
 	}
 	page, err := s.l.Alerts(f, after, q.limit)
 	if err != nil {

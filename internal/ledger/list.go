@@ -3,6 +3,7 @@ package ledger
 import (
 	"fmt"
 	"slices"
+	"strings"
 )
 
 // Listings page through the secondary indexes (index.go) under the read lock.
@@ -36,12 +37,18 @@ var listScanBudget = func(limit int) int { return max(limit*listScanFactor, minL
 // AccountFilter selects accounts. Empty fields match everything; an account
 // must match every field given.
 type AccountFilter struct {
+	// Prefix matches accounts whose ID begins with it. The walk starts at
+	// the prefix and stops past it, so it costs the matches, not a scan.
+	Prefix   string
 	Currency string
 	// Metadata pairs must all be present with exactly these values.
 	Metadata map[string]string
 }
 
 func (f *AccountFilter) validate() *Error {
+	if f.Prefix != "" && !ValidID(f.Prefix) {
+		return errf(CodeInvalid, "%q is not a valid account id prefix", f.Prefix)
+	}
 	if f.Currency != "" {
 		if err := validateCurrency(f.Currency); err != nil {
 			return err
@@ -62,6 +69,9 @@ func (f *AccountFilter) validate() *Error {
 }
 
 func (f *AccountFilter) matches(a *Account) bool {
+	if !strings.HasPrefix(a.ID, f.Prefix) {
+		return false
+	}
 	if f.Currency != "" && a.Currency != f.Currency {
 		return false
 	}
@@ -123,7 +133,14 @@ func (l *Ledger) ListAccounts(f AccountFilter, after string, limit int) (Account
 
 	budget := listScanBudget(limit)
 	scanned := 0
-	for id := range src.ascend(after, after == "") {
+	walk := src.ascend(after, after == "")
+	if f.Prefix != "" && after < f.Prefix {
+		walk = src.ascendFrom(f.Prefix)
+	}
+	for id := range walk {
+		if !strings.HasPrefix(id, f.Prefix) {
+			break // every ID walked sorts at or after the prefix, so none after this has it
+		}
 		a := st.accounts[id]
 		if f.matches(&a.Account) {
 			if len(page.Accounts) == limit {

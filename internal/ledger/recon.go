@@ -825,6 +825,18 @@ func (l *Ledger) Recons(f ReconFilter, after uint64, limit int) (ReconPage, erro
 	return page, nil
 }
 
+// ReconAccount returns the account a saved reconciliation run is for,
+// without copying the run.
+func (l *Ledger) ReconAccount(id string) (string, error) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	n, ok := l.st.reconByID[id]
+	if !ok {
+		return "", errf(CodeNotFound, "reconciliation %s does not exist", id)
+	}
+	return l.st.recons[n-1].def.spec.Account, nil
+}
+
 // Recon returns one saved run with its matches and breaks.
 func (l *Ledger) Recon(id string) (*ReconRun, error) {
 	l.mu.RLock()

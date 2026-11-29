@@ -8,6 +8,32 @@ current formats.
 
 ## Unreleased
 
+### Access control and tamper evidence (#29)
+
+#### Added
+
+- Scoped API keys: `LEDGERD_KEY_FILE` names a JSON file of keys, each with
+  an `id`, a `secret`, `permissions` (`read`, `write`, `reconcile`,
+  `admin`) and optional `accounts` prefixes. Every route needs one
+  permission (403 `permission_denied` without it), and with prefixes every
+  account a request reads or changes, including each posting and
+  precondition of a transfer or batch and the postings of a transfer being
+  posted, voided, increased, extended or reversed, must begin with one of
+  them. The check runs in the API layer before the ledger sees a command.
+  Scoped keys must narrow listings and feeds to their accounts, see
+  transfers, monitors and runs outside their scope as not found, and cannot
+  call the metrics, the export or webhooks. The file is strict JSON and
+  checked whole before storage opens. `LEDGERD_API_KEYS` keys keep every
+  permission and are named `env-1`, `env-2`...; either source may be used
+  alone. Request logs carry the key's `id`.
+- `GET /v1/accounts?prefix=` lists the accounts whose ID begins with the
+  prefix, walking only those.
+
+#### Changed
+
+- Without `LEDGERD_ADMIN_TOKEN`, `/v1/admin` from loopback needs a key with
+  the `admin` permission (every `LEDGERD_API_KEYS` key has it).
+
 ### Reconciliation v2 (#28)
 
 #### Added

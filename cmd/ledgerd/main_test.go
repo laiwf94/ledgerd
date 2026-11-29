@@ -46,21 +46,22 @@ func TestLoadConfig(t *testing.T) {
 
 func TestLoadConfigErrors(t *testing.T) {
 	cases := map[string]map[string]string{
-		"LEDGERD_API_KEYS is required":          {},
-		"LEDGERD_IDEMPOTENCY_TTL must be":       {"LEDGERD_API_KEYS": "k", "LEDGERD_IDEMPOTENCY_TTL": "5s"},
-		"LEDGERD_IDEMPOTENCY_TTL must be ":      {"LEDGERD_API_KEYS": "k", "LEDGERD_IDEMPOTENCY_TTL": "soon"},
-		"LEDGERD_MAX_BATCH must be":             {"LEDGERD_API_KEYS": "k", "LEDGERD_MAX_BATCH": "0"},
-		"LEDGERD_LOG_LEVEL":                     {"LEDGERD_API_KEYS": "k", "LEDGERD_LOG_LEVEL": "loud"},
-		"LEDGERD_SNAPSHOT_EVERY must be":        {"LEDGERD_API_KEYS": "k", "LEDGERD_SNAPSHOT_EVERY": "-1"},
-		"LEDGERD_SEGMENT_BYTES must be":         {"LEDGERD_API_KEYS": "k", "LEDGERD_SEGMENT_BYTES": "4095"},
-		"LEDGERD_SEGMENT_BYTES must be ":        {"LEDGERD_API_KEYS": "k", "LEDGERD_SEGMENT_BYTES": "big"},
-		"LEDGERD_CURSOR_SECRET must be":         {"LEDGERD_API_KEYS": "k", "LEDGERD_CURSOR_SECRET": "short"},
-		"LEDGERD_WEBHOOK_TIMEOUT must be":       {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_TIMEOUT": "10m"},
-		"LEDGERD_WEBHOOK_BACKOFF must be":       {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_BACKOFF": "later"},
-		"LEDGERD_WEBHOOK_BACKOFF_MAX must be":   {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_BACKOFF_MAX": "0s"},
-		"LEDGERD_WEBHOOK_BACKOFF_MAX must not":  {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_BACKOFF": "1m", "LEDGERD_WEBHOOK_BACKOFF_MAX": "1s"},
-		"LEDGERD_WEBHOOK_MAX_ATTEMPTS must be":  {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_MAX_ATTEMPTS": "0"},
-		"LEDGERD_WEBHOOK_MAX_ATTEMPTS must be ": {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_MAX_ATTEMPTS": "many"},
+		"LEDGERD_API_KEYS or LEDGERD_KEY_FILE is required": {},
+		"LEDGERD_KEY_FILE: api: opening":                   {"LEDGERD_KEY_FILE": "/does/not/exist.json"},
+		"LEDGERD_IDEMPOTENCY_TTL must be":                  {"LEDGERD_API_KEYS": "k", "LEDGERD_IDEMPOTENCY_TTL": "5s"},
+		"LEDGERD_IDEMPOTENCY_TTL must be ":                 {"LEDGERD_API_KEYS": "k", "LEDGERD_IDEMPOTENCY_TTL": "soon"},
+		"LEDGERD_MAX_BATCH must be":                        {"LEDGERD_API_KEYS": "k", "LEDGERD_MAX_BATCH": "0"},
+		"LEDGERD_LOG_LEVEL":                                {"LEDGERD_API_KEYS": "k", "LEDGERD_LOG_LEVEL": "loud"},
+		"LEDGERD_SNAPSHOT_EVERY must be":                   {"LEDGERD_API_KEYS": "k", "LEDGERD_SNAPSHOT_EVERY": "-1"},
+		"LEDGERD_SEGMENT_BYTES must be":                    {"LEDGERD_API_KEYS": "k", "LEDGERD_SEGMENT_BYTES": "4095"},
+		"LEDGERD_SEGMENT_BYTES must be ":                   {"LEDGERD_API_KEYS": "k", "LEDGERD_SEGMENT_BYTES": "big"},
+		"LEDGERD_CURSOR_SECRET must be":                    {"LEDGERD_API_KEYS": "k", "LEDGERD_CURSOR_SECRET": "short"},
+		"LEDGERD_WEBHOOK_TIMEOUT must be":                  {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_TIMEOUT": "10m"},
+		"LEDGERD_WEBHOOK_BACKOFF must be":                  {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_BACKOFF": "later"},
+		"LEDGERD_WEBHOOK_BACKOFF_MAX must be":              {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_BACKOFF_MAX": "0s"},
+		"LEDGERD_WEBHOOK_BACKOFF_MAX must not":             {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_BACKOFF": "1m", "LEDGERD_WEBHOOK_BACKOFF_MAX": "1s"},
+		"LEDGERD_WEBHOOK_MAX_ATTEMPTS must be":             {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_MAX_ATTEMPTS": "0"},
+		"LEDGERD_WEBHOOK_MAX_ATTEMPTS must be ":            {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_MAX_ATTEMPTS": "many"},
 	}
 	for want, e := range cases {
 		if _, err := loadConfig(env(e)); err == nil || !strings.Contains(err.Error(), strings.TrimSpace(want)) {
@@ -263,5 +264,63 @@ func TestCursorsSurviveRestart(t *testing.T) {
 	defer stop()
 	if code, m := page(addr, cur); code != 200 || fmt.Sprint(ids(m)) != "[a2]" {
 		t.Fatalf("cursor under the same secret after restart: %d %v", code, m)
+	}
+}
+
+func TestRunWithKeyFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "keys.json")
+	file := `{"keys":[
+		{"id":"ops","secret":"` + key + `","permissions":["read","write"]},
+		{"id":"reports","secret":"reporting-key-0123456","permissions":["read"],"accounts":["merchant:"]}]}`
+	if err := os.WriteFile(path, []byte(file), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := loadConfig(env(map[string]string{"LEDGERD_KEY_FILE": path}))
+	if err != nil || len(c.keys) != 2 || len(c.apiKeys) != 0 {
+		t.Fatalf("keys %+v, err %v", c.keys, err)
+	}
+	if err := os.WriteFile(path, []byte(`{"keys":[{"id":"ops","secret":"`+key+`","permissions":["read"],"acounts":["x"]}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadConfig(env(map[string]string{"LEDGERD_KEY_FILE": path})); err == nil || !strings.Contains(err.Error(), `unknown field "acounts"`) {
+		t.Fatalf("misspelt field: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(file), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	addr, stop, logs := start(t, map[string]string{"LEDGERD_ADDR": "127.0.0.1:0", "LEDGERD_KEY_FILE": path})
+	base := "http://" + addr
+	for _, body := range []string{`{"id":"merchant:1","currency":"EUR","normal_balance":"credit"}`, `{"id":"float","currency":"EUR","normal_balance":"debit"}`} {
+		if code, out := call(t, "POST", base+"/v1/accounts", body); code != 201 {
+			t.Fatalf("create: %d %s", code, out)
+		}
+	}
+	as := func(method, url, body string) (int, string) {
+		req, _ := http.NewRequest(method, url, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer reporting-key-0123456")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	if code, out := as("GET", base+"/v1/accounts/merchant:1", ""); code != 200 {
+		t.Fatalf("read in scope: %d %s", code, out)
+	}
+	if code, out := as("GET", base+"/v1/accounts/float", ""); code != 403 || !strings.Contains(out, "outside the scope of API key reports") {
+		t.Fatalf("read out of scope: %d %s", code, out)
+	}
+	if code, out := as("POST", base+"/v1/transfers", `{"currency":"EUR","postings":[{"account":"float","direction":"debit","amount":1},{"account":"merchant:1","direction":"credit","amount":1}]}`); code != 403 || !strings.Contains(out, "lacks the write permission") {
+		t.Fatalf("transfer with a read key: %d %s", code, out)
+	}
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logs.String(), `"key":"reports"`) || strings.Contains(logs.String(), "reporting-key-0123456") {
+		t.Fatalf("the key id is not logged, or the secret is: %s", logs.String())
 	}
 }

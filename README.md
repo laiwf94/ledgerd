@@ -119,7 +119,8 @@ and that replaying the log reproduces each snapshot exactly. It exits 0 for
 sound, 1 for damaged and 2 for repairable (a normal start fixes it without
 losing an acknowledged write).
 
-The HTTP layer checks API keys in constant time, rejects loose JSON, bounds
+The HTTP layer checks API keys in constant time, limits each key to its
+permissions and account prefixes, rejects loose JSON, bounds
 every size and wait, and emits JSON logs with request IDs and Prometheus
 metrics.
 
@@ -166,10 +167,40 @@ Configuration is environment variables, listed in
 All `/v1` endpoints take `Authorization: Bearer <key>`. Write endpoints take
 JSON bodies and an optional `Idempotency-Key` header.
 
+### API keys and scopes
+
+Keys in `LEDGERD_API_KEYS` can do everything. For anything narrower, put
+keys in a JSON file named by `LEDGERD_KEY_FILE` (either or both may be set):
+
+```json
+{"keys": [
+  {"id": "ops",     "secret": "...", "permissions": ["read", "write", "reconcile", "admin"]},
+  {"id": "reports", "secret": "...", "permissions": ["read"], "accounts": ["merchant:42:", "fees:42"]}
+]}
+```
+
+Each route needs one permission: `read` for every `GET` except webhooks,
+`write` for accounts, limits, transfers and balance monitors, `reconcile` for
+`.../reconcile` and confirming or reopening matches, and `admin` for
+webhooks and, without `LEDGERD_ADMIN_TOKEN`, `/v1/admin` from loopback. A key
+without the permission gets 403 `permission_denied`. `accounts`, when given,
+are ID prefixes: every account a request reads or changes, including every
+posting and precondition of a transfer or batch, must begin with one of
+them, or the request gets 403 before the ledger sees it. A scoped key must
+narrow listings and feeds to its accounts (`?prefix=` on `GET /v1/accounts`,
+`?account=` on transfers, entries, the stream, monitors, alerts and
+reconciliations, and `alert_account=` with `alerts=`); a transfer, monitor or
+run outside its scope answers 404 as if it did not exist; and the metrics,
+the export and webhooks, which cover every account, need a key without
+prefixes. Request logs name the key by `id`, never its secret. The file is
+strict JSON (an unknown field such as a misspelt `acounts` stops the server
+from starting); secrets are at least 16 characters and distinct; at most
+1,000 keys of 64 prefixes each.
+
 | Endpoint | Purpose |
 |---|---|
 | `POST /v1/accounts` | Open an account; `"exchange": true` for a currency exchange account. |
-| `GET /v1/accounts` | List accounts in ID order with balances; `?currency=&metadata[key]=value&limit=&cursor=`. Pages carry `has_more` and an opaque, signed `next_cursor`. |
+| `GET /v1/accounts` | List accounts in ID order with balances; `?prefix=&currency=&metadata[key]=value&limit=&cursor=`, where `prefix=` walks only the IDs that begin with it. Pages carry `has_more` and an opaque, signed `next_cursor`. |
 | `GET /v1/accounts/{id}` | Account, balance, `status` (`open`, `frozen`, `closed`, with `status_reason` and `status_changed_at`) and `limits` (`overdraft`, `credit`, null where none); `?as_of_seq=N` for all of them as of entry N. |
 | `GET /v1/accounts/{id}/statement` | Entries touching the account with running balances; `?after_seq=&limit=`. |
 | `POST /v1/accounts/{id}/limits` | Set one balance limit: `{"kind":"overdraft"\|"credit","amount":N}`, or `"unlimited":true` to remove it; optional reason. Takes effect from the next journal entry (`limits.effective_seq`); an account already past a lowered limit can only move back towards it. |
@@ -206,7 +237,7 @@ JSON bodies and an optional `Idempotency-Key` header.
 | `POST /v1/transfers/{id}/increase` | Reserve more on a pending transfer: `{"amount":n}` for two postings, or balanced per-posting `postings`. Checked against limits; balancing holds can't grow. |
 | `POST /v1/transfers/{id}/extend` | Move a pending transfer's timeout to `{"timeout_seconds":n}` from now; it must be later than the current one. |
 | `POST /v1/transfers/{id}/reverse` | Reverse a posted transfer, fully or partly, as a new linked transfer. |
-| `GET /v1/admin/invariants` | Run the invariant checker. Admin token, or loopback without one. |
+| `GET /v1/admin/invariants` | Run the invariant checker. Admin token, or loopback with an `admin` key without one. |
 | `GET /healthz`, `GET /readyz`, `GET /metrics` | Liveness, readiness (fails after a storage error), Prometheus metrics. |
 
 Listings return one page at a time. Pass `next_cursor` back unchanged with
