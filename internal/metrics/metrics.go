@@ -19,13 +19,28 @@ type Registry struct {
 	counters   map[string]*Counter
 	histograms map[string]*Histogram
 	gauges     map[string]func() float64
+	families   map[string]family
 	help       map[string]string
+}
+
+// Sample is one series of a family: its labels, rendered as given, and its
+// value.
+type Sample struct {
+	Labels string
+	Value  float64
+}
+
+// family is a set of series whose labels are only known at scrape time,
+// such as one per API key, so series can come and go.
+type family struct {
+	typ string
+	fn  func() []Sample
 }
 
 // New returns an empty registry.
 func New() *Registry {
 	return &Registry{counters: map[string]*Counter{}, histograms: map[string]*Histogram{},
-		gauges: map[string]func() float64{}, help: map[string]string{}}
+		gauges: map[string]func() float64{}, families: map[string]family{}, help: map[string]string{}}
 }
 
 // Counter is a monotonically increasing count.
@@ -110,6 +125,25 @@ func (r *Registry) LabeledGauge(name, labels, help string, fn func() float64) {
 	r.help[name] = help
 }
 
+// CounterFamily registers a counter whose series are read at scrape time:
+// fn returns one sample per label set. A series that fn stops returning is
+// no longer exposed, which bounds the output by what fn holds.
+func (r *Registry) CounterFamily(name, help string, fn func() []Sample) {
+	r.family(name, "counter", help, fn)
+}
+
+// GaugeFamily is CounterFamily for a gauge.
+func (r *Registry) GaugeFamily(name, help string, fn func() []Sample) {
+	r.family(name, "gauge", help, fn)
+}
+
+func (r *Registry) family(name, typ, help string, fn func() []Sample) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.families[name] = family{typ: typ, fn: fn}
+	r.help[name] = help
+}
+
 func series(name, labels string) string {
 	if labels == "" {
 		return name
@@ -146,6 +180,18 @@ func (r *Registry) Write(w io.Writer) error {
 		name, _ := splitSeries(k)
 		header(name, "gauge")
 		fmt.Fprintf(&b, "%s %s\n", k, formatFloat(r.gauges[k]()))
+	}
+	for _, name := range sortedKeys(r.families) {
+		f := r.families[name]
+		samples := f.fn()
+		if len(samples) == 0 {
+			continue
+		}
+		sort.Slice(samples, func(i, j int) bool { return samples[i].Labels < samples[j].Labels })
+		header(name, f.typ)
+		for _, smp := range samples {
+			fmt.Fprintf(&b, "%s %s\n", series(name, smp.Labels), formatFloat(smp.Value))
+		}
 	}
 	for _, k := range sortedKeys(r.histograms) {
 		name, labels := splitSeries(k)

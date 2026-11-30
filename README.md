@@ -220,6 +220,28 @@ move clients over, remove the old ID and reload again. `ledgerd_api_keys`,
 `ledgerd_api_key_generation` and `ledgerd_api_key_reloads_total{result}`
 show the state; a reload of 1,000 keys takes about 3 ms.
 
+### Rate limits
+
+Each key can have a token bucket, so one client flooding the server cannot
+fill the writer's queue for everyone else. `LEDGERD_RATE_LIMIT` sets the
+default for every key, `LEDGERD_API_KEYS` keys included: requests a second
+on average, decimals allowed. `LEDGERD_RATE_BURST` sets how many a key may
+make at once after being idle; it defaults to the rate rounded up. A key
+in the file can carry its own `"rate_limit": {"per_second": 50, "burst":
+200}`, or `{"per_second": 0}` to be exempt from the default. Without
+either there is no limit. Every authenticated request takes one token
+(reads, writes and refused requests alike), and a batch one per transfer,
+up to the burst. A request that finds too few tokens gets 429
+`rate_limited` with `Retry-After` in whole seconds, before its body is read
+or the ledger sees it; a batch refused for its size has changed nothing.
+Requests without a valid key never reach a bucket, and the server holds at
+most one bucket per limited key. A reload hands each key's bucket on with
+the tokens it had, so editing the file never refills a noisy key, and a
+change to a key's `rate_limit` alone leaves its entry streams open.
+`ledgerd_rate_limit_requests_total{key,result}` (`allowed` or `limited`),
+`ledgerd_rate_limit_tokens{key}` and `ledgerd_rate_limit_buckets` show the
+buckets, by key ID.
+
 | Endpoint | Purpose |
 |---|---|
 | `POST /v1/accounts` | Open an account; `"exchange": true` for a currency exchange account. |

@@ -70,6 +70,9 @@ type KeySpec struct {
 	Permissions []Permission `json:"permissions"`
 	// Accounts are account ID prefixes. Empty means every account.
 	Accounts []string `json:"accounts,omitempty"`
+	// RateLimit is the key's token bucket. Nil means the server's default
+	// (Config.RateLimit); per_second 0 exempts the key from it.
+	RateLimit *RateLimit `json:"rate_limit,omitempty"`
 }
 
 // keyFile is the key file's layout.
@@ -130,8 +133,8 @@ func EnvKeys(secrets []string) []KeySpec {
 // CheckKeys reports whether a key set and admin token are acceptable to New:
 // at least one key and at most MaxKeys; IDs valid and distinct; secrets at
 // least 16 characters, distinct and different from the admin token; known
-// permissions without repeats; and account prefixes that are valid account
-// IDs, without repeats.
+// permissions without repeats; account prefixes that are valid account
+// IDs, without repeats; and rate limits within bounds (RateLimit.Check).
 func CheckKeys(keys []KeySpec, adminToken string) error {
 	if len(keys) == 0 {
 		return errors.New("api: at least one API key is required")
@@ -179,6 +182,11 @@ func CheckKeys(keys []KeySpec, adminToken string) error {
 				return fmt.Errorf("api: key %s: account prefix %s is given twice", k.ID, a)
 			}
 		}
+		if k.RateLimit != nil {
+			if err := k.RateLimit.Check(); err != nil {
+				return fmt.Errorf("api: key %s: rate_limit: %w", k.ID, err)
+			}
+		}
 	}
 	if adminToken == "" {
 		return nil
@@ -204,6 +212,11 @@ type principal struct {
 	// hash is the secret's SHA-256, so a reload can tell whether a key
 	// held by an open stream is still in the set unchanged.
 	hash [sha256.Size]byte
+	// limit is the rate limit the key runs under; bucket is its token
+	// bucket, nil when it is not limited. The bucket outlives the set: a
+	// reload hands it to the key with the same ID.
+	limit  RateLimit
+	bucket *bucket
 }
 
 // same reports whether two principals are the same key with the same
@@ -249,13 +262,16 @@ type keyset struct {
 	replaced   chan struct{}
 }
 
-func newKeyset(specs []KeySpec, generation uint64) *keyset {
+// newKeyset builds a set whose keys without a rate limit of their own run
+// under def. Buckets are attached by limiter.attach before it is published.
+func newKeyset(specs []KeySpec, generation uint64, def RateLimit) *keyset {
 	ks := &keyset{hashes: make([][sha256.Size]byte, len(specs)), keys: make([]principal, len(specs)),
 		generation: generation, replaced: make(chan struct{})}
 	for i, k := range specs {
 		sum := sha256.Sum256([]byte(k.Secret))
 		ks.hashes[i] = sum
-		p := principal{id: k.ID, scope: hex.EncodeToString(sum[:8]), prefixes: slices.Clone(k.Accounts), hash: sum}
+		p := principal{id: k.ID, scope: hex.EncodeToString(sum[:8]), prefixes: slices.Clone(k.Accounts), hash: sum,
+			limit: effectiveLimit(k, def)}
 		for _, perm := range k.Permissions {
 			p.perms |= permBit(perm)
 		}

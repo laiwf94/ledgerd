@@ -12,6 +12,9 @@
 //	LEDGERD_KEY_FILE         JSON file of scoped API keys with permissions and account prefixes (see README);
 //	                         LEDGERD_API_KEYS, LEDGERD_KEY_FILE or both must give at least one key;
 //	                         SIGHUP or POST /v1/admin/keys/reload reads the key file again without a restart
+//	LEDGERD_RATE_LIMIT       requests a second each API key may make on average (default 0: no limit); a key's
+//	                         "rate_limit" in the key file overrides it
+//	LEDGERD_RATE_BURST       requests a key may make at once after being idle (default LEDGERD_RATE_LIMIT, rounded up)
 //	LEDGERD_ADMIN_TOKEN      bearer token for /v1/admin; when unset, admin endpoints answer loopback clients only
 //	LEDGERD_CURSOR_SECRET    signs listing cursors, at least 16 characters; when unset the key is derived from the API keys
 //	LEDGERD_IDEMPOTENCY_TTL  how long idempotency keys are kept, e.g. 24h (default 24h, at most 720h)
@@ -72,6 +75,7 @@ type config struct {
 	apiKeys    []string
 	keys       []api.KeySpec
 	keyFile    string
+	rateLimit  api.RateLimit
 	adminToken string
 	cursorKey  string
 	exportSeed []byte
@@ -110,6 +114,23 @@ func loadConfig(getenv func(string) string) (config, error) {
 	}
 	if len(c.apiKeys) == 0 && len(c.keys) == 0 {
 		return c, errors.New("LEDGERD_API_KEYS or LEDGERD_KEY_FILE is required (comma-separated keys of at least 16 characters, or a JSON key file)")
+	}
+	if v := getenv("LEDGERD_RATE_LIMIT"); v != "" {
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil || !(f >= 0 && f <= api.MaxRatePerSecond) {
+			return c, fmt.Errorf("LEDGERD_RATE_LIMIT must be a number of requests a second between 0 (no limit) and %d", api.MaxRatePerSecond)
+		}
+		c.rateLimit.PerSecond = f
+	}
+	if v := getenv("LEDGERD_RATE_BURST"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > api.MaxRateBurst {
+			return c, fmt.Errorf("LEDGERD_RATE_BURST must be between 1 and %d", api.MaxRateBurst)
+		}
+		if c.rateLimit.PerSecond == 0 {
+			return c, errors.New("LEDGERD_RATE_BURST needs LEDGERD_RATE_LIMIT above 0")
+		}
+		c.rateLimit.Burst = n
 	}
 	c.adminToken = getenv("LEDGERD_ADMIN_TOKEN")
 	c.cursorKey = getenv("LEDGERD_CURSOR_SECRET")
@@ -271,7 +292,7 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 		loadKeys = func() ([]api.KeySpec, error) { return api.LoadKeyFile(cfg.keyFile) }
 	}
 	srv, err := api.New(api.Config{Ledger: l, APIKeys: cfg.apiKeys, Keys: cfg.keys, LoadKeys: loadKeys, AdminToken: cfg.adminToken,
-		CursorSecret: cfg.cursorKey, ExportSigner: signer, Logger: log, Metrics: reg})
+		RateLimit: cfg.rateLimit, CursorSecret: cfg.cursorKey, ExportSigner: signer, Logger: log, Metrics: reg})
 	if err != nil {
 		return err
 	}

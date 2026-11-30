@@ -9,10 +9,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/laiwf94/ledgerd/internal/api"
 	"github.com/laiwf94/ledgerd/internal/ledger"
 	"github.com/laiwf94/ledgerd/internal/webhook"
 )
@@ -27,19 +29,21 @@ func TestLoadConfig(t *testing.T) {
 	if c.addr != ":8080" || len(c.apiKeys) != 2 || c.idemTTL != ledger.DefaultIdempotencyTTL || c.maxBatch != ledger.DefaultMaxBatch || c.adminToken != "" ||
 		c.snapEvery != ledger.DefaultSnapshotEvery || c.segBytes != ledger.DefaultSegmentBytes ||
 		c.hookTimeout != webhook.DefaultTimeout || c.hookBackoff != webhook.DefaultBackoffBase || c.hookBackoffMax != webhook.DefaultBackoffMax ||
-		c.hookAttempts != webhook.DefaultMaxAttempts {
+		c.hookAttempts != webhook.DefaultMaxAttempts || !c.rateLimit.Unlimited() {
 		t.Fatalf("defaults wrong: %+v", c)
 	}
 	c, err = loadConfig(env(map[string]string{"LEDGERD_API_KEYS": "k", "LEDGERD_ADDR": ":9", "LEDGERD_DATA_DIR": "/d",
 		"LEDGERD_ADMIN_TOKEN": "t", "LEDGERD_IDEMPOTENCY_TTL": "1h", "LEDGERD_MAX_BATCH": "1", "LEDGERD_LOG_LEVEL": "debug",
 		"LEDGERD_SNAPSHOT_EVERY": "500", "LEDGERD_SEGMENT_BYTES": "1048576", "LEDGERD_CURSOR_SECRET": "cursor-secret-0123",
-		"LEDGERD_WEBHOOK_TIMEOUT": "3s", "LEDGERD_WEBHOOK_BACKOFF": "250ms", "LEDGERD_WEBHOOK_BACKOFF_MAX": "10m", "LEDGERD_WEBHOOK_MAX_ATTEMPTS": "7"}))
+		"LEDGERD_WEBHOOK_TIMEOUT": "3s", "LEDGERD_WEBHOOK_BACKOFF": "250ms", "LEDGERD_WEBHOOK_BACKOFF_MAX": "10m", "LEDGERD_WEBHOOK_MAX_ATTEMPTS": "7",
+		"LEDGERD_RATE_LIMIT": "2.5", "LEDGERD_RATE_BURST": "10"}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if c.addr != ":9" || c.dataDir != "/d" || c.adminToken != "t" || c.idemTTL != time.Hour || c.maxBatch != 1 || c.logLevel.String() != "DEBUG" ||
 		c.snapEvery != 500 || c.segBytes != 1<<20 || c.cursorKey != "cursor-secret-0123" ||
-		c.hookTimeout != 3*time.Second || c.hookBackoff != 250*time.Millisecond || c.hookBackoffMax != 10*time.Minute || c.hookAttempts != 7 {
+		c.hookTimeout != 3*time.Second || c.hookBackoff != 250*time.Millisecond || c.hookBackoffMax != 10*time.Minute || c.hookAttempts != 7 ||
+		c.rateLimit != (api.RateLimit{PerSecond: 2.5, Burst: 10}) {
 		t.Fatalf("overrides wrong: %+v", c)
 	}
 }
@@ -62,6 +66,11 @@ func TestLoadConfigErrors(t *testing.T) {
 		"LEDGERD_WEBHOOK_BACKOFF_MAX must not":             {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_BACKOFF": "1m", "LEDGERD_WEBHOOK_BACKOFF_MAX": "1s"},
 		"LEDGERD_WEBHOOK_MAX_ATTEMPTS must be":             {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_MAX_ATTEMPTS": "0"},
 		"LEDGERD_WEBHOOK_MAX_ATTEMPTS must be ":            {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_MAX_ATTEMPTS": "many"},
+		"LEDGERD_RATE_LIMIT must be":                       {"LEDGERD_API_KEYS": "k", "LEDGERD_RATE_LIMIT": "-1"},
+		"LEDGERD_RATE_LIMIT must be ":                      {"LEDGERD_API_KEYS": "k", "LEDGERD_RATE_LIMIT": "fast"},
+		"LEDGERD_RATE_LIMIT must be  ":                     {"LEDGERD_API_KEYS": "k", "LEDGERD_RATE_LIMIT": "NaN"},
+		"LEDGERD_RATE_BURST must be":                       {"LEDGERD_API_KEYS": "k", "LEDGERD_RATE_LIMIT": "5", "LEDGERD_RATE_BURST": "0"},
+		"LEDGERD_RATE_BURST needs":                         {"LEDGERD_API_KEYS": "k", "LEDGERD_RATE_BURST": "5"},
 	}
 	for want, e := range cases {
 		if _, err := loadConfig(env(e)); err == nil || !strings.Contains(err.Error(), strings.TrimSpace(want)) {
@@ -322,5 +331,55 @@ func TestRunWithKeyFile(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), `"key":"reports"`) || strings.Contains(logs.String(), "reporting-key-0123456") {
 		t.Fatalf("the key id is not logged, or the secret is: %s", logs.String())
+	}
+}
+
+func TestRunWithRateLimits(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "keys.json")
+	file := `{"keys":[
+		{"id":"ops","secret":"` + key + `","permissions":["read","write"],"rate_limit":{"per_second":0}},
+		{"id":"reports","secret":"reporting-key-0123456","permissions":["read"],"rate_limit":{"per_second":0.01,"burst":2}}]}`
+	if err := os.WriteFile(path, []byte(file), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	addr, stop, _ := start(t, map[string]string{"LEDGERD_ADDR": "127.0.0.1:0", "LEDGERD_KEY_FILE": path,
+		"LEDGERD_API_KEYS": "env-key-0123456789abc", "LEDGERD_RATE_LIMIT": "0.01", "LEDGERD_RATE_BURST": "1"})
+	base := "http://" + addr
+	as := func(secret string) (int, string, string) {
+		req, _ := http.NewRequest("GET", base+"/v1/accounts", nil)
+		req.Header.Set("Authorization", "Bearer "+secret)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, resp.Header.Get("Retry-After"), string(b)
+	}
+	for i := range 20 { // per_second 0 exempts ops from the default
+		if code, _, out := as(key); code != 200 {
+			t.Fatalf("ops request %d: %d %s", i, code, out)
+		}
+	}
+	for i := range 2 {
+		if code, _, out := as("reporting-key-0123456"); code != 200 {
+			t.Fatalf("reports request %d: %d %s", i, code, out)
+		}
+	}
+	code, retry, out := as("reporting-key-0123456")
+	if code != 429 || !strings.Contains(out, `"rate_limited"`) || retry == "" {
+		t.Fatalf("reports over its burst: %d, Retry-After %q, %s", code, retry, out)
+	}
+	if n, err := strconv.Atoi(retry); err != nil || n < 99 || n > 100 {
+		t.Fatalf("Retry-After %q, want about 100 s at 0.01 a second", retry)
+	}
+	if code, _, _ := as("env-key-0123456789abc"); code != 200 {
+		t.Fatal("env key's first request refused")
+	}
+	if code, _, out := as("env-key-0123456789abc"); code != 429 || !strings.Contains(out, "burst of 1") {
+		t.Fatalf("env key under the default: %d %s", code, out)
+	}
+	if err := stop(); err != nil {
+		t.Fatal(err)
 	}
 }

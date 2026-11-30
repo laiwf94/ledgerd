@@ -2324,6 +2324,7 @@ accounts, so all of these also cross power cuts and snapshots.
 | Group commit | 1,024 commands per fsync | |
 | Balance monitors | 100,000, at most 1,000 per account; description 256 chars | Every line on an account is evaluated against each of its monitors on the writer. |
 | API keys | 1,000 keys, 64 account prefixes each, key file 1 MiB | Every request compares its token with every key in constant time; a reload of 1,000 keys takes about 3 ms. |
+| Rate limit | 0 (none) to 1,000,000 requests a second, burst 1 to 1,000,000; one bucket per limited key | Token buckets live in memory, one per key in the current set. |
 | Request deadline | 5 s | A timed-out write may still commit; retry with the key to find out. |
 
 ## API keys and scopes
@@ -2413,6 +2414,42 @@ The cursor signing key is derived from the key secrets at start when
 before a reload still work after it, and only a restart with a different
 key set invalidates them.
 
+### Rate limits
+
+Every key in the current set may have a token bucket (`internal/api/ratelimit.go`):
+`burst` tokens at most, refilled continuously at `per_second`. The route
+wrapper takes one token right after authentication, before the permission
+check, the body limit and the handler, so a refused request costs a hash,
+a mutex and a JSON error and never queues on the writer. A batch takes one
+more per transfer once its body is decoded, up to the burst, so a client
+cannot buy a thousand writes with one token and a batch larger than the
+burst can still pass on a full bucket. If those extra tokens are not there,
+the batch is refused whole and counted as limited; the door token stays
+spent. `Retry-After` is the time until the missing tokens arrive, rounded
+up to whole seconds and at least 1.
+
+Buckets are attached to the `principal` of each limited key when a key set
+is built, before it is published, so admitting a request is a pointer
+dereference and one uncontended mutex: about 0.1 µs, 0.17 µs with four
+goroutines on one bucket (`BenchmarkRateLimitTake`, 4 vCPU), against 0.17
+µs for the key lookup itself. The map behind them is keyed by key ID and
+rebuilt on every reload from the new set alone, so it holds at most one
+bucket per limited key (1,000 file keys plus the `LEDGERD_API_KEYS` keys)
+however many tokens clients forge or keys are rotated: an unknown token is
+refused before a bucket is looked at. A key keeping its ID across a reload
+keeps its bucket and its tokens (cut to a lower burst, never raised), so a
+reload cannot be used to refill a flooding key. The metrics are read from
+that map at scrape time and drop with it.
+
+Fairness is per key, not per connection: `TestRateLimitFairnessUnderAFloodingKey`
+floods one key at 200 a second with 16 connections while a second key
+writes steadily; over 2.5 s the flooding key gets at most burst + rate ×
+time of its ~18,000 requests in (540 of a bound of 541), every one of the
+other key's writes is accepted, and the ledger holds exactly the admitted
+transfers. A client that wants more must be given a bigger bucket or more
+keys; buckets are not shared between servers, so behind several replicas
+the limit applies to each.
+
 ## Hardening
 
 - API keys (at least 16 characters) are compared as SHA-256 digests with
@@ -2423,6 +2460,8 @@ key set invalidates them.
   key). Without one they answer only loopback clients that present an API
   key with the `admin` permission. Behind a proxy or in a container, set the
   token.
+- Per-key token buckets refuse a flooding key with 429 before its body is
+  read; see [Rate limits](#rate-limits).
 - Strict JSON: unknown fields, trailing data, floats and strings for amounts
   are refused; bodies are capped before they are read.
 - Errors from storage or bugs return a generic message and the request ID;

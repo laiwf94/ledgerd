@@ -36,6 +36,15 @@ current formats.
   `ledgerd_api_key_reloads_total{result}` and
   `ledgerd_entry_stream_revoked_total`. A reload of 1,000 keys takes about
   3 ms.
+- Per-key rate limits: token buckets set by `LEDGERD_RATE_LIMIT` and
+  `LEDGERD_RATE_BURST` for every key, or a key's own `rate_limit`
+  (`per_second`, `burst`; `per_second` 0 exempts it) in the key file. Every
+  authenticated request takes a token and a batch one per transfer up to
+  the burst; a key out of tokens gets 429 `rate_limited` with
+  `Retry-After` before the ledger sees the request. At most one bucket per
+  limited key, kept with its tokens across reloads. New metrics
+  `ledgerd_rate_limit_requests_total{key,result}`,
+  `ledgerd_rate_limit_tokens{key}` and `ledgerd_rate_limit_buckets`.
 - `GET /v1/accounts?prefix=` lists the accounts whose ID begins with the
   prefix, walking only those.
 - Hash-chained log: every record now carries the SHA-256 of the previous

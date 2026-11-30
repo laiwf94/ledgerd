@@ -372,8 +372,8 @@ func TestAccountScopes(t *testing.T) {
 // idempotency space of the same secret given in LEDGERD_API_KEYS, so moving
 // a key into the key file does not replay or refuse anything differently.
 func TestIdempotencyScopeIsTheSecret(t *testing.T) {
-	a := newKeyset(EnvKeys([]string{apiKey}), 1)
-	b := newKeyset([]KeySpec{{ID: "renamed", Secret: apiKey, Permissions: []Permission{PermWrite}}}, 1)
+	a := newKeyset(EnvKeys([]string{apiKey}), 1, RateLimit{})
+	b := newKeyset([]KeySpec{{ID: "renamed", Secret: apiKey, Permissions: []Permission{PermWrite}}}, 1, RateLimit{})
 	if a.lookup(apiKey).scope != b.lookup(apiKey).scope {
 		t.Fatal("the idempotency scope depends on more than the secret")
 	}
@@ -390,7 +390,7 @@ func BenchmarkKeyLookup(b *testing.B) {
 		for i := range specs {
 			specs[i] = KeySpec{ID: fmt.Sprint("k", i), Secret: fmt.Sprintf("secret-%016d", i), Permissions: []Permission{PermRead}}
 		}
-		ks := newKeyset(specs, 1)
+		ks := newKeyset(specs, 1, RateLimit{})
 		tok := specs[n/2].Secret
 		b.Run(fmt.Sprint(n, "-keys"), func(b *testing.B) {
 			for b.Loop() {

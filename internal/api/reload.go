@@ -40,7 +40,8 @@ type KeyReload struct {
 	// Keys counts every key now accepted, LEDGERD_API_KEYS keys included.
 	Keys int `json:"keys"`
 	// Added, Removed and Changed are key IDs, sorted. A key is changed when
-	// its ID stays and its secret, permissions or account prefixes do not.
+	// its ID stays and its secret, permissions, account prefixes or rate
+	// limit do not. A changed rate limit alone leaves entry streams open.
 	Added   []string `json:"added"`
 	Removed []string `json:"removed"`
 	Changed []string `json:"changed"`
@@ -94,7 +95,8 @@ func (s *Server) ReloadKeys(trigger, by string) (KeyReload, error) {
 		return fail(err)
 	}
 	old := s.keys.Load()
-	next := newKeyset(specs, old.generation+1)
+	next := newKeyset(specs, old.generation+1, s.rl.def)
+	s.rl.attach(next)
 	s.keys.Store(next)
 	close(old.replaced) // after the store, so a stream that wakes sees the new set
 	rep := diffKeysets(old, next)
@@ -111,7 +113,7 @@ func diffKeysets(old, next *keyset) KeyReload {
 		switch q := old.byID(p.id); {
 		case q == nil:
 			rep.Added = append(rep.Added, p.id)
-		case !q.same(p):
+		case !q.same(p) || q.limit != p.limit:
 			rep.Changed = append(rep.Changed, p.id)
 		}
 	}

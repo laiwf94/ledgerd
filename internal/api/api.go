@@ -82,6 +82,12 @@ type Config struct {
 	StreamWriteTimeout time.Duration
 	// MaxStreams caps the open entry streams; DefaultMaxStreams when zero.
 	MaxStreams int
+	// RateLimit is the token bucket of every key without a rate_limit of
+	// its own, LEDGERD_API_KEYS keys included; the zero value means none.
+	// Reloads keep it.
+	RateLimit RateLimit
+	// Clock tells the rate limiter the time; time.Now when nil.
+	Clock func() time.Time
 	// ExportSigner signs export manifests. When nil the server makes a
 	// random key that lasts until it stops, which only suits tests and
 	// in-memory ledgers: files exported before a restart can no longer be
@@ -93,6 +99,7 @@ type Config struct {
 type Server struct {
 	l       *ledger.Ledger
 	keys    atomic.Pointer[keyset]
+	rl      *limiter
 	reload  keyReloader
 	admin   *[sha256.Size]byte
 	log     *slog.Logger
@@ -127,12 +134,22 @@ func New(cfg Config) (*Server, error) {
 	if err := CheckKeys(keys, cfg.AdminToken); err != nil {
 		return nil, err
 	}
+	if err := cfg.RateLimit.Check(); err != nil {
+		return nil, fmt.Errorf("api: the default rate limit: %w", err)
+	}
 	if cfg.CursorSecret != "" && len(cfg.CursorSecret) < minSecretLength {
 		return nil, fmt.Errorf("api: the cursor secret must be at least %d characters", minSecretLength)
 	}
 	s := &Server{l: cfg.Ledger, log: cfg.Logger, m: cfg.Metrics, timeout: cfg.Timeout, recon: make(chan struct{}, MaxConcurrentReconciles),
 		cursors: newCursorCodec(cfg.CursorSecret, secretsOf(keys))}
-	s.keys.Store(newKeyset(keys, 1))
+	clock := cfg.Clock
+	if clock == nil {
+		clock = time.Now
+	}
+	s.rl = newLimiter(cfg.RateLimit, clock)
+	first := newKeyset(keys, 1, s.rl.def)
+	s.rl.attach(first)
+	s.keys.Store(first)
 	s.reload = keyReloader{env: EnvKeys(cfg.APIKeys), load: cfg.LoadKeys, adminToken: cfg.AdminToken}
 	if cfg.AdminToken != "" {
 		sum := sha256.Sum256([]byte(cfg.AdminToken))
@@ -156,6 +173,7 @@ func New(cfg Config) (*Server, error) {
 		s.signer, _ = export.NewSigner(seed)
 	}
 	s.initReloadMetrics()
+	s.initRateMetrics()
 	s.mExports = s.m.Counter("ledgerd_exports_total", "", "Journal exports completed with a manifest.")
 	s.mExportFailed = s.m.Counter("ledgerd_exports_failed_total", "", "Journal exports that ended before their manifest.")
 	s.mExportEntries = s.m.Counter("ledgerd_export_entries_total", "", "Entries written by completed journal exports.")
@@ -342,6 +360,10 @@ func (s *Server) route(pattern string, h handler, mode authMode, bodyLimit ...in
 			}
 			if p != nil {
 				keyID = p.id
+				if err := s.admit(sw, p); err != nil {
+					s.fail(sw, r, err)
+					return
+				}
 				r = r.WithContext(context.WithValue(r.Context(), principalKey, p))
 			}
 		default:
@@ -352,6 +374,10 @@ func (s *Server) route(pattern string, h handler, mode authMode, bodyLimit ...in
 				return
 			}
 			keyID = p.id
+			if err := s.admit(sw, p); err != nil {
+				s.fail(sw, r, err)
+				return
+			}
 			if perm := mode.permission(); !p.has(perm) {
 				s.fail(sw, r, errPermission(p, perm))
 				return
@@ -786,6 +812,9 @@ type batchItem struct {
 func (s *Server) createBatch(w http.ResponseWriter, r *http.Request) error {
 	var body ledger.BatchSpec
 	if err := decode(r, &body, false); err != nil {
+		return err
+	}
+	if err := s.charge(w, r, len(body.Transfers)-1); err != nil {
 		return err
 	}
 	out, err := s.do(w, r, ledger.Command{CreateBatch: &body}, body)

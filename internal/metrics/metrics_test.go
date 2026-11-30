@@ -65,3 +65,32 @@ func TestFormatFloat(t *testing.T) {
 		}
 	}
 }
+
+func TestFamilies(t *testing.T) {
+	r := New()
+	var samples []Sample
+	r.CounterFamily("limited_total", "Limited.", func() []Sample { return samples })
+	r.GaugeFamily("tokens", "Tokens.", func() []Sample { return []Sample{{`key="b"`, 2.5}, {`key="a"`, 7}} })
+	write := func() string {
+		var b strings.Builder
+		if err := r.Write(&b); err != nil {
+			t.Fatal(err)
+		}
+		return b.String()
+	}
+	out := write()
+	if strings.Contains(out, "limited_total") {
+		t.Errorf("an empty family is exposed:\n%s", out)
+	}
+	if !strings.Contains(out, "# HELP tokens Tokens.\n# TYPE tokens gauge\n"+`tokens{key="a"} 7`+"\n"+`tokens{key="b"} 2.5`+"\n") {
+		t.Errorf("gauge family not sorted by labels:\n%s", out)
+	}
+	samples = []Sample{{`key="a"`, 12345678}}
+	if out = write(); !strings.Contains(out, "# TYPE limited_total counter\n"+`limited_total{key="a"} 12345678`+"\n") {
+		t.Errorf("counter family:\n%s", out)
+	}
+	samples = nil
+	if out = write(); strings.Contains(out, "limited_total") {
+		t.Errorf("a series fn dropped is still exposed:\n%s", out)
+	}
+}

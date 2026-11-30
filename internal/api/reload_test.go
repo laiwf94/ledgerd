@@ -427,19 +427,19 @@ func TestReloadUnderLoad(t *testing.T) {
 }
 
 func TestDiffKeysets(t *testing.T) {
-	a := newKeyset([]KeySpec{opsSpec, reportsSpec, {ID: "x", Secret: newKey, Permissions: []Permission{PermRead}}}, 1)
+	a := newKeyset([]KeySpec{opsSpec, reportsSpec, {ID: "x", Secret: newKey, Permissions: []Permission{PermRead}}}, 1, RateLimit{})
 	b := newKeyset([]KeySpec{
 		{ID: "x", Secret: newKey, Permissions: []Permission{PermRead}},                                      // same
 		{ID: "reports", Secret: reportsKey, Permissions: []Permission{PermRead}, Accounts: []string{"t9:"}}, // prefix
 		{ID: "ops", Secret: opsKey, Permissions: []Permission{PermRead}},                                    // permissions
 		{ID: "b", Secret: opsKey2, Permissions: []Permission{PermRead}},
 		{ID: "a", Secret: "aaaaaaaaaaaaaaaa", Permissions: []Permission{PermRead}},
-	}, 2)
+	}, 2, RateLimit{})
 	got := diffKeysets(a, b)
 	if !slices.Equal(got.Added, []string{"a", "b"}) || len(got.Removed) != 0 || !slices.Equal(got.Changed, []string{"ops", "reports"}) || got.Keys != 5 {
 		t.Fatalf("%+v", got)
 	}
-	got = diffKeysets(b, newKeyset([]KeySpec{opsSpec}, 3))
+	got = diffKeysets(b, newKeyset([]KeySpec{opsSpec}, 3, RateLimit{}))
 	if !slices.Equal(got.Removed, []string{"a", "b", "reports", "x"}) || !slices.Equal(got.Changed, []string{"ops"}) {
 		t.Fatalf("%+v", got)
 	}
