@@ -457,10 +457,13 @@ func TestListTransfersDuringConcurrentWrites(t *testing.T) {
 	errc := make(chan error, 16)
 	var walks atomic.Int64
 	var pagers sync.WaitGroup
+	// The pagers walk until the writers have done enough, however long
+	// their fsyncs take; a stuck writer still fails the check below.
+	deadline := time.Now().Add(time.Minute)
 	for p := range 3 {
 		pagers.Go(func() {
 			r := rand.New(rand.NewSource(int64(400 + p)))
-			for i := 0; i < 5000 && (i < 16 || writes.Load() < 1500); i++ {
+			for i := 0; i < 16 || (writes.Load() < 1500 && time.Now().Before(deadline)); i++ {
 				f := filters[(p+i)%len(filters)]
 				desc := r.Intn(2) == 0
 				limit := 1 + r.Intn(60)
