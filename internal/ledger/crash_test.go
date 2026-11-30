@@ -184,6 +184,9 @@ func parseCrashSeg(t *testing.T, first uint64, data []byte) crashSeg {
 			break
 		}
 		payload := line[9:]
+		if line[8] == ':' { // chained: the link to the previous record comes first
+			payload = line[9+2*wal.HashSize+1:]
+		}
 		var snap uint64
 		if bytes.HasPrefix(payload, snapRecordPrefix) {
 			r, err := decodeRecord(payload)
@@ -250,7 +253,7 @@ func buildImage(segs []crashSeg, last []byte, snaps map[uint64][]byte, present [
 }
 
 // TestCrashAtEveryByteAcrossSegmentsAndSnapshots writes a workload with
-// segments of 768 bytes and a snapshot every three records, keeping every
+// segments of 900 bytes and a snapshot every three records, keeping every
 // segment and snapshot file it ever produced. It then rebuilds the data
 // directory as a crash would leave it with the log cut at every byte offset
 // (inside records, inside seals, right after a seal before the next segment
@@ -269,7 +272,7 @@ func TestCrashAtEveryByteAcrossSegmentsAndSnapshots(t *testing.T) {
 	clock := newClock()
 	dir := t.TempDir()
 	opts := Options{Dir: dir, Clock: clock.Now, NewID: seqIDs(), SweepInterval: -1, MaxBatch: 1,
-		SnapshotEvery: 3, SegmentBytes: 768}
+		SnapshotEvery: 3, SegmentBytes: 900}
 	l, err := Open(opts)
 	if err != nil {
 		t.Fatal(err)

@@ -247,8 +247,11 @@ the disk remains the bottleneck. Partitioning is the answer beyond that (see
 The log is a command log. Each line is:
 
 ```text
-<crc32c of payload, 8 lowercase hex digits> <JSON record>\n
+<crc32c, 8 lowercase hex digits>:<SHA-256 of the previous line, 64 lowercase hex digits> <JSON record>\n
 ```
+
+where the CRC-32C covers everything between the colon and the newline (see
+[the hash chain](#the-hash-chain)).
 
 Records are `header` (format version), `cmd` (an accepted command with the
 time it ran, the ID or, for a batch, IDs it generated and the entry
@@ -268,11 +271,62 @@ process dies, even on `kill -9`. Then:
 
 - A torn final line (no newline, or a bad checksum on the last line) in the
   newest segment belongs to a batch that was never acknowledged; it is
-  dropped and the segment truncated.
+  dropped and the segment truncated. A line whose checksum is right but
+  whose link to the record before it is wrong is not torn: no interrupted
+  write produces one, so it stops startup even on the last line.
 - Any other bad line, or a record that fails to replay, means the log was
   damaged after it was acknowledged. Startup stops with an error rather than
   guess which acknowledged transfers to throw away.
 - Every invariant (below) is checked before the server accepts traffic.
+
+### The hash chain
+
+A CRC-32C finds a flipped bit, not a careful edit: anyone who changes a
+record can recompute its checksum and the segment's seal. So every record
+also carries the SHA-256 of the line before it, newline, checksum and link
+included, and the first record of a log links to 32 zero bytes. Changing
+any record changes its hash, which breaks the link the next record
+carries; hiding that means rewriting every record after it, and the chain
+then ends at a different head. Seals and the manifest are not records and
+are not chained; a seal's checksum covers the links like everything else.
+
+Open, `ledgerd verify` and every reader of the log follow the chain from
+the oldest record kept. Once segments are dropped, the first remaining
+record links to one that is gone, which nothing can check; every link after
+it is checked. The newest record is linked to by nothing, so two things
+stand in for a later record:
+
+- every snapshot stores the hash of its own `snapshot` record (from
+  snapshot format 13), and startup refuses a log whose record hashes to
+  anything else, as `verify` does for every snapshot whose record it meets.
+  A clean shutdown ends the log with a snapshot record, so after one, an
+  edit of any record is refused at startup: records before the snapshot
+  record by the next link, the snapshot record by the snapshot. Records
+  before a snapshot are skipped at startup, not decoded, so for them only
+  the chain can tell;
+- `ledgerd verify` prints the chain head (`chain head:`, `log.head` in the
+  JSON), the hash of the newest record. An operator who keeps it elsewhere,
+  with a backup or in a ticket, can later prove the log has not been
+  rewritten up to that record.
+
+This is tamper evidence within one data directory, not proof against
+someone who can rewrite the whole directory: they can rewrite the log and
+the snapshots together. Keeping heads elsewhere is what closes that gap,
+and the verifiable audit log later in the roadmap publishes them.
+
+Logs written before the chain hold lines without a link (`<crc32c>
+<JSON record>`). They still read back. The first start of a version with
+the chain rewrites the manifest as version 2, so an older binary refuses
+the log rather than take a chained last line for a torn write, and the
+first record it appends links to the newest old one. From then on an
+unlinked record after a linked one is damage, so the links cannot be
+stripped off; `verify` reports where the chain starts
+(`log.chained_from`), and records before that were never linked.
+
+Hashing costs about 0.33 µs for a 300-byte record (`BenchmarkChainLink`),
+nothing next to the fsync the record waits for. On the recovery benchmark
+below, a full replay of 1 million entries takes 9.0 s instead of 8.7 s,
+since every record is hashed, and opening from a snapshot is unchanged.
 
 ### Segments
 
@@ -304,7 +358,7 @@ The manifest (`MANIFEST`) lists the segments by first record, oldest
 first, and ends with a CRC-32C of everything above it:
 
 ```text
-ledgerd-wal 1
+ledgerd-wal 2
 1
 48211
 crc 3f2a9c01
@@ -348,7 +402,7 @@ state after some acknowledged prefix, never go backwards as the offset grows,
 and satisfy every invariant.
 
 A second crash test does the same across segments and snapshots. It writes
-a workload with 768-byte segments and a snapshot every three records, keeps
+a workload with 900-byte segments and a snapshot every three records, keeps
 every segment and snapshot file the run produced, and rebuilds the data
 directory as a crash would leave it with the log cut at every byte: inside
 a record, inside a seal, right after a seal before the next segment exists,
@@ -441,8 +495,9 @@ snapshots are kept.
 
 On start, Open loads the newest snapshot that reads back intact, then reads
 the log: records up to that snapshot's `snapshot` record are only
-checksummed, not decoded or run, and replay starts after it. The snapshot
-record must carry the snapshot's head. A damaged snapshot is skipped for an
+checksummed and followed along the hash chain, not decoded or run, and
+replay starts after it. The snapshot record must carry the snapshot's head,
+and its line must hash to the chain head the snapshot stores. A damaged snapshot is skipped for an
 older one, or for a full replay while the log still starts at record 1.
 The segments before the oldest kept snapshot may have been dropped, so if
 the log starts later than record 1 and no snapshot reads back intact,
@@ -482,7 +537,8 @@ directory a server has open and no server can start while it runs.
 
 It reads every file and checks:
 
-- every segment: each record's CRC-32C, the seal's counts and checksums,
+- every segment: each record's CRC-32C and its link to the record before
+  it, the seal's counts and checksums,
   that segments follow each other in the manifest without a gap, that
   every sealed segment ends at its seal, and which segment files the
   manifest does not list;
@@ -494,7 +550,8 @@ It reads every file and checks:
   the log, and at each later `snapshot` record the replayed state must
   equal that snapshot exactly (accounts with history rows, transfers,
   journal, open reservations and their timeouts, and every idempotency key
-  the snapshot kept);
+  the snapshot kept), and the record's line must hash to the chain head
+  the snapshot stores;
 - every invariant of the fully replayed state.
 
 Damage does not stop the checksum pass: replay stops at the first problem,
@@ -538,7 +595,7 @@ are CRC-32C (Castagnoli); in text files they are 8 lower-case hex digits.
 then a footer once sealed:
 
 ```text
-<crc32c of json> <json record>\n          repeated
+<crc32c>:<sha256 of the previous line> <json record>\n          repeated
 #seal <first> <records> <bytes> <crc32c of the first <bytes> bytes> <crc32c of this line up to here>\n
 ```
 
@@ -559,7 +616,7 @@ in the log.
 **Manifest** (`wal/MANIFEST`). Text:
 
 ```text
-ledgerd-wal 1
+ledgerd-wal 2
 <first record of each segment, oldest first, one per line>
 crc <crc32c of every line above>
 ```
@@ -580,7 +637,7 @@ order. Items, in file order:
 
 | Tag | Item | Fields |
 |---|---|---|
-| `H` | header, first | `u` format version (12), `u` snapshot number, `u` journal head, `time` taken, `u` counts of accounts, transfers, entries and keys; from format 8 `u` count of webhook endpoints and `u` newest webhook version; from format 9 `u` counts of monitor definitions, balance monitors and balance alerts; from format 11 `u` count of reconciliation runs |
+| `H` | header, first | `u` format version (13), `u` snapshot number, `u` journal head, `time` taken, `u` counts of accounts, transfers, entries and keys; from format 8 `u` count of webhook endpoints and `u` newest webhook version; from format 9 `u` counts of monitor definitions, balance monitors and balance alerts; from format 11 `u` count of reconciliation runs; from format 13 `bool` chained, then if set the 32-byte SHA-256 of the snapshot's log record line |
 | `A` | account, by ID | `str` ID, `str` currency, `i` exponent, `str` normal balance, `bool` non-negative, `bool` non-positive, from format 7 `bool` exchange, `meta`, `time` created; `i` debits posted, credits posted, debits pending, credits pending; `u` version; `u` count then per status change `u` journal head, `time`, `str` status, `str` reason; `u` count then per limit change `u` journal head, `time`, `str` kind, `i` amount (-1 for none), `str` reason |
 | `T` | transfer, by ID | `str` ID, state, currency; `u` posting count then per posting `str` account, `str` direction, `i` amount, posted, reversed, and from format 7 `str` currency (empty for the transfer's own); `str` reference, `meta`, `time` created, `time` expires, `str` reverses; `u` count then `str` reversal IDs; `u` count then per entry `u` sequence, `str` kind; from format 5 a balancing byte (0 none, else bit 0 `balance_debit`, bit 1 `balance_credit`) followed, when not 0, by `i` requested amount and `i` amount; from format 7 a rate: `bool` set, then if set `str` base, quote, rate and source and `time` quoted, present exactly when a posting names another currency |
 | `E` | journal entry, by sequence from 1 | `u` sequence, `time`, `str` kind, transfer ID, currency; `u` line count then per line `str` account, `str` direction, `i` posted, `i` pending, and from format 7 `str` currency (empty for the entry's own); from format 6 `time` expires, set only on an `extend_pending` entry, which alone has no lines; from format 7 a rate as in `T`, only on the entry that creates a multi-currency transfer and equal to that transfer's |
@@ -597,15 +654,18 @@ order. Items, in file order:
 
 Each format carries a version: the log's `header` record, the manifest's
 first line and the snapshot's `H` item. A reader refuses a version it does
-not know, so a changed layout must come with a new version number. Snapshot
-format 2 added account status, format 3 limit changes, format 4 batch
+not know, so a changed layout must come with a new version number.
+Manifest version 2 marks a log that may hold hash-chained lines; version 1
+manifests are still read and rewritten as version 2 on the first start.
+Snapshot format 2 added account status, format 3 limit changes, format 4 batch
 results, format 5 balancing records, format 6 hold increases and
 extensions (`increase_pending` and `extend_pending` entries, and the
 timeout an extension sets), format 7 multi-currency transfers (the
 exchange flag, posting and line currencies, and rates), format 8 webhook
 endpoints, format 9 balance monitors and alerts, format 10 the alert
-subscriptions of webhook endpoints (older endpoints have none) and format
-11 saved reconciliation runs; format 1 and 2
+subscriptions of webhook endpoints (older endpoints have none), format
+11 saved reconciliation runs, format 12 their tolerances and format 13 the
+chain head (older files are not compared with the chain); format 1 and 2
 files, which lack those fields, still load with every account open and at
 the limits its flags give, and format 3 to 8 files, written before
 batches, balancing transfers, hold changes, multi-currency transfers,

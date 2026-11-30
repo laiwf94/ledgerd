@@ -38,9 +38,27 @@ current formats.
   3 ms.
 - `GET /v1/accounts?prefix=` lists the accounts whose ID begins with the
   prefix, walking only those.
+- Hash-chained log: every record now carries the SHA-256 of the previous
+  record's line (`<crc32c>:<sha256 of the previous line> <json>`), so a
+  careful edit of any record, checksum and seal recomputed, breaks the next
+  record's link. A broken link stops startup even on the last line, where a
+  bad checksum would pass for a torn write. Snapshots (format 13) store the
+  hash of their own log record, which startup and `ledgerd verify` compare
+  with the log, so after a clean shutdown an edit of any record is refused;
+  rewriting every link after an edit is refused at the next snapshot
+  record. `ledgerd verify` reports each link, the chain head
+  (`log.head`, `chain head:`), where the chain starts (`log.chained_from`)
+  and each snapshot's stored head (`snapshots[].chain`). The chain costs
+  about 0.33 µs per 300-byte record; a full replay of 1 million entries
+  takes 9.0 s instead of 8.7 s and opening from a snapshot is unchanged.
 
 #### Changed
 
+- The log manifest is version 2 (`ledgerd-wal 2`). Logs written before the
+  chain keep their unchained records and still read back; the first start
+  of this version rewrites the manifest, and every record after links to
+  the newest old one, so an older binary refuses the log instead of taking
+  a chained last record for a torn write.
 - Without `LEDGERD_ADMIN_TOKEN`, `/v1/admin` from loopback needs a key with
   the `admin` permission (every `LEDGERD_API_KEYS` key has it).
 

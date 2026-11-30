@@ -272,40 +272,104 @@ func TestSnapshotPlusTailEqualsFullReplay(t *testing.T) {
 
 // Recovery does not re-run the commands a snapshot already holds: a log
 // whose prefix could not be replayed still opens from the snapshot, and the
-// tail after it is replayed in full.
+// tail after it is replayed in full. The prefix is still hash-chained, so
+// swapping a record in it is refused unless every later link is rewritten
+// too, and then the chain head a snapshot holds no longer matches its
+// record. Only snapshots older than format 13, which hold no chain head,
+// let such a log open, and that is what shows the prefix is never run.
 func TestSnapshotSkipsTheReplayedPrefix(t *testing.T) {
-	e := newEnv(t, true)
-	e.standard()
-	e.do(move(dr("bank", 10), cr("alice", 10)))
-	e.l.Close() // snapshot 1
-	e.open()
-	e.do(move(dr("bank", 5), cr("alice", 5)))
-	e.l.Close() // snapshot 2
-	if nums := snapshotFiles(t, e.dir); fmt.Sprint(nums) != "[2 1]" {
-		t.Fatalf("snapshots %v", nums)
+	build := func(version uint64) (crashed string, swap func(rechain bool) string) {
+		old := snapWriteVersion
+		snapWriteVersion = version
+		defer func() { snapWriteVersion = old }()
+		e := newEnv(t, true)
+		e.standard()
+		e.do(move(dr("bank", 10), cr("alice", 10)))
+		e.l.Close() // snapshot 1
+		e.open()
+		e.do(move(dr("bank", 5), cr("alice", 5)))
+		e.l.Close() // snapshot 2
+		if nums := snapshotFiles(t, e.dir); fmt.Sprint(nums) != "[2 1]" {
+			t.Fatalf("snapshots %v", nums)
+		}
+		e.open()
+		e.do(move(dr("bank", 1), cr("alice", 1))) // the tail after snapshot 2
+		crashed = copyDir(t, e.dir, true)
+		e.l.Close()
+		// Swap the first transfer, long since summarised, for a well-formed
+		// record that would fail if it were run.
+		return crashed, func(rechain bool) string {
+			dir := copyDir(t, crashed, true)
+			path := activeSegment(t, dir)
+			data, _ := os.ReadFile(path)
+			i := bytes.Index(data, []byte(`"create_transfer"`))
+			start := bytes.LastIndexByte(data[:i], '\n') + 1
+			end := start + bytes.IndexByte(data[start:], '\n') + 1
+			prev := wal.LineHash(data[bytes.LastIndexByte(data[:start-1], '\n')+1 : start])
+			swapped := wal.EncodeChained(nil, prev, []byte(`{"t":"cmd","cmd":{"void":{"transfer_id":"tr_x"}}}`))
+			rest := data[end:]
+			if rechain {
+				rest = rechainLines(t, wal.LineHash(swapped), rest)
+			}
+			data = append(append(append([]byte(nil), data[:start]...), swapped...), rest...)
+			os.WriteFile(path, data, 0o600)
+			return dir
+		}
 	}
-	e.open()
-	e.do(move(dr("bank", 1), cr("alice", 1))) // the tail after snapshot 2
-	crashed := copyDir(t, e.dir, true)
 
-	// Swap the first transfer, long since summarised, for a well-formed
-	// record that would fail if it were run.
-	path := activeSegment(t, crashed)
-	data, _ := os.ReadFile(path)
-	i := bytes.Index(data, []byte(`"create_transfer"`))
-	start := bytes.LastIndexByte(data[:i], '\n') + 1
-	end := start + bytes.IndexByte(data[start:], '\n') + 1
-	swapped := wal.Encode(nil, []byte(`{"t":"cmd","cmd":{"void":{"transfer_id":"tr_x"}}}`))
-	data = append(append(append([]byte(nil), data[:start]...), swapped...), data[end:]...)
-	os.WriteFile(path, data, 0o600)
+	// Format 13: the swap breaks the next link, and rewriting every link
+	// after it changes the hash of the snapshot record.
+	_, swap := build(snapVersion)
+	for _, rechain := range []bool{false, true} {
+		dir := swap(rechain)
+		_, err := Open(Options{Dir: dir, SweepInterval: -1})
+		want := "hash chain broken"
+		if rechain {
+			want = "holds chain head"
+		}
+		if !errors.Is(err, wal.ErrCorrupt) || !strings.Contains(fmt.Sprint(err), want) {
+			t.Fatalf("rechain %v: err = %v, want %q", rechain, err, want)
+		}
+		// Verify replays from record 1, so it also meets the swapped record.
+		rep, verr := Verify(dir)
+		if verr != nil || rep.Status != StatusDamaged || (!rechain && !strings.Contains(strings.Join(rep.Damage, "\n"), want)) {
+			t.Fatalf("rechain %v: verify %v %+v", rechain, verr, rep)
+		}
+	}
 
-	l := openAt(t, crashed, e.clock, nil)
+	// Format 12: nothing vouches for the rewritten links, the snapshot
+	// stands in for the prefix and the swapped record is never run.
+	_, swap = build(12)
+	crashed := swap(true)
+	clock := newClock()
+	l := openAt(t, crashed, clock, nil)
 	if a, _ := l.Account("alice", 0); a.Balance.Posted != 16 {
 		t.Fatalf("alice posted %d, want 16", a.Balance.Posted)
 	}
+	l.Close()
 	if _, err := Open(Options{Dir: copyDir(t, crashed, false), SweepInterval: -1}); !errors.Is(err, wal.ErrCorrupt) {
 		t.Fatalf("full replay of the swapped log: err = %v", err)
 	}
+}
+
+// rechainLines rewrites the chained record lines in data so that the first
+// links to prev and each later one to the line before it, as someone
+// rewriting history would have to. data holds whole lines and no seal.
+func rechainLines(t testing.TB, prev wal.Hash, data []byte) []byte {
+	t.Helper()
+	var out []byte
+	for len(data) > 0 {
+		n := bytes.IndexByte(data, '\n') + 1
+		line := data[:n]
+		data = data[n:]
+		if line[8] != ':' {
+			t.Fatalf("line %q is not chained", line)
+		}
+		start := len(out)
+		out = wal.EncodeChained(out, prev, line[9+2*wal.HashSize+1:n-1])
+		prev = wal.LineHash(out[start:])
+	}
+	return out
 }
 
 func TestSnapshotsArePruned(t *testing.T) {

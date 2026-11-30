@@ -414,7 +414,7 @@ type dropFailer struct {
 }
 
 func (d dropFailer) Write(p []byte) (int, error) {
-	if d.armed.Load() && bytes.HasPrefix(p, []byte("ledgerd-wal 1\n")) && !bytes.HasPrefix(p, []byte("ledgerd-wal 1\n1\n")) {
+	if d.armed.Load() && bytes.HasPrefix(p, []byte("ledgerd-wal 2\n")) && !bytes.HasPrefix(p, []byte("ledgerd-wal 2\n1\n")) {
 		return 0, errors.New("disk full")
 	}
 	return d.File.Write(p)

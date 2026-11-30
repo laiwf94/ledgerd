@@ -36,7 +36,7 @@ func inspect(t *testing.T, dir, legacy string) (*Report, []string) {
 	}
 	before := around()
 	var got []string
-	rep, err := Inspect(dir, legacy, func(i uint64, p []byte) error { got = append(got, fmt.Sprintf("%d:%s", i, p)); return nil })
+	rep, err := Inspect(dir, legacy, func(i uint64, p []byte, _ Hash) error { got = append(got, fmt.Sprintf("%d:%s", i, p)); return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func inspect(t *testing.T, dir, legacy string) (*Report, []string) {
 func threeSegments(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	l, err := Open(dir, Options{SegmentBytes: 60}, nop)
+	l, err := Open(dir, Options{SegmentBytes: 255}, nop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +143,7 @@ func TestInspectKeepsCheckingAfterDamage(t *testing.T) {
 
 	dir = threeSegments(t)
 	calls := 0
-	rep, err := Inspect(dir, "", func(i uint64, p []byte) error {
+	rep, err := Inspect(dir, "", func(i uint64, p []byte, _ Hash) error {
 		calls++
 		if i == 5 {
 			return errors.New("bad payload")

@@ -47,11 +47,16 @@ type SnapshotReport struct {
 	// Matched is true when the state the log replays to at Record equals
 	// the snapshot, or when the snapshot was where replay started.
 	Matched bool `json:"matched"`
+	// Chain is the hash the snapshot holds for its log record's line, the
+	// head of the log's hash chain at the snapshot; empty for formats
+	// before 13. It must equal the hash of the record the log has.
+	Chain string `json:"chain,omitempty"`
 	// Problem is empty when the snapshot reads back intact, keeps every
 	// invariant and agrees with the log.
 	Problem string `json:"problem,omitempty"`
 	intact  bool   // readable, consistent and keeps every invariant
 	broken  bool   // readable but breaks an invariant
+	chain   *wal.Hash
 }
 
 // VerifyReport is the result of Verify.
@@ -168,6 +173,10 @@ func (v *verifier) readSnapshots() error {
 			sr.Problem = fmt.Sprintf("the file holds snapshot %d", s.num)
 		default:
 			sr.Head = s.head
+			if s.chained {
+				h := s.chain
+				sr.chain, sr.Chain = &h, h.String()
+			}
 			l := offline()
 			l.install(s, st)
 			if _, bad := l.Audit(); len(bad) > 0 {
@@ -241,7 +250,17 @@ type passResult struct {
 func (v *verifier) pass(cands []uint64, c int) (*passResult, error) {
 	res := &passResult{records: map[uint64]uint64{}, matched: map[uint64]bool{}, differs: map[uint64]string{}}
 	var skipTo uint64
-	apply := func(index uint64, p []byte) error {
+	// chainOK reports a snapshot whose stored chain head is not the hash of
+	// its record in the log: the snapshot and the log disagree on history.
+	chainOK := func(n uint64, h wal.Hash) bool {
+		sr := v.snap(n)
+		if sr == nil || sr.chain == nil || *sr.chain == h {
+			return true
+		}
+		res.differs[n] = fmt.Sprintf("it holds chain head %s but its log record hashes to %s", sr.chain, h)
+		return false
+	}
+	apply := func(index uint64, p []byte, h wal.Hash) error {
 		if !res.started {
 			res.started = true
 			res.l = offline()
@@ -276,7 +295,9 @@ func (v *verifier) pass(cands []uint64, c int) (*passResult, error) {
 				if r.Seq != res.l.st.head() {
 					return fmt.Errorf("snapshot %d holds head %d but its log record says %d", skipTo, res.l.st.head(), r.Seq)
 				}
-				res.matched[skipTo] = true
+				if chainOK(skipTo, h) {
+					res.matched[skipTo] = true
+				}
 				skipTo = 0
 			}
 			return nil
@@ -287,7 +308,7 @@ func (v *verifier) pass(cands []uint64, c int) (*passResult, error) {
 		if isSnap {
 			n := res.l.lastSnap
 			res.records[n] = index
-			if sr := v.snap(n); sr != nil && sr.intact {
+			if sr := v.snap(n); sr != nil && sr.intact && chainOK(n, h) {
 				if diff, err := v.compare(res.l, n); err != nil {
 					return err
 				} else if diff != "" {

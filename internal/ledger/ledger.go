@@ -225,8 +225,13 @@ var snapRecordPrefix = []byte(`{"t":"` + recSnapshot + `"`)
 func (l *Ledger) recover() error {
 	first := true
 	var skipTo uint64 // the snapshot whose log record replay is looking for
+	var base struct { // the chain head of the snapshot recovery started from
+		chain   wal.Hash
+		chained bool
+	}
+	var lineHash wal.Hash // hash of the line of the record being applied
 	opts := wal.Options{SegmentBytes: l.opts.SegmentBytes, Legacy: filepath.Join(l.opts.Dir, legacyLogName),
-		WrapFile: l.opts.WrapFile, FS: l.opts.FS}
+		WrapFile: l.opts.WrapFile, FS: l.opts.FS, Hashes: func(_ uint64, h wal.Hash) { lineHash = h }}
 	lg, err := wal.Open(filepath.Join(l.opts.Dir, walDir), opts, func(index uint64, p []byte) error {
 		if first {
 			first = false
@@ -237,9 +242,12 @@ func (l *Ledger) recover() error {
 			}
 			// The log is locked from here, so no other process is writing
 			// snapshots into the directory.
-			n, err := l.loadSnapshot()
+			n, s, err := l.loadSnapshot()
 			if err != nil {
 				return err
+			}
+			if s != nil {
+				base.chain, base.chained = s.chain, s.chained
 			}
 			if index == 1 {
 				skipTo = n
@@ -274,6 +282,9 @@ func (l *Ledger) recover() error {
 		if r.Snap == skipTo {
 			if r.Seq != l.st.head() {
 				return fmt.Errorf("snapshot %d holds head %d but its log record says %d", skipTo, l.st.head(), r.Seq)
+			}
+			if base.chained && base.chain != lineHash {
+				return fmt.Errorf("snapshot %d holds chain head %s but its log record hashes to %s", skipTo, base.chain, lineHash)
 			}
 			skipTo = 0
 		}
@@ -351,12 +362,12 @@ func (l *Ledger) dropSegments() {
 }
 
 // loadSnapshot installs the newest snapshot that reads back intact and
-// returns its number, or 0 when there is none. A damaged snapshot is
-// skipped: the log still holds everything it summarised.
-func (l *Ledger) loadSnapshot() (uint64, error) {
+// returns its number and the snapshot, or 0 when there is none. A damaged
+// snapshot is skipped: the log still holds everything it summarised.
+func (l *Ledger) loadSnapshot() (uint64, *snapshot, error) {
 	nums, err := listSnapshots(l.opts.FS, l.opts.Dir)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	for _, n := range nums {
 		s, st, err := readSnapshot(l.opts.FS, filepath.Join(l.opts.Dir, snapName(n)))
@@ -370,9 +381,9 @@ func (l *Ledger) loadSnapshot() (uint64, error) {
 		}
 		l.install(s, st)
 		l.opts.Logger.Info("loaded snapshot", "snapshot", n, "head", s.head)
-		return n, nil
+		return n, s, nil
 	}
-	return 0, nil
+	return 0, nil, nil
 }
 
 // install makes a snapshot read back from disk the ledger's state.
@@ -881,7 +892,9 @@ func (l *Ledger) markSnapshot() *snapshot {
 	}
 	l.lastSnap, l.sinceSnap = num, 0
 	l.noteSnapIndex(num, index)
-	return l.capture(num, now)
+	s := l.capture(num, now)
+	s.chain, s.chained = l.log.Head(), true // the snapshot record just appended
+	return s
 }
 
 // saveSnapshot writes s to disk. Failure is not fatal: the log still holds

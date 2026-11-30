@@ -2,6 +2,7 @@ package ledger
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -112,9 +113,14 @@ func BenchmarkAccountRead(b *testing.B) {
 
 // writeBenchLog appends records for single-phase transfers from seq first
 // to last (inclusive) between 1,000 accounts, creating the log with its
-// header and the accounts when first is 1.
+// header and the accounts when first is 1. Records are hash-chained to the
+// last line already in the file, as the ledger writes them.
 func writeBenchLog(b *testing.B, path string, first, last uint64) {
 	b.Helper()
+	var prev wal.Hash
+	if old, err := os.ReadFile(path); err == nil && len(old) > 0 {
+		prev = wal.LineHash(old[bytes.LastIndexByte(old[:len(old)-1], '\n')+1:])
+	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
 		b.Fatal(err)
@@ -122,12 +128,15 @@ func writeBenchLog(b *testing.B, path string, first, last uint64) {
 	defer f.Close()
 	w := bufio.NewWriterSize(f, 1<<20)
 	at := time.Unix(1_700_000_000, 0).UTC()
+	var line []byte
 	put := func(r record) {
 		p, err := encodeRecord(r)
 		if err != nil {
 			b.Fatal(err)
 		}
-		w.Write(wal.Encode(nil, p))
+		line = wal.EncodeChained(line[:0], prev, p)
+		prev = wal.LineHash(line)
+		w.Write(line)
 	}
 	const accounts = 1000
 	if first == 1 {

@@ -87,7 +87,10 @@ neither can survive a crash without the other. For read-then-write logic, a
 transfer can require that an account's version or balance hasn't changed.
 
 Storage is a checksummed command log, fsynced before anything is
-acknowledged. The log is split into fixed-size segments; a full one is
+acknowledged. Each record carries the SHA-256 of the record before it, so
+changing any record, even with a recomputed checksum, breaks the next
+record's link and stops startup, and every snapshot stores the hash of its
+own log record. The log is split into fixed-size segments; a full one is
 sealed with a checksummed footer, and segments that only hold records
 already in a kept snapshot are deleted. Concurrent transfers share one fsync (group commit), a torn
 tail is dropped on recovery, and the tests cut the log at every byte to
@@ -114,8 +117,10 @@ reservations match open pending transfers) runs at startup and on demand;
 it checks a frozen copy-on-write view of the ledger, so commits keep going
 while it scans.
 `ledgerd verify` checks a stopped server's data directory offline: every
-checksum in every segment and snapshot, segment continuity, every invariant,
-and that replaying the log reproduces each snapshot exactly. It exits 0 for
+checksum in every segment and snapshot, every link of the hash chain,
+segment continuity, every invariant, and that replaying the log reproduces
+each snapshot exactly and its record hashes to the chain head the snapshot
+holds. It prints the chain head, which an operator can keep elsewhere. It exits 0 for
 sound, 1 for damaged and 2 for repairable (a normal start fixes it without
 losing an acknowledged write).
 
@@ -396,6 +401,7 @@ with stable codes: `invalid_argument` 400, `unauthenticated` 401,
 | Kill and restore | The real binary is loaded by 8 concurrent clients and killed with `SIGKILL` three times, each time once it has written a snapshot and dropped segments. Its directory is copied, `ledgerd verify` must pass on the copy, and the next server runs on the copy: every acknowledged request resent with its key must replay its original answer, every balance must equal the acknowledged history, and after a clean stop the copy verifies as sound and restarts to the same balances. |
 | Richer transfers end to end | Against the real binary: a marketplace payout split in one batch with a balancing sweep of the remainder, and an over-promised payout refused at its third transfer with nothing applied; a hotel hold that grows, is refused an upgrade past the card, is extended and is posted for less at checkout; a USD to EUR conversion with a fee, and the same conversion off the rate refused. The same three run under load from 6 clients (two converting only) while the server is killed with `SIGKILL` twice, with batches and conversions in flight. On each restored copy `ledgerd verify` must pass, every acknowledged request must replay its answer byte for byte, every balance must equal the acknowledged requests, debits must equal credits in each currency, and every conversion through the exchange accounts must be whole: one entry, both currencies, the rate. |
 | Offline verify | `ledgerd verify` is run on sound ledgers (with and without dropped segments), on each kind of crash debris the server repairs, and on each kind of damage it refuses: flipped bytes, missing segments, lost snapshots, a snapshot rewritten with valid checksums that disagrees with the log or breaks an invariant, and a newest snapshot the log does not mark. Each must get the right verdict, a repairable directory must then open to the same head, and verify must never change a file. |
+| Hash chain | Each record of a log spread over sealed segments is edited the careful way (same length, link kept, checksum and seal recomputed): every edit but the newest record's is refused by Open, `Read` and `Inspect`, and the newest changes the chain head. Through the ledger, after a clean shutdown every record edited is refused at startup and verify reports the directory damaged; rewriting every link after a swapped record is caught by the snapshot's stored head. A broken link on the last line is never taken for a torn write, unlinked records after linked ones are refused, a log written before the chain carries on chained, and the chain survives dropped segments. |
 | Invariant checker | Every kind of damage is reported, including damage only a copy saved for the check still holds. Transfers, reservations, captures, voids, reversals and new accounts committed at every point the checker pauses must leave it reporting the head it froze and no violation, and checks run back to back under a concurrent mixed workload must all be clean. On a large ledger, commit latency during a check must stay a small fraction of the check's duration (a commit that waited for the scan fails it). |
 | Storage failures | Injected write and fsync errors, also at each step of a segment roll: the ledger stops accepting writes, keeps serving reads, and after a restart a keyed retry reports what actually reached the disk. A failure or power cut at any step of a snapshot write (including between the rename and the directory fsync) loses nothing and drops no segment early. |
 | Idempotency | Replays across restarts, errors replayed, key reuse, scope per API key, retention expiry, concurrent duplicates held in flight by a blocked fsync. |
@@ -459,7 +465,7 @@ out as follows:
 ```text
 cmd/ledgerd        server entry point and configuration
 internal/money     currency table, checked arithmetic, exact decimal parsing
-internal/wal       checksummed append-only log in sealed segments: batched append, replay, segment drop
+internal/wal       checksummed, hash-chained append-only log in sealed segments: batched append, replay, segment drop
 internal/ledger    accounts, transfers, journal, writer with group commit, idempotency, snapshots, queries, invariants
 internal/recon     statement CSV parser and matcher
 internal/webhook   webhook dispatcher: signed deliveries, retries with backoff, dead letters

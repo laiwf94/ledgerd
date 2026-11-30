@@ -75,8 +75,11 @@ const (
 	// breaks and match statuses, and the run a keyed reconciliation
 	// command returned. Older versions hold none. Version 12 adds a run's
 	// tolerances for near-matches; older runs have none and so no
-	// near-matches.
-	snapVersion    = 12
+	// near-matches. Version 13 adds the hash of the snapshot's log record
+	// line, the head of the log's hash chain at the snapshot, which
+	// recovery and verify compare with the log; older files carry none and
+	// are not compared.
+	snapVersion    = 13
 	snapPrefix     = "snapshot-"
 	snapSuffix     = ".snap"
 	snapTmpSuffix  = ".tmp"
@@ -137,6 +140,10 @@ type snapshot struct {
 	monitors  []monState  // copies: commit changes monitors in place
 	alerts    []alertRec  // a prefix of the alert list, which is append-only
 	recons    []*reconRun // a copy: reviews replace runs in place; runs themselves never change
+	// chain is the hash of the snapshot's log record line, when chained is
+	// set: the head of the log's hash chain as of the snapshot.
+	chain   wal.Hash
+	chained bool
 }
 
 func snapName(num uint64) string { return fmt.Sprintf("%s%020d%s", snapPrefix, num, snapSuffix) }
@@ -633,6 +640,12 @@ func (w *snapWriter) encode(s *snapshot) error {
 	}
 	if w.ver >= 11 {
 		w.u(uint64(len(s.recons)))
+	}
+	if w.ver >= 13 {
+		w.flag(s.chained)
+		if s.chained {
+			w.buf = append(w.buf, s.chain[:]...)
+		}
 	}
 	w.item()
 	for i := range s.accounts {
@@ -1503,6 +1516,16 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 	if r.ver >= 11 {
 		if nRecons = r.u(); nRecons > MaxReconRuns && r.err == nil {
 			r.fail("%d reconciliation runs", nRecons)
+		}
+	}
+	if r.ver >= 13 {
+		if s.chained = r.flag(); s.chained && r.err == nil {
+			if len(r.p) < len(s.chain) {
+				r.fail("chain head cut short")
+			} else {
+				copy(s.chain[:], r.p)
+				r.p = r.p[len(s.chain):]
+			}
 		}
 	}
 	if r.err == nil && nEntries != s.head {

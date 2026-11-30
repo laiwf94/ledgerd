@@ -3,7 +3,9 @@
 //
 // A record is one line:
 //
-//	<crc32c of payload, 8 hex digits> <payload>\n
+//	<crc32c, 8 hex digits>:<SHA-256 of the previous line, 64 hex digits> <payload>\n
+//
+// so each record is hash-chained to the one before it (chain.go).
 //
 // Records are numbered from 1 and stored in a directory of fixed-size
 // segments (segment.go) listed by a manifest (manifest.go). Append writes to
@@ -76,6 +78,9 @@ type Options struct {
 	WrapFile func(File) File
 	// FS is the file system the log lives on. Default OSFS.
 	FS FS
+	// Hashes, when set, is called during Open with the hash of each intact
+	// record's line, just before apply sees the record.
+	Hashes func(index uint64, h Hash)
 }
 
 type segment struct {
@@ -93,6 +98,7 @@ type Log struct {
 	segs   []segment // oldest first; the last takes appends
 	f      File      // the last segment
 	crc    uint32    // crc32c of the last segment's bytes
+	head   Hash      // hash of the newest record's line, which the next record links to
 	size   int64     // bytes in all segments
 	syncs  uint64
 	broken error
@@ -135,12 +141,13 @@ func (l *Log) wrap(f FSFile) File {
 
 func (l *Log) open(apply func(uint64, []byte) error) error {
 	l.fs.Remove(filepath.Join(l.dir, manifestName+".tmp"))
-	firsts, err := readManifest(l.fs, l.dir)
+	firsts, version, err := readManifest(l.fs, l.dir)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		if firsts, err = l.create(); err != nil {
 			return err
 		}
+		version = manifestVersion
 	case err != nil:
 		return err
 	default:
@@ -151,6 +158,13 @@ func (l *Log) open(apply func(uint64, []byte) error) error {
 	if err := l.removeOrphans(firsts); err != nil {
 		return err
 	}
+	rec := func(index uint64, p []byte, h Hash) error {
+		if l.opts.Hashes != nil {
+			l.opts.Hashes(index, h)
+		}
+		return apply(index, p)
+	}
+	c := startChain(firsts[0])
 	next := firsts[0]
 	for i, first := range firsts {
 		if first != next {
@@ -169,7 +183,7 @@ func (l *Log) open(apply func(uint64, []byte) error) error {
 		if err != nil {
 			return err
 		}
-		s, err := scanSegment(f, first, apply)
+		s, err := scanSegment(f, first, &c, rec)
 		if err == nil && !last && !s.sealed {
 			err = fmt.Errorf("%w: segment %s is not sealed but is not the newest", ErrCorrupt, segName(first))
 		}
@@ -184,6 +198,7 @@ func (l *Log) open(apply func(uint64, []byte) error) error {
 		}
 		l.segs = append(l.segs, segment{first: first, count: s.count, size: s.end})
 		l.size += s.end
+		l.head = c.head
 		next = first + s.count
 		if !last {
 			f.Close()
@@ -196,8 +211,18 @@ func (l *Log) open(apply func(uint64, []byte) error) error {
 		l.f, l.crc = l.wrap(f), s.crc
 		if s.sealed {
 			// A crash between sealing this segment and listing the next one.
-			return l.startSegment(next)
+			if err := l.startSegment(next); err != nil {
+				return err
+			}
+			version = manifestVersion // startSegment wrote the manifest
 		}
+	}
+	if version < manifestVersion {
+		// Records from here on are chained, which an older binary cannot
+		// read; the new manifest version makes it refuse the log cleanly
+		// instead of taking a chained last line for a torn write. The log
+		// has been read in full, so a damaged one is never changed.
+		return writeManifest(l.fs, l.dir, firsts, l.opts.WrapFile)
 	}
 	return nil
 }
@@ -376,10 +401,11 @@ func Read(dir string, apply func(index uint64, payload []byte) error) (uint64, e
 
 // ReadFS is Read on the file system fsys.
 func ReadFS(fsys FS, dir string, apply func(index uint64, payload []byte) error) (uint64, error) {
-	firsts, err := readManifest(fsys, dir)
+	firsts, _, err := readManifest(fsys, dir)
 	if err != nil {
 		return 0, err
 	}
+	c := startChain(firsts[0])
 	next := firsts[0]
 	for i, first := range firsts {
 		if first != next {
@@ -389,7 +415,7 @@ func ReadFS(fsys FS, dir string, apply func(index uint64, payload []byte) error)
 		if err != nil {
 			return 0, fmt.Errorf("%w: segment %s: %v", ErrCorrupt, segName(first), err)
 		}
-		s, err := scanSegment(f, first, apply)
+		s, err := scanSegment(f, first, &c, plain(apply))
 		f.Close()
 		if err == nil && i < len(firsts)-1 && !s.sealed {
 			err = fmt.Errorf("%w: segment is not sealed but is not the newest", ErrCorrupt)
@@ -404,13 +430,16 @@ func ReadFS(fsys FS, dir string, apply func(index uint64, payload []byte) error)
 
 // Replay applies every intact record in a stream of record lines, such as a
 // log written by an earlier, single-file version, and returns the offset
-// where the intact prefix ends. It knows nothing of seals. A torn final record is not an error; any other damage is
-// ErrCorrupt, as is an error returned by apply.
+// where the intact prefix ends. It knows nothing of seals; the stream's
+// first record is the log's first, so chained records must link back to
+// it. A torn final record is not an error; any other damage, a broken link
+// included, is ErrCorrupt, as is an error returned by apply.
 func Replay(r io.Reader, apply func(payload []byte) error) (int64, error) {
 	br := getReader(r)
 	defer putReader(br)
 	var offset int64
-	for {
+	c := startChain(1)
+	for index := uint64(1); ; index++ {
 		line, err := readLine(br)
 		if errors.Is(err, io.EOF) {
 			return offset, nil // no trailing newline: a torn final write
@@ -421,13 +450,16 @@ func Replay(r io.Reader, apply func(payload []byte) error) (int64, error) {
 		if err != nil {
 			return 0, err
 		}
-		payload, derr := decode(line[:len(line)-1])
+		payload, prev, chained, derr := decode(line[:len(line)-1])
 		if derr != nil {
 			// A damaged record is only acceptable as the very last thing in the file.
 			if _, perr := br.Peek(1); errors.Is(perr, io.EOF) {
 				return offset, nil
 			}
 			return 0, fmt.Errorf("%w: record at offset %d: %v", ErrCorrupt, offset, derr)
+		}
+		if _, err := c.follow(index, line, prev, chained); err != nil {
+			return 0, fmt.Errorf("%w: record at offset %d: %v", ErrCorrupt, offset, err)
 		}
 		n := int64(len(line))
 		if err := apply(payload); err != nil {
@@ -437,7 +469,9 @@ func Replay(r io.Reader, apply func(payload []byte) error) (int64, error) {
 	}
 }
 
-// Encode frames one payload as a log line.
+// Encode frames one payload as an unchained log line, the format of logs
+// written before records were chained. Such lines still read back; tools and
+// tests use it to build logs of that age. Append writes EncodeChained lines.
 func Encode(dst, payload []byte) []byte {
 	var sum [4]byte
 	c := crc32.Checksum(payload, crcTable)
@@ -446,25 +480,6 @@ func Encode(dst, payload []byte) []byte {
 	dst = append(dst, ' ')
 	dst = append(dst, payload...)
 	return append(dst, '\n')
-}
-
-func decode(line []byte) ([]byte, error) {
-	if len(line) < 9 || line[8] != ' ' {
-		return nil, errors.New("malformed record")
-	}
-	for _, c := range line[:8] {
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return nil, errors.New("malformed checksum") // lower-case hex only, so each record has one encoding
-		}
-	}
-	var sum [4]byte
-	hex.Decode(sum[:], line[:8])
-	payload := line[9:]
-	want := uint32(sum[0])<<24 | uint32(sum[1])<<16 | uint32(sum[2])<<8 | uint32(sum[3])
-	if crc32.Checksum(payload, crcTable) != want {
-		return nil, errors.New("checksum mismatch")
-	}
-	return payload, nil
 }
 
 func validPayload(p []byte) error {
@@ -493,16 +508,19 @@ func (l *Log) Append(payloads ...[]byte) error {
 		if err := validPayload(p); err != nil {
 			return err
 		}
-		n += len(p) + 10
+		n += len(p) + 2*HashSize + 11
 	}
 	buf := make([]byte, 0, n)
-	for _, p := range payloads {
-		buf = Encode(buf, p)
-	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.broken != nil {
 		return fmt.Errorf("%w: %v", ErrBroken, l.broken)
+	}
+	head := l.head
+	for _, p := range payloads {
+		start := len(buf)
+		buf = EncodeChained(buf, head, p)
+		head = LineHash(buf[start:])
 	}
 	active := &l.segs[len(l.segs)-1]
 	if active.count > 0 && active.size+int64(len(buf)) > l.opts.SegmentBytes {
@@ -523,6 +541,7 @@ func (l *Log) Append(payloads ...[]byte) error {
 	active.count += uint64(len(payloads))
 	active.size += int64(len(buf))
 	l.crc = crc32.Update(l.crc, crcTable, buf)
+	l.head = head
 	l.size += int64(len(buf))
 	l.syncs++
 	return nil
@@ -655,6 +674,15 @@ func (l *Log) NextIndex() uint64 {
 	defer l.mu.Unlock()
 	s := l.segs[len(l.segs)-1]
 	return s.first + s.count
+}
+
+// Head returns the hash of the newest record's line: the value the next
+// record will link to, and the one thing that vouches for the newest
+// record. It is zero for an empty log.
+func (l *Log) Head() Hash {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.head
 }
 
 // Err returns the error that broke the log, or nil.

@@ -43,7 +43,7 @@ func TestVerifyCommand(t *testing.T) {
 
 	code, out, _ := runVerify(t, map[string]string{"LEDGERD_DATA_DIR": dir})
 	if code != exitSound || !strings.Contains(out, "result: sound") || !strings.Contains(out, "journal head 5: 2 accounts, 5 transfers") ||
-		!strings.Contains(out, "equals the log at record") {
+		!strings.Contains(out, "equals the log at record") || !strings.Contains(out, "chain: every record is hash-chained") {
 		t.Fatalf("sound: %d\n%s", code, out)
 	}
 
@@ -51,6 +51,14 @@ func TestVerifyCommand(t *testing.T) {
 	var rep ledger.VerifyReport
 	if err := json.Unmarshal([]byte(out), &rep); err != nil || code != exitSound || rep.Status != ledger.StatusSound || rep.Head != 5 {
 		t.Fatalf("json: %d %v\n%s", code, err, out)
+	}
+	// A clean stop ends the log with a snapshot record, so the newest
+	// snapshot vouches for the chain head.
+	if len(rep.Log.Head) != 64 || rep.Log.ChainedFrom != 1 || rep.Snapshots[0].Chain != rep.Log.Head {
+		t.Fatalf("chain: log %+v, newest snapshot %+v", rep.Log, rep.Snapshots[0])
+	}
+	if code, out, _ = runVerify(t, nil, dir); !strings.Contains(out, "chain head: "+rep.Log.Head) {
+		t.Fatalf("text report without the chain head: %d\n%s", code, out)
 	}
 
 	seg := filepath.Join(dir, "wal", "00000000000000000001.seg")

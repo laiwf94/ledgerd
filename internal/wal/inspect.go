@@ -36,8 +36,18 @@ type Report struct {
 	Segments   []SegmentReport `json:"segments"`
 	FirstIndex uint64          `json:"first_index"` // index of the oldest record kept
 	NextIndex  uint64          `json:"next_index"`  // index the next record would get
-	Damage     []string        `json:"-"`
-	Repairable []string        `json:"-"`
+	// ManifestVersion is the version of the manifest, 0 without one.
+	ManifestVersion int `json:"manifest_version,omitempty"`
+	// ChainedFrom is the first hash-chained record, 0 when none is; every
+	// record from it on links to the one before it. Records before it were
+	// written before the log was chained.
+	ChainedFrom uint64 `json:"chained_from,omitempty"`
+	// Head is the hash of the newest intact record, which only a snapshot
+	// taken at it or a copy kept elsewhere can vouch for. Empty when the
+	// log has no record or its segments do not follow one another.
+	Head       string   `json:"head,omitempty"`
+	Damage     []string `json:"-"`
+	Repairable []string `json:"-"`
 }
 
 // Inspect reads the log in dir without locking or changing anything, and
@@ -47,8 +57,11 @@ type Report struct {
 // segments so the report covers the whole log. legacy is the path of a
 // single-file log written by an earlier version, or empty.
 //
+// Every record is checked against the hash chain, and apply gets the hash
+// of each record's line with it.
+//
 // The error is only for failures to read the directory; damage is reported.
-func Inspect(dir, legacy string, apply func(index uint64, payload []byte) error) (*Report, error) {
+func Inspect(dir, legacy string, apply func(index uint64, payload []byte, h Hash) error) (*Report, error) {
 	rep := &Report{}
 	stopped := false
 	damage := func(format string, args ...any) {
@@ -58,11 +71,11 @@ func Inspect(dir, legacy string, apply func(index uint64, payload []byte) error)
 	repairable := func(format string, args ...any) {
 		rep.Repairable = append(rep.Repairable, fmt.Sprintf(format, args...))
 	}
-	guarded := func(index uint64, p []byte) error {
+	guarded := func(index uint64, p []byte, h Hash) error {
 		if stopped {
 			return nil
 		}
-		if err := apply(index, p); err != nil {
+		if err := apply(index, p, h); err != nil {
 			damage("record %d: %v", index, err)
 		}
 		return nil
@@ -81,7 +94,8 @@ func Inspect(dir, legacy string, apply func(index uint64, payload []byte) error)
 		return nil, legacyErr
 	}
 
-	firsts, err := readManifest(OSFS{}, dir)
+	firsts, version, err := readManifest(OSFS{}, dir)
+	rep.ManifestVersion = version
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return inspectWithoutManifest(rep, dir, legacy, segs, hasLegacy, guarded, damage, repairable)
@@ -90,13 +104,18 @@ func Inspect(dir, legacy string, apply func(index uint64, payload []byte) error)
 		// Without the manifest the order of the files is still known from
 		// their names, so their checksums can be checked anyway.
 		next := uint64(0)
+		var c chain
+		if len(segs) > 0 {
+			c = startChain(segs[0])
+		}
 		for i, first := range segs {
-			s := inspectSegment(dir, first, i == len(segs)-1, &next, guarded, damage)
+			s := inspectSegment(dir, first, i == len(segs)-1, &next, &c, guarded, damage)
 			rep.Segments = append(rep.Segments, s)
 		}
 		if len(segs) > 0 {
 			rep.FirstIndex, rep.NextIndex = segs[0], next
 		}
+		rep.noteChain(c)
 		return rep, nil
 	case err != nil:
 		return nil, err
@@ -132,12 +151,13 @@ func Inspect(dir, legacy string, apply func(index uint64, payload []byte) error)
 
 	rep.FirstIndex = firsts[0]
 	next := firsts[0]
+	c := startChain(firsts[0])
 	for i, first := range firsts {
 		last := i == len(firsts)-1
 		if first != next && next != 0 {
 			damage("segment %s should start at record %d", segName(first), next)
 		}
-		s := inspectSegment(dir, first, last, &next, guarded, damage)
+		s := inspectSegment(dir, first, last, &next, &c, guarded, damage)
 		rep.Segments = append(rep.Segments, s)
 		if last && s.Problem == "" && s.Sealed {
 			repairable("the newest segment is sealed but the next one was never started (an interrupted roll)")
@@ -147,13 +167,21 @@ func Inspect(dir, legacy string, apply func(index uint64, payload []byte) error)
 		}
 	}
 	rep.NextIndex = next
+	rep.noteChain(c)
 	return rep, nil
+}
+
+func (rep *Report) noteChain(c chain) {
+	rep.ChainedFrom = c.chained
+	if c.known && rep.NextIndex > rep.FirstIndex {
+		rep.Head = c.head.String()
+	}
 }
 
 // inspectWithoutManifest covers a directory whose manifest was never
 // written: a new log, a log from an earlier version, or debris.
 func inspectWithoutManifest(rep *Report, dir, legacy string, segs []uint64, hasLegacy bool,
-	apply func(uint64, []byte) error, damage, repairable func(string, ...any)) (*Report, error) {
+	apply recordFunc, damage, repairable func(string, ...any)) (*Report, error) {
 	if !hasLegacy {
 		for _, first := range segs {
 			if fileSize(filepath.Join(dir, segName(first))) != 0 {
@@ -175,7 +203,8 @@ func inspectWithoutManifest(rep *Report, dir, legacy string, segs []uint64, hasL
 	}
 	defer f.Close()
 	s := SegmentReport{Name: filepath.Base(legacy), First: 1, Bytes: fileSize(legacy)}
-	scan, err := scanSegment(f, 1, apply)
+	c := startChain(1)
+	scan, err := scanSegment(f, 1, &c, apply)
 	s.Records = scan.count
 	switch {
 	case err != nil:
@@ -192,14 +221,15 @@ func inspectWithoutManifest(rep *Report, dir, legacy string, segs []uint64, hasL
 	}
 	rep.Segments = []SegmentReport{s}
 	rep.FirstIndex, rep.NextIndex = 1, 1+scan.count
+	rep.noteChain(c)
 	return rep, nil
 }
 
 // inspectSegment scans one segment, checks what Open checks, and advances
-// *next past its records. A *next of zero means the first index is not yet
-// known.
-func inspectSegment(dir string, first uint64, last bool, next *uint64,
-	apply func(uint64, []byte) error, damage func(string, ...any)) SegmentReport {
+// *next and the chain c past its records. A *next of zero means the first
+// index is not yet known.
+func inspectSegment(dir string, first uint64, last bool, next *uint64, c *chain,
+	apply recordFunc, damage func(string, ...any)) SegmentReport {
 	name := segName(first)
 	s := SegmentReport{Name: name, First: first}
 	problem := func(format string, args ...any) {
@@ -216,6 +246,7 @@ func inspectSegment(dir string, first uint64, last bool, next *uint64,
 			problem("%v", err)
 		}
 		*next = 0 // nothing after a gap can be placed
+		c.known = false
 		return s
 	}
 	defer f.Close()
@@ -223,9 +254,10 @@ func inspectSegment(dir string, first uint64, last bool, next *uint64,
 		s.Bytes = st.Size()
 	}
 	if *next != 0 && *next != first {
-		apply = func(uint64, []byte) error { return nil } // the gap is already reported
+		c.known = false                                         // the first link after a gap cannot be checked
+		apply = func(uint64, []byte, Hash) error { return nil } // the gap is already reported
 	}
-	scan, err := scanSegment(f, first, apply)
+	scan, err := scanSegment(f, first, c, apply)
 	s.Records, s.Sealed = scan.count, scan.sealed
 	switch {
 	case err != nil:

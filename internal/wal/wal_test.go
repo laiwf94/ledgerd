@@ -203,7 +203,7 @@ func TestWriteAndSyncFailuresBreakTheLog(t *testing.T) {
 	}
 }
 
-// fill appends n records, one per batch, of about 20 bytes each.
+// fill appends n records, one per batch, of 85 bytes each as lines.
 func fill(t *testing.T, l *Log, from, n int) {
 	t.Helper()
 	for i := from; i < from+n; i++ {
@@ -215,12 +215,12 @@ func fill(t *testing.T, l *Log, from, n int) {
 
 func TestSegmentsRollAndReplay(t *testing.T) {
 	dir := t.TempDir()
-	opts := Options{SegmentBytes: 100}
+	opts := Options{SegmentBytes: 425}
 	l, err := Open(dir, opts, nop)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fill(t, l, 0, 20) // 20-byte lines, so 5 per segment
+	fill(t, l, 0, 20) // 85-byte lines, so 5 per segment
 	// A batch never spans segments, even one larger than the limit.
 	big := [][]byte{[]byte("b0"), []byte(strings.Repeat("x", 200)), []byte("b2")}
 	if err := l.Append(big...); err != nil {
@@ -246,7 +246,8 @@ func TestSegmentsRollAndReplay(t *testing.T) {
 		data, _ := os.ReadFile(p)
 		total += int64(len(data))
 		// Every segment but the newest is sealed and checks out on its own.
-		s, err := scanSegment(bytes.NewReader(data), wantFirst[i], nop)
+		c := chain{}
+		s, err := scanSegment(bytes.NewReader(data), wantFirst[i], &c, plain(nop))
 		if err != nil || s.sealed != (i < len(paths)-1) || s.end != int64(len(data)) {
 			t.Fatalf("segment %d: %+v %v", i, s, err)
 		}
@@ -269,7 +270,7 @@ func TestSegmentsRollAndReplay(t *testing.T) {
 
 func TestDamagedSealedSegmentIsFatal(t *testing.T) {
 	dir := t.TempDir()
-	l, _ := Open(dir, Options{SegmentBytes: 60}, nop)
+	l, _ := Open(dir, Options{SegmentBytes: 255}, nop)
 	fill(t, l, 0, 6) // segments of 3 records
 	l.Close()
 	paths, _ := SegmentPaths(dir)
@@ -306,7 +307,7 @@ func TestDamagedSealedSegmentIsFatal(t *testing.T) {
 func TestManifestAndSegmentSetDamage(t *testing.T) {
 	build := func(t *testing.T) string {
 		dir := t.TempDir()
-		l, _ := Open(dir, Options{SegmentBytes: 60}, nop)
+		l, _ := Open(dir, Options{SegmentBytes: 255}, nop)
 		fill(t, l, 0, 9) // segments 1, 4, 7
 		l.Close()
 		return dir
@@ -345,12 +346,12 @@ func TestManifestAndSegmentSetDamage(t *testing.T) {
 		})
 	}
 	for _, bad := range []string{"", "x\n", manifestMagic + "\ncrc 00000000\n", "ledgerd-wal 1\n1\n"} {
-		if _, err := decodeManifest([]byte(bad)); err == nil {
+		if _, _, err := decodeManifest([]byte(bad)); err == nil {
 			t.Errorf("manifest %q accepted", bad)
 		}
 	}
 	for _, firsts := range [][]uint64{{0}, {3, 3}, {5, 2}} {
-		if _, err := decodeManifest(encodeManifest(firsts)); err == nil {
+		if _, _, err := decodeManifest(encodeManifest(firsts)); err == nil {
 			t.Errorf("manifest %v accepted", firsts)
 		}
 	}
@@ -363,10 +364,10 @@ func TestManifestAndSegmentSetDamage(t *testing.T) {
 // to exactly the acknowledged records.
 func TestInterruptedRollAndDrop(t *testing.T) {
 	dir := t.TempDir()
-	l, _ := Open(dir, Options{SegmentBytes: 60}, nop)
+	l, _ := Open(dir, Options{SegmentBytes: 255}, nop)
 	fill(t, l, 0, 5) // segment 1 sealed with 3 records, segment 4 holds 2
 	l.Close()
-	want := collect(t, dir, Options{SegmentBytes: 60})
+	want := collect(t, dir, Options{SegmentBytes: 255})
 
 	// Sealed, but the next segment was never listed: Open finishes the roll.
 	crash := t.TempDir()
@@ -443,7 +444,7 @@ func copyLog(t *testing.T, src, dst string) {
 
 func TestDropBefore(t *testing.T) {
 	dir := t.TempDir()
-	opts := Options{SegmentBytes: 60}
+	opts := Options{SegmentBytes: 255}
 	l, _ := Open(dir, opts, nop)
 	fill(t, l, 0, 10) // segments 1, 4, 7, 10
 	before := l.Size()
@@ -472,7 +473,7 @@ func TestDropBefore(t *testing.T) {
 	// A drop whose manifest cannot be written changes nothing.
 	dir = t.TempDir()
 	var fail bool
-	l, _ = Open(dir, Options{SegmentBytes: 60, WrapFile: func(f File) File { return &faultyFile{File: f, failWrite: fail} }}, nop)
+	l, _ = Open(dir, Options{SegmentBytes: 255, WrapFile: func(f File) File { return &faultyFile{File: f, failWrite: fail} }}, nop)
 	fill(t, l, 0, 7)
 	fail = true
 	if n, err := l.DropBefore(5); n != 0 || err == nil || l.Err() != nil {
@@ -491,7 +492,7 @@ func TestRollFailureBreaksTheLog(t *testing.T) {
 		t.Run(fmt.Sprint(step), func(t *testing.T) {
 			dir := t.TempDir()
 			var files []*faultyFile
-			l, err := Open(dir, Options{SegmentBytes: 60, WrapFile: func(f File) File {
+			l, err := Open(dir, Options{SegmentBytes: 255, WrapFile: func(f File) File {
 				ff := &faultyFile{File: f}
 				files = append(files, ff)
 				return ff
@@ -597,7 +598,7 @@ func TestOpenErrors(t *testing.T) {
 
 func TestSecondOpenIsRefused(t *testing.T) {
 	dir := t.TempDir()
-	l, err := Open(dir, Options{SegmentBytes: 60}, nop)
+	l, err := Open(dir, Options{SegmentBytes: 255}, nop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -639,6 +640,12 @@ func FuzzReplay(f *testing.F) {
 	f.Add(Encode(Encode(nil, []byte("a")), []byte(`{"x":1}`)))
 	f.Add([]byte("00000000 \n"))
 	f.Add([]byte("garbage"))
+	chained := EncodeChained(nil, Hash{}, []byte("a"))
+	chained = EncodeChained(chained, LineHash(chained), []byte(`{"x":1}`))
+	f.Add(chained)
+	mixed := Encode(nil, []byte("old"))
+	f.Add(EncodeChained(mixed, LineHash(mixed), []byte("new")))
+	f.Add(EncodeChained(nil, LineHash([]byte("x")), []byte("a")))
 	sealed := Encode(nil, []byte("a"))
 	f.Add(append(sealed, encodeFooter(footer{first: 1, count: 1, bytes: int64(len(sealed)), crc: crcOf(sealed)})...))
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -656,11 +663,7 @@ func FuzzReplay(f *testing.F) {
 				t.Fatalf("end %d out of range", end)
 			}
 			// The intact prefix re-encodes to exactly the bytes it was read from.
-			var re []byte
-			for _, p := range got {
-				re = Encode(re, p)
-			}
-			if !bytes.Equal(re, data[:end]) {
+			if n := reencode(t, data, got); n != end {
 				t.Fatalf("prefix does not round-trip")
 			}
 		}
@@ -668,11 +671,14 @@ func FuzzReplay(f *testing.F) {
 		// Read as a segment: the records and an accepted seal must re-encode
 		// to exactly the bytes kept.
 		var recs [][]byte
-		s, err := scanSegment(bytes.NewReader(data), 1, func(i uint64, p []byte) error {
+		var hashes []Hash
+		c := startChain(1)
+		s, err := scanSegment(bytes.NewReader(data), 1, &c, func(i uint64, p []byte, h Hash) error {
 			if i != uint64(len(recs))+1 {
 				t.Fatalf("index %d for record %d", i, len(recs)+1)
 			}
 			recs = append(recs, append([]byte{}, p...))
+			hashes = append(hashes, h)
 			return nil
 		})
 		if err != nil {
@@ -681,15 +687,26 @@ func FuzzReplay(f *testing.F) {
 			}
 			return
 		}
-		var re []byte
-		for _, p := range recs {
-			re = Encode(re, p)
+		n := reencode(t, data, recs)
+		re := data[:n]
+		var head Hash
+		var off int64
+		for i := range recs {
+			line := data[off:]
+			line = line[:bytes.IndexByte(line, '\n')+1]
+			if hashes[i] != LineHash(line) {
+				t.Fatalf("record %d: hash %s, line hashes to %s", i+1, hashes[i], LineHash(line))
+			}
+			head, off = hashes[i], off+int64(len(line))
 		}
-		if int64(len(re)) != s.good || s.count != uint64(len(recs)) || s.crc != crcOf(re) {
+		if len(recs) > 0 && c.head != head {
+			t.Fatalf("chain head %s, last record %s", c.head, head)
+		}
+		if n != s.good || s.count != uint64(len(recs)) || s.crc != crcOf(re) {
 			t.Fatalf("segment scan %+v disagrees with its %d records", s, len(recs))
 		}
 		if s.sealed {
-			re = append(re, encodeFooter(footer{first: 1, count: s.count, bytes: s.good, crc: s.crc})...)
+			re = append(append([]byte(nil), re...), encodeFooter(footer{first: 1, count: s.count, bytes: s.good, crc: s.crc})...)
 		}
 		if !bytes.Equal(re, data[:s.end]) {
 			t.Fatalf("segment prefix does not round-trip")
@@ -698,6 +715,29 @@ func FuzzReplay(f *testing.F) {
 }
 
 func crcOf(b []byte) uint32 { return crc32Checksum(b) }
+
+// reencode checks that recs, read from the start of data, are exactly its
+// first lines, each either unchained or chained to the line before (zero for
+// the first), with no unchained line after a chained one, and returns the
+// length they take.
+func reencode(t *testing.T, data []byte, recs [][]byte) int64 {
+	t.Helper()
+	var head Hash
+	var off int64
+	seen := false
+	for i, p := range recs {
+		var line []byte
+		if c := EncodeChained(nil, head, p); bytes.HasPrefix(data[off:], c) {
+			line, seen = c, true
+		} else if u := Encode(nil, p); !seen && bytes.HasPrefix(data[off:], u) {
+			line = u
+		} else {
+			t.Fatalf("record %d does not re-encode to the bytes it was read from", i+1)
+		}
+		head, off = LineHash(line), off+int64(len(line))
+	}
+	return off
+}
 
 func BenchmarkAppend(b *testing.B) {
 	l, err := Open(b.TempDir(), Options{}, nop)

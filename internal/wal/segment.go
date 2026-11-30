@@ -104,13 +104,22 @@ type segScan struct {
 	end    int64 // good plus the seal, if any: the bytes to keep
 }
 
-// scanSegment reads one segment whose first record has index first, calls
-// apply for each intact record and checks the seal if there is one. A torn
-// final line (a record or a seal) is not an error; scan.end says where the
-// intact part ends. Damage anywhere else, data after a seal, or a seal that
-// disagrees with the records before it is ErrCorrupt, as is an error
-// returned by apply.
-func scanSegment(r io.Reader, first uint64, apply func(index uint64, payload []byte) error) (segScan, error) {
+// recordFunc receives each intact record with the hash of its line.
+type recordFunc func(index uint64, payload []byte, h Hash) error
+
+// plain adapts a function that does not need record hashes.
+func plain(apply func(index uint64, payload []byte) error) recordFunc {
+	return func(index uint64, p []byte, _ Hash) error { return apply(index, p) }
+}
+
+// scanSegment reads one segment whose first record has index first, checks
+// each intact record against the chain c and moves c past it, calls apply
+// for it, and checks the seal if there is one. A torn final line (a record
+// or a seal) is not an error; scan.end says where the intact part ends.
+// Damage anywhere else, a broken link (even on the last line), data after a
+// seal, or a seal that disagrees with the records before it is ErrCorrupt,
+// as is an error returned by apply.
+func scanSegment(r io.Reader, first uint64, c *chain, apply recordFunc) (segScan, error) {
 	br := getReader(r)
 	defer putReader(br)
 	var s segScan
@@ -148,14 +157,18 @@ func scanSegment(r io.Reader, first uint64, apply func(index uint64, payload []b
 			s.end = s.good + int64(len(line))
 			continue
 		}
-		payload, derr := decode(line[:len(line)-1])
+		payload, prev, chained, derr := decode(line[:len(line)-1])
 		if derr != nil {
 			if atEOF() {
 				return s, nil // a damaged record is only acceptable as the very last line
 			}
 			return s, fmt.Errorf("%w: record at offset %d: %v", ErrCorrupt, s.good, derr)
 		}
-		if err := apply(first+s.count, payload); err != nil {
+		h, cerr := c.follow(first+s.count, line, prev, chained)
+		if cerr != nil {
+			return s, fmt.Errorf("%w: record at offset %d: %v", ErrCorrupt, s.good, cerr)
+		}
+		if err := apply(first+s.count, payload, h); err != nil {
 			return s, fmt.Errorf("%w: record %d at offset %d: %v", ErrCorrupt, first+s.count, s.good, err)
 		}
 		s.count++
@@ -169,9 +182,9 @@ func scanSegment(r io.Reader, first uint64, apply func(index uint64, payload []b
 // in place; longer ones, up to MaxRecord, are assembled by readLine.
 const readerSize = 1<<20 + 16
 
-// maxLine is the longest line a record can take: checksum, space, payload
-// and newline, with room to spare.
-const maxLine = MaxRecord + 16
+// maxLine is the longest line a record can take: checksum, chain link,
+// payload and newline, with room to spare.
+const maxLine = MaxRecord + 2*HashSize + 32
 
 var errLineTooLong = errors.New("line is longer than the largest record")
 

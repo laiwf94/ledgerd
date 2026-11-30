@@ -106,6 +106,17 @@ func printReport(w io.Writer, r *ledger.VerifyReport) {
 			}
 			fmt.Fprintf(w, "  %s  %s  %d records  %d bytes  %s\n", s.Name, state, s.Records, s.Bytes, verdict)
 		}
+		switch {
+		case lg.ChainedFrom == 0:
+			fmt.Fprintln(w, "chain: no record is hash-chained yet (written before the chain)")
+		case lg.ChainedFrom > lg.FirstIndex:
+			fmt.Fprintf(w, "chain: records %d on are hash-chained; the ones before were written before the chain\n", lg.ChainedFrom)
+		default:
+			fmt.Fprintln(w, "chain: every record is hash-chained")
+		}
+		if lg.Head != "" {
+			fmt.Fprintf(w, "chain head: %s\n", lg.Head)
+		}
 	} else {
 		fmt.Fprintln(w, "log: none")
 	}

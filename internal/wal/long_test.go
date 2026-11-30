@@ -68,7 +68,7 @@ func TestRecordsLongerThanTheReaderBuffer(t *testing.T) {
 	}
 	check("read", got)
 	n := 0
-	rep, err := Inspect(dir, "", func(uint64, []byte) error { n++; return nil })
+	rep, err := Inspect(dir, "", func(uint64, []byte, Hash) error { n++; return nil })
 	if err != nil || len(rep.Damage) > 0 || len(rep.Repairable) > 0 || n != len(want) {
 		t.Fatalf("inspect: %d records, %v %v, %v", n, rep.Damage, rep.Repairable, err)
 	}
