@@ -202,6 +202,23 @@ The file is strict JSON (an unknown field such as a misspelt `acounts` stops the
 from starting); secrets are at least 16 characters and distinct; at most
 1,000 keys of 64 prefixes each.
 
+The server only needs each secret's SHA-256, so the file can hold that
+instead: give `"secret_sha256": "<64 hex digits>"` in place of `"secret"`,
+and whoever reads the file or a backup of it still cannot call the API.
+`ledgerd key-hash -new` makes a random secret and prints it with its
+digest (hand the secret to the client, put the digest in the file);
+`echo "$SECRET" | ledgerd key-hash` hashes an existing one. A
+`LEDGERD_API_KEYS` entry written `sha256:<hex>` is hashed the same way.
+Secrets should be random, as these are: a digest of a guessable secret can
+be reversed by guessing. Bearer tokens are hashed and compared with every
+key's digest in constant time, so neither form changes the cost of a
+request. A key can also carry `"expires_at": "2027-06-30T00:00:00Z"`: from
+that instant it gets 401 `key_expired` (naming the key and the time), an
+entry stream it opened ends, and
+`ledgerd_api_key_expiry_timestamp_seconds{key}` lets an alert fire before
+it happens. An expired key left in the file is harmless; the server warns
+about it at start and lists it under `expired` on a reload.
+
 To add, rotate or retire keys without a restart, edit the file (writing a
 new file and renaming it over the old one, so a reload never reads half of
 it) and send `SIGHUP`, or call `POST /v1/admin/keys/reload`. The file is
@@ -209,14 +226,16 @@ checked exactly as at start, together with `LEDGERD_API_KEYS`, which a
 reload keeps; a file that fails any check changes nothing, and the endpoint
 answers 422 `invalid_key_file` with the reason. A good file replaces the
 whole key set at once and the endpoint answers with the new `generation`
-and the IDs `added`, `removed` and `changed` (same ID, new secret,
-permissions or prefixes). Requests already admitted finish with the key
+and the IDs `added`, `removed`, `changed` (same ID, new secret,
+permissions, prefixes, expiry or rate limit) and `expired` (in the file but
+past `expires_at`). Requests already admitted finish with the key
 they were admitted with; the next request sees the new set. A live entry
 stream whose key is removed or changed is closed, and its client
 reconnects with the new key. Every reload, and every failed one, writes an
 audit log line (`"audit":true`, with what started it and who) naming the
 keys by ID. Rotating a secret: add the new secret under a new ID, reload,
-move clients over, remove the old ID and reload again. `ledgerd_api_keys`,
+move clients over, remove the old ID and reload again; or give the old key
+an `expires_at` and let it lapse on its own. `ledgerd_api_keys`,
 `ledgerd_api_key_generation` and `ledgerd_api_key_reloads_total{result}`
 show the state; a reload of 1,000 keys takes about 3 ms.
 
@@ -404,7 +423,7 @@ file: 3917 entries in 7834 rows, 1290412 bytes; signature valid
 ```
 
 Errors look like `{"error":{"code":"limit_exceeded","message":"...","request_id":"..."}}`
-with stable codes: `invalid_argument` 400, `unauthenticated` 401,
+with stable codes: `invalid_argument` 400, `unauthenticated` / `key_expired` 401,
 `permission_denied` 403, `not_found` 404, `already_exists` / `invalid_state` /
 `transfer_expired` / `idempotency_in_progress` / `account_frozen` /
 `account_closed` 409, `failed_precondition` 412,

@@ -1,7 +1,8 @@
 package api
 
 // Scoped API keys. Every key has an ID, a secret, a set of permissions and,
-// optionally, account prefixes. A request authenticates with the secret; the
+// optionally, account prefixes and an expiry time. A request authenticates
+// with the secret; the
 // route it calls names the one permission it needs; and when the key has
 // prefixes, every account the request reads or changes must begin with one
 // of them. The account check runs here, before the ledger sees a command:
@@ -14,6 +15,18 @@ package api
 // not exist, so a scoped key cannot learn which IDs other tenants used.
 // Endpoints over the whole ledger (the metrics, the journal export and
 // webhooks, which deliver every entry) need a key without prefixes.
+//
+// The server never needs a secret itself, only its SHA-256: a key file can
+// give "secret_sha256" instead of "secret", so whoever reads the file (or a
+// backup of it) cannot use the keys in it. A bearer token is hashed and its
+// digest compared with every key's in constant time. Secrets are random
+// strings of at least 16 characters, not passwords, so a plain digest is
+// enough; ledgerd key-hash makes one, or a new secret with its digest.
+//
+// A key with "expires_at" authenticates until that instant and is refused
+// with 401 key_expired from then on, and an entry stream it opened ends at
+// that instant. An expired key stays in the file harmlessly until it is
+// removed, so an expiry never makes a reload fail.
 
 import (
 	"bytes"
@@ -28,6 +41,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/laiwf94/ledgerd/internal/ledger"
 )
@@ -64,8 +78,16 @@ const (
 // KeySpec is one API key as the key file gives it.
 type KeySpec struct {
 	// ID names the key in logs; it is not a secret.
-	ID     string `json:"id"`
-	Secret string `json:"secret"`
+	ID string `json:"id"`
+	// Secret is the bearer token. A key gives either Secret or
+	// SecretSHA256, not both.
+	Secret string `json:"secret,omitempty"`
+	// SecretSHA256 is the hex SHA-256 of the bearer token, so the file
+	// does not hold the token itself (see HashSecret).
+	SecretSHA256 string `json:"secret_sha256,omitempty"`
+	// ExpiresAt, when set, is the instant (RFC 3339) from which the key is
+	// refused. Nil means it never expires.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 	// Permissions must not be empty.
 	Permissions []Permission `json:"permissions"`
 	// Accounts are account ID prefixes. Empty means every account.
@@ -120,19 +142,70 @@ func LoadKeyFile(path string) ([]KeySpec, error) {
 	return ParseKeyFile(f)
 }
 
+// MinSecretLength is the shortest API key secret, admin token or cursor
+// secret accepted.
+const MinSecretLength = minSecretLength
+
+// HashedKeyPrefix marks a LEDGERD_API_KEYS entry that is the hex SHA-256 of
+// a bearer token rather than the token.
+const HashedKeyPrefix = "sha256:"
+
 // EnvKeys turns plain bearer keys, as LEDGERD_API_KEYS gives them, into keys
 // with every permission over every account, named env-1, env-2 and so on.
+// An entry beginning with HashedKeyPrefix is the token's hex SHA-256.
 func EnvKeys(secrets []string) []KeySpec {
 	keys := make([]KeySpec, len(secrets))
 	for i, s := range secrets {
-		keys[i] = KeySpec{ID: fmt.Sprintf(envKeyIDTemplate, i+1), Secret: s, Permissions: AllPermissions}
+		keys[i] = KeySpec{ID: fmt.Sprintf(envKeyIDTemplate, i+1), Permissions: AllPermissions}
+		if h, ok := strings.CutPrefix(s, HashedKeyPrefix); ok {
+			keys[i].SecretSHA256 = h
+		} else {
+			keys[i].Secret = s
+		}
 	}
 	return keys
 }
 
+// HashSecret returns the hex SHA-256 of a bearer token, as secret_sha256
+// and LEDGERD_API_KEYS (after HashedKeyPrefix) take it.
+func HashSecret(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:])
+}
+
+// digest returns the SHA-256 of the key's secret, from whichever form the
+// key gives. CheckKeys has made sure there is exactly one.
+func (k *KeySpec) digest() ([sha256.Size]byte, error) {
+	var sum [sha256.Size]byte
+	switch {
+	case k.Secret != "" && k.SecretSHA256 != "":
+		return sum, errors.New("gives both secret and secret_sha256; keep only one")
+	case k.Secret != "":
+		if len(k.Secret) < minSecretLength {
+			return sum, fmt.Errorf("API keys must be at least %d characters", minSecretLength)
+		}
+		return sha256.Sum256([]byte(k.Secret)), nil
+	case k.SecretSHA256 != "":
+		if len(k.SecretSHA256) != 2*sha256.Size {
+			return sum, fmt.Errorf("secret_sha256 must be %d hex digits", 2*sha256.Size)
+		}
+		if _, err := hex.Decode(sum[:], []byte(k.SecretSHA256)); err != nil {
+			return sum, fmt.Errorf("secret_sha256 must be %d hex digits", 2*sha256.Size)
+		}
+		return sum, nil
+	}
+	return sum, errors.New("has no secret (give secret or secret_sha256)")
+}
+
+// expired reports whether the key is past its expiry at now.
+func (k *KeySpec) expired(now time.Time) bool {
+	return k.ExpiresAt != nil && !now.Before(*k.ExpiresAt)
+}
+
 // CheckKeys reports whether a key set and admin token are acceptable to New:
 // at least one key and at most MaxKeys; IDs valid and distinct; secrets at
-// least 16 characters, distinct and different from the admin token; known
+// least 16 characters or a valid secret_sha256 (one form per key),
+// distinct and different from the admin token; a set expiry time; known
 // permissions without repeats; account prefixes that are valid account
 // IDs, without repeats; and rate limits within bounds (RateLimit.Check).
 func CheckKeys(keys []KeySpec, adminToken string) error {
@@ -152,14 +225,17 @@ func CheckKeys(keys []KeySpec, adminToken string) error {
 			return fmt.Errorf("api: key id %s is used twice", k.ID)
 		}
 		ids[k.ID] = true
-		if len(k.Secret) < minSecretLength {
-			return fmt.Errorf("api: key %s: API keys must be at least %d characters", k.ID, minSecretLength)
+		sum, err := k.digest()
+		if err != nil {
+			return fmt.Errorf("api: key %s: %w", k.ID, err)
 		}
-		sum := sha256.Sum256([]byte(k.Secret))
 		if secrets[sum] {
 			return fmt.Errorf("api: key %s: the same secret is used by two keys", k.ID)
 		}
 		secrets[sum] = true
+		if k.ExpiresAt != nil && k.ExpiresAt.IsZero() {
+			return fmt.Errorf("api: key %s: expires_at must be a time, such as 2027-06-30T00:00:00Z", k.ID)
+		}
 		if len(k.Permissions) == 0 {
 			return fmt.Errorf("api: key %s has no permissions", k.ID)
 		}
@@ -212,6 +288,8 @@ type principal struct {
 	// hash is the secret's SHA-256, so a reload can tell whether a key
 	// held by an open stream is still in the set unchanged.
 	hash [sha256.Size]byte
+	// expires is when the key stops authenticating; zero for never.
+	expires time.Time
 	// limit is the rate limit the key runs under; bucket is its token
 	// bucket, nil when it is not limited. The bucket outlives the set: a
 	// reload hands it to the key with the same ID.
@@ -220,9 +298,20 @@ type principal struct {
 }
 
 // same reports whether two principals are the same key with the same
-// secret, permissions and prefixes.
+// secret, permissions, prefixes and expiry.
 func (p *principal) same(q *principal) bool {
-	return p.id == q.id && p.hash == q.hash && p.perms == q.perms && slices.Equal(p.prefixes, q.prefixes)
+	return p.id == q.id && p.hash == q.hash && p.perms == q.perms && slices.Equal(p.prefixes, q.prefixes) &&
+		p.expires.Equal(q.expires)
+}
+
+// expired reports whether the key no longer authenticates at now.
+func (p *principal) expired(now time.Time) bool {
+	return !p.expires.IsZero() && !now.Before(p.expires)
+}
+
+func errExpired(p *principal) error {
+	return &apiError{http.StatusUnauthorized, "key_expired",
+		fmt.Sprintf("API key %s expired at %s", p.id, p.expires.UTC().Format(time.RFC3339))}
 }
 
 func permBit(p Permission) uint8 {
@@ -264,14 +353,21 @@ type keyset struct {
 
 // newKeyset builds a set whose keys without a rate limit of their own run
 // under def. Buckets are attached by limiter.attach before it is published.
+// The specs must have passed CheckKeys.
 func newKeyset(specs []KeySpec, generation uint64, def RateLimit) *keyset {
 	ks := &keyset{hashes: make([][sha256.Size]byte, len(specs)), keys: make([]principal, len(specs)),
 		generation: generation, replaced: make(chan struct{})}
 	for i, k := range specs {
-		sum := sha256.Sum256([]byte(k.Secret))
+		sum, err := k.digest()
+		if err != nil {
+			panic("api: newKeyset given a key CheckKeys refuses: " + err.Error())
+		}
 		ks.hashes[i] = sum
 		p := principal{id: k.ID, scope: hex.EncodeToString(sum[:8]), prefixes: slices.Clone(k.Accounts), hash: sum,
 			limit: effectiveLimit(k, def)}
+		if k.ExpiresAt != nil {
+			p.expires = *k.ExpiresAt
+		}
 		for _, perm := range k.Permissions {
 			p.perms |= permBit(perm)
 		}
@@ -492,10 +588,18 @@ func (s *Server) authorizeCommand(r *http.Request, cmd *ledger.Command) error {
 	return requireUnscoped(r)
 }
 
+// secretsOf returns what the cursor key is derived from when no cursor
+// secret is set: each key's secret, or its digest for a hashed key, so a
+// set of plain keys derives the same cursor key as before hashed keys were
+// possible.
 func secretsOf(keys []KeySpec) []string {
 	out := make([]string, len(keys))
 	for i, k := range keys {
-		out[i] = k.Secret
+		if k.Secret != "" {
+			out[i] = k.Secret
+		} else {
+			out[i] = HashedKeyPrefix + strings.ToLower(k.SecretSHA256)
+		}
 	}
 	return out
 }

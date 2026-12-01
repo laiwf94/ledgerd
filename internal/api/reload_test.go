@@ -118,7 +118,7 @@ func TestReloadKeysSwapsTheSet(t *testing.T) {
 		{ID: "writer2", Secret: newKey, Permissions: []Permission{PermWrite}, Accounts: []string{"t2:"}},
 	}, nil)
 	got := f.must(200, "POST", "/v1/admin/keys/reload", "", bearer(opsKey)...)
-	want := map[string]any{"generation": 2.0, "keys": 4.0, "added": []any{"writer2"}, "removed": []any{"reports"}, "changed": []any{"ops"}}
+	want := map[string]any{"generation": 2.0, "keys": 4.0, "added": []any{"writer2"}, "removed": []any{"reports"}, "changed": []any{"ops"}, "expired": []any{}}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("reload: %v, want %v", got, want)
 	}
@@ -435,11 +435,11 @@ func TestDiffKeysets(t *testing.T) {
 		{ID: "b", Secret: opsKey2, Permissions: []Permission{PermRead}},
 		{ID: "a", Secret: "aaaaaaaaaaaaaaaa", Permissions: []Permission{PermRead}},
 	}, 2, RateLimit{})
-	got := diffKeysets(a, b)
+	got := diffKeysets(a, b, time.Now())
 	if !slices.Equal(got.Added, []string{"a", "b"}) || len(got.Removed) != 0 || !slices.Equal(got.Changed, []string{"ops", "reports"}) || got.Keys != 5 {
 		t.Fatalf("%+v", got)
 	}
-	got = diffKeysets(b, newKeyset([]KeySpec{opsSpec}, 3, RateLimit{}))
+	got = diffKeysets(b, newKeyset([]KeySpec{opsSpec}, 3, RateLimit{}), time.Now())
 	if !slices.Equal(got.Removed, []string{"a", "b", "reports", "x"}) || !slices.Equal(got.Changed, []string{"ops"}) {
 		t.Fatalf("%+v", got)
 	}

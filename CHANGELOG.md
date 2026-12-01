@@ -36,6 +36,16 @@ current formats.
   `ledgerd_api_key_reloads_total{result}` and
   `ledgerd_entry_stream_revoked_total`. A reload of 1,000 keys takes about
   3 ms.
+- Hashed key storage and key expiry: a key in `LEDGERD_KEY_FILE` can give
+  `secret_sha256` (the hex SHA-256 of its secret) instead of `secret`, and
+  a `LEDGERD_API_KEYS` entry `sha256:<hex>` likewise, so the server never
+  stores a secret; `ledgerd key-hash` hashes a secret from standard input
+  and `ledgerd key-hash -new` makes a random one with its digest. Tokens are
+  compared with every key's digest in constant time as before. A key's
+  optional `expires_at` makes it answer 401 `key_expired` from that instant
+  and ends entry streams it opened; expired keys are warned about at start,
+  listed under `expired` by a reload, and
+  `ledgerd_api_key_expiry_timestamp_seconds{key}` exposes each expiry.
 - Per-key rate limits: token buckets set by `LEDGERD_RATE_LIMIT` and
   `LEDGERD_RATE_BURST` for every key, or a key's own `rate_limit`
   (`per_second`, `burst`; `per_second` 0 exempts it) in the key file. Every

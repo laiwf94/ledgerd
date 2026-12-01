@@ -84,7 +84,7 @@ func newStreams(cfg Config, m *metrics.Registry) *streams {
 	st.mAlerts = m.Counter("ledgerd_entry_stream_alerts_total", "", "Balance alerts sent with entries on live entry streams.")
 	st.mSlow = m.Counter("ledgerd_entry_stream_slow_disconnects_total", "", "Entry streams closed because the consumer did not read in time.")
 	st.mRefused = m.Counter("ledgerd_entry_stream_refused_total", "", "Entry streams refused because the stream limit was reached.")
-	st.mRevoked = m.Counter("ledgerd_entry_stream_revoked_total", "", "Entry streams closed because a key reload removed or changed their API key.")
+	st.mRevoked = m.Counter("ledgerd_entry_stream_revoked_total", "", "Entry streams closed because a key reload removed or changed their API key, or the key expired.")
 	return st
 }
 
@@ -136,17 +136,20 @@ func (s *Server) streamEntries(w http.ResponseWriter, r *http.Request) error {
 		st.open.Add(-1)
 		<-st.slots
 	}()
-	// A reload that removes or changes the stream's key ends the stream.
+	// A reload that removes or changes the stream's key ends the stream,
+	// and so does the key's expiry.
 	kw := s.watchKey(r)
-	if !kw.valid() {
-		return &apiError{http.StatusUnauthorized, "unauthenticated", "the API key was revoked or changed by a reload"}
+	defer kw.stop()
+	if ok, why := kw.valid(); !ok {
+		return &apiError{http.StatusUnauthorized, "unauthenticated", "the API key " + why}
 	}
 	revoked := func() bool {
-		if kw.valid() {
+		ok, why := kw.valid()
+		if ok {
 			return false
 		}
 		st.mRevoked.Inc()
-		s.log.Info("closing an entry stream: its API key was revoked or changed by a reload",
+		s.log.Info("closing an entry stream: its API key "+why,
 			"request_id", r.Context().Value(requestIDKey), "key", kw.p.id, "position", after)
 		return true
 	}
@@ -229,6 +232,11 @@ func (s *Server) streamEntries(w http.ResponseWriter, r *http.Request) error {
 					return nil
 				}
 				continue
+			case <-kw.expiry():
+				if revoked() {
+					return nil
+				}
+				continue
 			case <-r.Context().Done():
 				return nil
 			case <-st.stop:
@@ -242,6 +250,10 @@ func (s *Server) streamEntries(w http.ResponseWriter, r *http.Request) error {
 		case <-st.stop:
 			return nil
 		case <-kw.replaced():
+			if revoked() {
+				return nil
+			}
+		case <-kw.expiry():
 			if revoked() {
 				return nil
 			}

@@ -20,9 +20,11 @@ package api
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/laiwf94/ledgerd/internal/metrics"
 )
@@ -45,6 +47,9 @@ type KeyReload struct {
 	Added   []string `json:"added"`
 	Removed []string `json:"removed"`
 	Changed []string `json:"changed"`
+	// Expired are the IDs, sorted, of keys in the new set that are already
+	// past their expires_at and so refused; they are worth removing.
+	Expired []string `json:"expired"`
 }
 
 // ErrNoKeySource is returned by ReloadKeys when the server was built
@@ -67,6 +72,33 @@ func (s *Server) initReloadMetrics() {
 	s.m.Gauge("ledgerd_api_keys", "API keys accepted now.", func() float64 { return float64(len(s.keys.Load().keys)) })
 	s.m.Gauge("ledgerd_api_key_generation", "Generation of the API key set: 1 at start, one more per reload.",
 		func() float64 { return float64(s.keys.Load().generation) })
+	s.m.GaugeFamily("ledgerd_api_key_expiry_timestamp_seconds", "Unix time at which each API key with an expires_at stops authenticating.",
+		func() []metrics.Sample {
+			ks := s.keys.Load()
+			var out []metrics.Sample
+			for i := range ks.keys {
+				if p := &ks.keys[i]; !p.expires.IsZero() {
+					out = append(out, metrics.Sample{Labels: fmt.Sprintf(`key=%q`, p.id), Value: float64(p.expires.UnixMilli()) / 1000})
+				}
+			}
+			return out
+		})
+}
+
+// warnExpired logs the keys of the set that are already past their expiry,
+// which are refused but worth removing from the key file.
+func (s *Server) warnExpired(ks *keyset) {
+	var ids []string
+	now := s.rl.now()
+	for i := range ks.keys {
+		if ks.keys[i].expired(now) {
+			ids = append(ids, ks.keys[i].id)
+		}
+	}
+	if len(ids) > 0 {
+		slices.Sort(ids)
+		s.log.Warn("api keys already expired are refused; remove them from the key file", "keys", ids)
+	}
 }
 
 // ReloadKeys reads the scoped keys again and, if they pass every check
@@ -99,17 +131,21 @@ func (s *Server) ReloadKeys(trigger, by string) (KeyReload, error) {
 	s.rl.attach(next)
 	s.keys.Store(next)
 	close(old.replaced) // after the store, so a stream that wakes sees the new set
-	rep := diffKeysets(old, next)
+	rep := diffKeysets(old, next, s.rl.now())
 	rl.mOK.Inc()
 	s.log.Info("api keys reloaded", "audit", true, "trigger", trigger, "by", by, "generation", rep.Generation,
-		"keys", rep.Keys, "added", rep.Added, "removed", rep.Removed, "changed", rep.Changed)
+		"keys", rep.Keys, "added", rep.Added, "removed", rep.Removed, "changed", rep.Changed, "expired", rep.Expired)
 	return rep, nil
 }
 
-func diffKeysets(old, next *keyset) KeyReload {
-	rep := KeyReload{Generation: next.generation, Keys: len(next.keys), Added: []string{}, Removed: []string{}, Changed: []string{}}
+func diffKeysets(old, next *keyset, now time.Time) KeyReload {
+	rep := KeyReload{Generation: next.generation, Keys: len(next.keys), Added: []string{}, Removed: []string{}, Changed: []string{},
+		Expired: []string{}}
 	for i := range next.keys {
 		p := &next.keys[i]
+		if p.expired(now) {
+			rep.Expired = append(rep.Expired, p.id)
+		}
 		switch q := old.byID(p.id); {
 		case q == nil:
 			rep.Added = append(rep.Added, p.id)
@@ -125,6 +161,7 @@ func diffKeysets(old, next *keyset) KeyReload {
 	slices.Sort(rep.Added)
 	slices.Sort(rep.Removed)
 	slices.Sort(rep.Changed)
+	slices.Sort(rep.Expired)
 	return rep
 }
 
@@ -148,9 +185,10 @@ func (s *Server) reloadKeys(w http.ResponseWriter, r *http.Request) error {
 // keyWatch follows the key sets for a long-lived request, such as an entry
 // stream, authenticated as p.
 type keyWatch struct {
-	s  *Server
-	p  *principal
-	ks *keyset
+	s     *Server
+	p     *principal
+	ks    *keyset
+	timer *time.Timer
 }
 
 func (s *Server) watchKey(r *http.Request) *keyWatch {
@@ -170,12 +208,38 @@ func (kw *keyWatch) replaced() <-chan struct{} {
 	return kw.ks.replaced
 }
 
+// expiry fires when the key expires; nil (never ready) for a request
+// without a key or a key without an expiry. The timer is made on first use
+// and stopped by stop.
+func (kw *keyWatch) expiry() <-chan time.Time {
+	if kw == nil || kw.p.expires.IsZero() {
+		return nil
+	}
+	if kw.timer == nil {
+		kw.timer = time.NewTimer(max(0, kw.p.expires.Sub(kw.s.rl.now())))
+	}
+	return kw.timer.C
+}
+
+func (kw *keyWatch) stop() {
+	if kw != nil && kw.timer != nil {
+		kw.timer.Stop()
+	}
+}
+
 // valid reports whether the key is still in the current set, unchanged,
-// and moves the watch to that set.
-func (kw *keyWatch) valid() bool {
+// and moves the watch to that set. When it is not, why says whether it was
+// revoked or changed by a reload or has expired.
+func (kw *keyWatch) valid() (ok bool, why string) {
 	if kw == nil {
-		return true
+		return true, ""
 	}
 	kw.ks = kw.s.keys.Load()
-	return kw.ks.holds(kw.p)
+	if !kw.ks.holds(kw.p) {
+		return false, "was revoked or changed by a reload"
+	}
+	if kw.p.expired(kw.s.rl.now()) {
+		return false, "expired"
+	}
+	return true, ""
 }

@@ -174,6 +174,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	s.initReloadMetrics()
 	s.initRateMetrics()
+	s.warnExpired(first)
 	s.mExports = s.m.Counter("ledgerd_exports_total", "", "Journal exports completed with a manifest.")
 	s.mExportFailed = s.m.Counter("ledgerd_exports_failed_total", "", "Journal exports that ended before their manifest.")
 	s.mExportEntries = s.m.Counter("ledgerd_export_entries_total", "", "Entries written by completed journal exports.")
@@ -354,12 +355,14 @@ func (s *Server) route(pattern string, h handler, mode authMode, bodyLimit ...in
 		case authNone:
 		case authOperator:
 			p, err := s.adminAllowed(r)
+			if p != nil {
+				keyID = p.id
+			}
 			if err != nil {
 				s.fail(sw, r, err)
 				return
 			}
 			if p != nil {
-				keyID = p.id
 				if err := s.admit(sw, p); err != nil {
 					s.fail(sw, r, err)
 					return
@@ -367,13 +370,15 @@ func (s *Server) route(pattern string, h handler, mode authMode, bodyLimit ...in
 				r = r.WithContext(context.WithValue(r.Context(), principalKey, p))
 			}
 		default:
-			p := s.authorized(r)
-			if p == nil {
+			p, err := s.authorized(r)
+			if p != nil {
+				keyID = p.id
+			}
+			if err != nil {
 				sw.Header().Set("WWW-Authenticate", `Bearer realm="ledgerd"`)
-				writeError(sw, r, http.StatusUnauthorized, "unauthenticated", "missing or invalid API key")
+				s.fail(sw, r, err)
 				return
 			}
-			keyID = p.id
 			if err := s.admit(sw, p); err != nil {
 				s.fail(sw, r, err)
 				return
@@ -393,15 +398,27 @@ func (s *Server) route(pattern string, h handler, mode authMode, bodyLimit ...in
 	})
 }
 
-// authorized returns the key the bearer token belongs to, or nil. The
-// token is compared with every key in constant time.
-func (s *Server) authorized(r *http.Request) *principal {
+// authorized returns the key the bearer token belongs to. The token is
+// compared with every key in constant time. A token matching no key is
+// refused with 401 unauthenticated; one matching an expired key returns the
+// key, so the request log names it, and 401 key_expired.
+func (s *Server) authorized(r *http.Request) (*principal, error) {
 	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok || tok == "" {
-		return nil
+	var p *principal
+	if ok && tok != "" {
+		p = s.keys.Load().lookup(tok)
 	}
-	return s.keys.Load().lookup(tok)
+	if p == nil {
+		return nil, errUnauthenticated
+	}
+	if p.expired(s.rl.now()) {
+		return p, errExpired(p)
+	}
+	return p, nil
 }
+
+// errUnauthenticated is the 401 for a request without a valid API key.
+var errUnauthenticated = &apiError{http.StatusUnauthorized, "unauthenticated", "missing or invalid API key"}
 
 // adminAllowed admits a request to /v1/admin: with the admin token when one
 // is set, otherwise from loopback with an API key holding the admin
@@ -415,9 +432,9 @@ func (s *Server) adminAllowed(r *http.Request) (*principal, error) {
 		}
 		return nil, nil
 	}
-	p := s.authorized(r)
-	if p == nil {
-		return nil, &apiError{http.StatusUnauthorized, "unauthenticated", "missing or invalid API key"}
+	p, err := s.authorized(r)
+	if err != nil {
+		return p, err
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if ip := net.ParseIP(host); err != nil || ip == nil || !ip.IsLoopback() {

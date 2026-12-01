@@ -3,13 +3,16 @@
 //	ledgerd                  serve the HTTP API
 //	ledgerd verify [dir]     check a data directory offline (see ledgerd verify -h)
 //	ledgerd verify-export f  check an exported journal file (see ledgerd verify-export -h)
+//	ledgerd key-hash [-new]  print the SHA-256 of an API key secret for the key file (see ledgerd key-hash -h)
 //
 // Configuration comes from the environment:
 //
 //	LEDGERD_ADDR             listen address (default ":8080")
 //	LEDGERD_DATA_DIR         directory for the log; empty keeps data in memory only
-//	LEDGERD_API_KEYS         comma-separated bearer keys, each at least 16 characters, with every permission
-//	LEDGERD_KEY_FILE         JSON file of scoped API keys with permissions and account prefixes (see README);
+//	LEDGERD_API_KEYS         comma-separated bearer keys, each at least 16 characters, with every permission;
+//	                         an entry sha256:<hex> is a key given by the SHA-256 of its secret
+//	LEDGERD_KEY_FILE         JSON file of scoped API keys with permissions, account prefixes, secrets or their
+//	                         SHA-256 and optional expiry times (see README);
 //	                         LEDGERD_API_KEYS, LEDGERD_KEY_FILE or both must give at least one key;
 //	                         SIGHUP or POST /v1/admin/keys/reload reads the key file again without a restart
 //	LEDGERD_RATE_LIMIT       requests a second each API key may make on average (default 0: no limit); a key's
@@ -60,6 +63,9 @@ func main() {
 	}
 	if len(os.Args) > 1 && os.Args[1] == "verify-export" {
 		os.Exit(verifyExport(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "key-hash" {
+		os.Exit(keyHash(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

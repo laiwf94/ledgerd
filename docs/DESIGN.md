@@ -2397,6 +2397,33 @@ with every key's in constant time, selecting the match with
 keys. On the 4-vCPU VM that is 0.16 µs with 4 keys and 23 µs with the
 maximum of 1,000 (`BenchmarkKeyLookup`).
 
+Since only digests are compared, the server never needs a secret itself.
+A key may give `secret_sha256` (64 hex digits, either case) instead of
+`secret`, and a `LEDGERD_API_KEYS` entry `sha256:<hex>` does the same; a
+key giving both forms, neither, or a malformed digest is refused, and
+duplicate detection and the admin-token check compare digests, so the same
+secret given once plainly and once hashed is still caught. A hashed key
+has the same identity as its plain form: the same idempotency scope (a
+fingerprint of the digest) and the same `principal`, so moving a key from
+`secret` to `secret_sha256` changes nothing for its clients. The digest is
+unsalted SHA-256, which is right for random bearer tokens of 16 characters
+or more (`ledgerd key-hash -new` makes 32 random bytes) and wrong for
+passwords; the docs say so. `BenchmarkHashedKeyLookup` (1,000 hashed keys,
+each with an expiry) runs at 23 µs, the same as `BenchmarkKeyLookup` with
+1,000 plain keys: the expiry check is one comparison after the match.
+
+A key with `expires_at` keeps it in its `principal`. Authentication checks
+it after the constant-time match, against the server clock
+(`Config.Clock`, which tests replace), and answers 401 `key_expired` from
+the expiry instant on, everywhere a key is accepted, `/v1/admin` included;
+the request log still names the key. Expired keys are not an error in the
+file, so a key lapsing never makes a later reload fail; the server logs a
+warning at start for keys already past expiry and a reload reports them in
+`expired`. An entry stream arms a timer for its key's expiry next to the
+reload channel and ends when it fires, the same way it ends when a reload
+revokes the key. A changed `expires_at` counts as a changed key, so a
+stream re-checks it on the reload.
+
 ### Reloading keys
 
 The key set is an immutable `keyset` behind an `atomic.Pointer`. A request
@@ -2422,7 +2449,10 @@ scope. Closing the channel wakes every stream at once without the reload
 having to know which streams exist.
 
 The cursor signing key is derived from the key secrets at start when
-`LEDGERD_CURSOR_SECRET` is unset, and a reload keeps it: cursors handed out
+`LEDGERD_CURSOR_SECRET` is unset (from the digest, for a hashed key, so a
+set of plain keys derives the key it always did; with hashed keys, setting
+`LEDGERD_CURSOR_SECRET` keeps the signing key out of the key file), and a
+reload keeps it: cursors handed out
 before a reload still work after it, and only a restart with a different
 key set invalidates them.
 
