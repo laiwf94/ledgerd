@@ -109,7 +109,19 @@ func (b *bucket) take(now time.Time, n int, extra bool) (ok bool, wait time.Dura
 		b.allowed--
 	}
 	b.limited++
-	return false, time.Duration(math.Ceil((need - b.tokens) / b.limit.PerSecond * float64(time.Second)))
+	return false, waitFor(need-b.tokens, b.limit.PerSecond)
+}
+
+// waitFor is how long a rate of perSecond tokens a second takes to make
+// missing tokens, cut to the longest Duration: for a very slow rate the
+// exact wait does not fit, and converting it would overflow to a negative
+// value.
+func waitFor(missing, perSecond float64) time.Duration {
+	ns := math.Ceil(missing / perSecond * float64(time.Second))
+	if ns >= math.MaxInt64 {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(ns)
 }
 
 func (b *bucket) refill(now time.Time) {

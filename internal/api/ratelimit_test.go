@@ -137,6 +137,28 @@ func scrape(t *testing.T, reg *metrics.Registry) string {
 	return b.String()
 }
 
+func TestVerySlowRateWaitDoesNotOverflow(t *testing.T) {
+	t0 := time.Unix(1e9, 0)
+	b := &bucket{limit: RateLimit{PerSecond: 1e-12, Burst: 1}, tokens: 1, last: t0}
+	if ok, _ := b.take(t0, 1, false); !ok {
+		t.Fatal("full bucket refused")
+	}
+	ok, wait := b.take(t0, 1, false)
+	if ok || wait != time.Duration(math.MaxInt64) {
+		t.Fatalf("empty bucket at 1e-12 a second: ok %v, wait %v, want the longest Duration", ok, wait)
+	}
+
+	f, _, _ := limitFixture(t, func(c *Config) {
+		c.Keys[0].RateLimit = &RateLimit{PerSecond: 1e-12, Burst: 1}
+	})
+	noisy := bearer(noisyKey)
+	f.must(200, "GET", "/v1/accounts/bank", "", noisy...)
+	r := f.call("GET", "/v1/accounts/bank", "", noisy...)
+	if r.status != http.StatusTooManyRequests || r.code() != "rate_limited" || r.header.Get("Retry-After") != "9223372037" {
+		t.Fatalf("second request: %d %s, Retry-After %q, want 429 and 9223372037", r.status, r.body, r.header.Get("Retry-After"))
+	}
+}
+
 func TestRateLimitedRequests(t *testing.T) {
 	f, clk, reg := limitFixture(t, nil)
 	noisy := bearer(noisyKey)
