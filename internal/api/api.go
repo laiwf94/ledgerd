@@ -426,6 +426,12 @@ func (s *Server) adminAllowed(r *http.Request) (*principal, error) {
 	if !p.has(PermAdmin) {
 		return p, errPermission(p, PermAdmin)
 	}
+	// The admin endpoints cover the whole ledger (invariant violations name
+	// any account) and every key (a reload), so a scoped key cannot use them.
+	if !p.unscoped() {
+		return p, &apiError{http.StatusForbidden, "permission_denied",
+			fmt.Sprintf("API key %s is limited to %s and this endpoint covers every account", p.id, p.scopeText())}
+	}
 	return p, nil
 }
 

@@ -309,6 +309,14 @@ stand in for a later record:
   with a backup or in a ticket, can later prove the log has not been
   rewritten up to that record.
 
+The tests rewrite the log at every position: a careful edit of each
+record, and each record deleted, copied after itself, swapped with the
+next or followed by a well-linked forged record. Every rewrite is damage
+that cannot be repaired as a torn write, except deleting the newest
+record, which leaves a sound log with a different head; after a clean
+shutdown that too is refused, because the snapshot then has no record in
+the log.
+
 This is tamper evidence within one data directory, not proof against
 someone who can rewrite the whole directory: they can rewrite the log and
 the snapshots together. Keeping heads elsewhere is what closes that gap,
@@ -2345,9 +2353,13 @@ the ledger sees a command:
 1. The route table gives every route exactly one permission (`authRead`,
    `authWrite`, `authReconcile`, `authAdmin`; `/v1/admin` is `authOperator`,
    which takes the admin token when one is set and otherwise an `admin` key
-   from loopback). The route wrapper refuses a key without it. A test calls
-   every registered route with a key holding each single permission and
-   fails if a route has no case, so a new route cannot ship without one.
+   from loopback, which must also be unscoped, since the invariants and
+   key reloads cover every account and every key). The route wrapper
+   refuses a key without it. `TestPermissionMatrix` calls every registered
+   route with a key holding each of the 15 non-empty sets of permissions
+   and fails if a route has no case, so a new route cannot ship without
+   one; `TestScopeMatrix` does the same for account scopes, calling every
+   route with a scoped key inside and outside its scope.
 2. Every command goes through `Server.do`, which calls `authorizeCommand`
    first. It lists the accounts the command touches: the new account; every
    posting and precondition account of a transfer, or of every transfer in

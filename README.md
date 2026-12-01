@@ -196,9 +196,9 @@ narrow listings and feeds to its accounts (`?prefix=` on `GET /v1/accounts`,
 `?account=` on transfers, entries, the stream, monitors, alerts and
 reconciliations, and `alert_account=` with `alerts=`); a transfer, monitor or
 run outside its scope answers 404 as if it did not exist; and the metrics,
-the export and webhooks, which cover every account, need a key without
-prefixes. Request logs name the key by `id`, never its secret. The file is
-strict JSON (an unknown field such as a misspelt `acounts` stops the server
+the export, webhooks and `/v1/admin`, which cover every account, need a
+key without prefixes. Request logs name the key by `id`, never its secret.
+The file is strict JSON (an unknown field such as a misspelt `acounts` stops the server
 from starting); secrets are at least 16 characters and distinct; at most
 1,000 keys of 64 prefixes each.
 

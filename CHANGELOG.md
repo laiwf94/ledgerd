@@ -71,6 +71,44 @@ current formats.
 - Without `LEDGERD_ADMIN_TOKEN`, `/v1/admin` from loopback needs a key with
   the `admin` permission (every `LEDGERD_API_KEYS` key has it).
 
+#### Fixed
+
+- A key scoped to account prefixes and holding `admin` could call
+  `/v1/admin/invariants`, whose violations and counts cover every account,
+  and `/v1/admin/keys/reload` from loopback. Both now need a key without
+  prefixes (403 `permission_denied`), like the metrics, the export and
+  webhooks. Found by the new scope matrix.
+
+#### Tests
+
+- `TestPermissionMatrix` calls every keyed route with a key holding each
+  of the 15 non-empty sets of permissions (615 calls) and with no key or
+  an unknown one: a key passes exactly when its set holds the route's
+  permission. It replaces the single-permission test.
+- `TestScopeMatrix` runs a key holding every permission but scoped to
+  `t1:` against every keyed route, each on a fresh ledger, and fails if a
+  route has no case: 77 calls outside the scope (other tenants' accounts,
+  missing and too-short prefixes, unnarrowed listings and feeds, transfers
+  with one posting outside, other tenants' monitors and runs, endpoints
+  over every account) must be refused with 403, or with the ledger's own
+  404 byte for byte as for an ID that does not exist, without the log
+  moving; then 32 calls inside the scope must succeed.
+- Chain tampering: at every position of a log, a record deleted, copied
+  after itself, swapped with the next or followed by a well-linked forged
+  record is damage that `wal.Open`, `Read` and `Inspect` refuse and cannot
+  repair as a torn write; deleting the newest record leaves a sound log
+  with a different head. After a clean shutdown the same rewrites of every
+  ledger record, the snapshot record included, stop startup and `verify`
+  reports the directory damaged (deleting the snapshot record leaves the
+  snapshot with no record in the log). This adds to the careful edit of
+  every record already tested.
+- `TestRateLimitFairnessUnderABatchFlood`: one key floods with batches of
+  20 transfers from 12 connections while three keys write steadily under
+  the same limit. Every steady write lands, and the flood's admitted
+  transfers stay within burst + rate x time counted in transfers; a flood
+  that ignores `Retry-After` mostly starves itself (4 or 5 batches in
+  about 1.8 s against a bound of about 800 transfers).
+
 ### Reconciliation v2 (#28)
 
 #### Added

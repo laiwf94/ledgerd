@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"strings"
@@ -510,6 +511,113 @@ func TestRateLimitFairnessUnderAFloodingKey(t *testing.T) {
 	}
 	if got := quietRead(); got != noisyOK.Load()+quietOK.Load() {
 		t.Fatalf("posted %d, want %d admitted transfers", got, noisyOK.Load()+quietOK.Load())
+	}
+}
+
+// A key flooding the server with batches is held to its rate counted in
+// transfers, not requests, while three other keys write steadily beside it
+// and are never refused: each of their transfers lands, and the flood's
+// admitted transfers stay within burst + rate x time. A flood that ignores
+// Retry-After mostly starves itself: every batch admitted at the door
+// takes a token even when it is then refused for want of the rest, so the
+// bucket seldom holds a whole batch.
+func TestRateLimitFairnessUnderABatchFlood(t *testing.T) {
+	const rate, burst, batchSize, quiet = 400, 100, 20, 3
+	limit := &RateLimit{PerSecond: rate, Burst: burst}
+	f := newFixture(t, func(_ *ledger.Options, c *Config) {
+		c.APIKeys = nil
+		c.Keys = []KeySpec{{ID: "noisy", Secret: noisyKey, Permissions: AllPermissions, RateLimit: limit}}
+		for i := range quiet {
+			c.Keys = append(c.Keys, KeySpec{ID: fmt.Sprint("quiet", i), Secret: fmt.Sprintf("quiet-%d-key-0123456789", i),
+				Permissions: AllPermissions, RateLimit: limit})
+		}
+	})
+	admin := bearer(noisyKey)
+	for _, a := range []string{"bank", "q0", "q1", "q2"} {
+		f.must(201, "POST", "/v1/accounts", `{"id":"`+a+`","currency":"USD","normal_balance":"debit"}`, admin...)
+	}
+	f.must(201, "POST", "/v1/accounts", `{"id":"merchant","currency":"USD","normal_balance":"credit"}`, admin...)
+	batch := `{"transfers":[` + strings.TrimSuffix(strings.Repeat(transfer+",", batchSize), ",") + `]}`
+	client := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 64}}
+	post := func(path, body, secret string) int {
+		req, _ := http.NewRequest("POST", f.srv.URL+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+secret)
+		req.Header.Set("Content-Type", "application/json")
+		res, err := client.Do(req)
+		if err != nil {
+			t.Error(err)
+			return 0
+		}
+		io.Copy(io.Discard, res.Body)
+		res.Body.Close()
+		return res.StatusCode
+	}
+	start := time.Now()
+	stop := make(chan struct{})
+	var batchesOK, batchesLimited atomic.Int64
+	var flood sync.WaitGroup
+	for range 12 {
+		flood.Add(1)
+		go func() {
+			defer flood.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				switch code := post("/v1/transfers/batch", batch, noisyKey); code {
+				case 201:
+					batchesOK.Add(1)
+				case 429:
+					batchesLimited.Add(1)
+				default:
+					t.Errorf("noisy batch: status %d", code)
+				}
+			}
+		}()
+	}
+	// Each quiet key writes 60 transfers at about a tenth of its rate.
+	const each = 60
+	var steady sync.WaitGroup
+	for i := range quiet {
+		steady.Add(1)
+		go func() {
+			defer steady.Done()
+			body := strings.Replace(transfer, `"bank"`, fmt.Sprintf(`"q%d"`, i), 1)
+			for range each {
+				if code := post("/v1/transfers", body, fmt.Sprintf("quiet-%d-key-0123456789", i)); code != 201 {
+					t.Errorf("quiet key %d refused under the flood: %d", i, code)
+					return
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+		}()
+	}
+	steady.Wait()
+	close(stop)
+	flood.Wait()
+	elapsed := time.Since(start)
+	allowed := float64(burst) + rate*elapsed.Seconds()
+	noisy := batchesOK.Load() * batchSize
+	t.Logf("%.2fs: noisy %d transfers in %d batches admitted (at most %.0f), %d batches limited; %d quiet keys %d transfers each",
+		elapsed.Seconds(), noisy, batchesOK.Load(), allowed, batchesLimited.Load(), quiet, each)
+	if float64(noisy) > allowed+batchSize {
+		t.Fatalf("noisy key admitted %d transfers, more than burst + rate x time = %.0f", noisy, allowed)
+	}
+	if batchesLimited.Load() == 0 {
+		t.Fatal("the flood was never limited")
+	}
+	balance := func(id string) int64 {
+		return num(f.must(200, "GET", "/v1/accounts/"+id, "", bearer("quiet-0-key-0123456789")...)["balance"].(map[string]any)["posted"])
+	}
+	if got := balance("bank"); got != noisy {
+		t.Fatalf("bank posted %d, want the %d admitted transfers", got, noisy)
+	}
+	for i := range quiet {
+		if got := balance(fmt.Sprint("q", i)); got != each {
+			t.Fatalf("quiet key %d: %d transfers posted, want %d", i, got, each)
+		}
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -75,4 +76,59 @@ func TestTamperedLogIsRefusedAtStartup(t *testing.T) {
 			t.Fatalf("edit of record %d: verify %v %+v", k+1, err, rep)
 		}
 	}
+}
+
+// After a clean shutdown, deleting, copying or swapping any record of the
+// log, the snapshot record included, stops startup and verify reports the
+// directory damaged. Deleting the newest record, which leaves a sound but
+// shorter log, is caught by the snapshot, which holds the chain head at
+// that record.
+func TestRecordsDeletedCopiedOrSwappedAreRefusedAtStartup(t *testing.T) {
+	e := newEnv(t, true)
+	e.standard()
+	for i := range 3 {
+		e.do(move(dr("bank", int64(10+i)), cr("alice", int64(10+i))))
+	}
+	e.l.Close()
+	path := activeSegment(t, e.dir)
+	data, _ := os.ReadFile(path)
+	lines := bytes.SplitAfter(data, []byte("\n"))
+	lines = lines[:len(lines)-1]
+	n := len(lines)
+	rewrites := map[string]func(k int) [][]byte{
+		"deleted": func(k int) [][]byte { return slices.Delete(slices.Clone(lines), k, k+1) },
+		"copied":  func(k int) [][]byte { return slices.Insert(slices.Clone(lines), k+1, lines[k]) },
+		"swapped": func(k int) [][]byte {
+			if k == n-1 {
+				return nil
+			}
+			ls := slices.Clone(lines)
+			ls[k], ls[k+1] = ls[k+1], ls[k]
+			return ls
+		},
+	}
+	checked := 0
+	for name, rewrite := range rewrites {
+		for k := range n {
+			ls := rewrite(k)
+			if ls == nil {
+				continue
+			}
+			checked++
+			forged := copyDir(t, e.dir, true)
+			os.WriteFile(activeSegment(t, forged), bytes.Join(ls, nil), 0o600)
+			l, err := Open(Options{Dir: forged, SweepInterval: -1})
+			if err == nil {
+				l.Close()
+			}
+			if !errors.Is(err, wal.ErrCorrupt) {
+				t.Fatalf("record %d of %d %s: startup %v", k+1, n, name, err)
+			}
+			rep, verr := Verify(forged)
+			if verr != nil || rep.Status != StatusDamaged {
+				t.Fatalf("record %d of %d %s: startup %v, verify %v %+v", k+1, n, name, err, verr, rep)
+			}
+		}
+	}
+	t.Logf("%d rewrites of %d records refused", checked, n)
 }

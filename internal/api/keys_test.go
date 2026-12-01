@@ -136,43 +136,6 @@ var routeCalls = []struct {
 	{"POST /v1/admin/keys/reload", "/v1/admin/keys/reload", ""},
 }
 
-// TestEveryRouteNeedsItsPermission calls every route with a key holding
-// each single permission: only the permission the route names gets past
-// authorization, and a request with no key or an unknown key is refused.
-func TestEveryRouteNeedsItsPermission(t *testing.T) {
-	f := keyFixture(t)
-	covered := map[string]bool{}
-	for _, c := range routeCalls {
-		covered[c.pattern] = true
-	}
-	for pattern, perm := range f.api.routes {
-		if perm != "" && !covered[pattern] {
-			t.Errorf("route %s (needs %s) has no case", pattern, perm)
-		}
-	}
-	keys := map[Permission]string{PermRead: readKey, PermWrite: writeKey, PermReconcile: reconcileKey, PermAdmin: adminKey}
-	for _, c := range routeCalls {
-		method := c.pattern[:strings.IndexByte(c.pattern, ' ')]
-		need, ok := f.api.routes[c.pattern]
-		if !ok || need == "" {
-			t.Errorf("%s is not a keyed route", c.pattern)
-			continue
-		}
-		for perm, secret := range keys {
-			r := f.call(method, c.path, c.body, bearer(secret)...)
-			denied := r.status == 403 && r.code() == "permission_denied" && strings.Contains(string(r.body), "lacks the "+string(need)+" permission")
-			if denied == (perm == need) {
-				t.Errorf("%s with a %s key: %d %s", c.pattern, perm, r.status, r.body)
-			}
-		}
-		for _, h := range [][]string{{"Authorization", ""}, bearer("not-a-key-0123456789")} {
-			if r := f.call(method, c.path, c.body, h...); r.status != 401 {
-				t.Errorf("%s with %v: %d %s", c.pattern, h, r.status, r.body)
-			}
-		}
-	}
-}
-
 func TestAdminEndpointsNeedTheAdminPermission(t *testing.T) {
 	f := keyFixture(t)
 	// httptest serves on loopback, so the key path applies.

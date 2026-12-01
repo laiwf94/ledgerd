@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -300,4 +301,81 @@ func BenchmarkChainLink(b *testing.B) {
 		buf = EncodeChained(buf[:0], head, payload)
 		head = LineHash(buf)
 	}
+}
+
+// TestChainDetectsRecordsDeletedDuplicatedSwappedOrInserted rewrites a log
+// at every position the ways an edit that keeps each line's checksum
+// right can: a record deleted, a record copied after itself, two records
+// swapped, and a well-linked forged record slipped in after one. Every
+// rewrite is damage that Open, Read and Inspect refuse and that cannot be
+// repaired as a torn write, except deleting the newest record, which
+// leaves a shorter sound log whose head differs from the one kept
+// elsewhere.
+func TestChainDetectsRecordsDeletedDuplicatedSwappedOrInserted(t *testing.T) {
+	dir := t.TempDir()
+	l, err := Open(dir, Options{}, nop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 8
+	fill(t, l, 0, n)
+	head := l.Head()
+	l.Close()
+	good, _ := os.ReadFile(activePath(t, dir))
+	lines := segLines(good)
+	if len(lines) != n {
+		t.Fatalf("%d lines", len(lines))
+	}
+	rewrites := map[string]func(k int) [][]byte{
+		"deleted": func(k int) [][]byte { return slices.Delete(slices.Clone(lines), k, k+1) },
+		"copied":  func(k int) [][]byte { return slices.Insert(slices.Clone(lines), k+1, lines[k]) },
+		"swapped": func(k int) [][]byte {
+			if k == n-1 {
+				return nil
+			}
+			ls := slices.Clone(lines)
+			ls[k], ls[k+1] = ls[k+1], ls[k]
+			return ls
+		},
+		"inserted": func(k int) [][]byte {
+			if k == n-1 {
+				return nil // a well-linked line at the end is just a record
+			}
+			return slices.Insert(slices.Clone(lines), k+1, EncodeChained(nil, LineHash(lines[k]), []byte("forged")))
+		},
+	}
+	checked := 0
+	for name, rewrite := range rewrites {
+		for k := range n {
+			ls := rewrite(k)
+			if ls == nil {
+				continue
+			}
+			checked++
+			forged := cloneLog(t, dir)
+			if err := os.WriteFile(activePath(t, forged), bytes.Join(ls, nil), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			l, err := Open(forged, Options{}, nop)
+			_, rerr := Read(forged, nop)
+			rep, ierr := Inspect(forged, "", func(uint64, []byte, Hash) error { return nil })
+			if ierr != nil {
+				t.Fatal(ierr)
+			}
+			if name == "deleted" && k == n-1 {
+				if err != nil || rerr != nil || len(rep.Damage) > 0 || l.Head() == head || rep.Head == head.String() {
+					t.Fatalf("newest record deleted: open %v, read %v, inspect %q, head %s", err, rerr, rep.Damage, rep.Head)
+				}
+				l.Close()
+				continue
+			}
+			if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "hash chain broken") || !errors.Is(rerr, ErrCorrupt) {
+				t.Fatalf("record %d %s: open %v, read %v", k+1, name, err, rerr)
+			}
+			if len(rep.Damage) == 0 || len(rep.Repairable) > 0 {
+				t.Fatalf("record %d %s: damage %q, repairable %q", k+1, name, rep.Damage, rep.Repairable)
+			}
+		}
+	}
+	t.Logf("%d rewrites checked", checked)
 }
