@@ -2492,6 +2492,41 @@ transfers. A client that wants more must be given a bigger bucket or more
 keys; buckets are not shared between servers, so behind several replicas
 the limit applies to each.
 
+### Access control end to end
+
+`TestAccessControlEndToEnd` (`cmd/ledgerd/access_e2e_test.go`) runs the
+whole month against the real binary, in the order an operator meets it.
+The key file holds only digests (`secret_sha256`), checked by reading the
+file back for the secrets.
+
+1. A read-only reporting key reads a balance, then sends a transfer, a
+   hold, a batch, an account and a key reload. Each gets 403
+   `permission_denied` naming the key and the permission it lacks, from
+   the route wrapper, so none reaches the writer: the newest transfer, every
+   balance and the account it tried to open are unchanged.
+2. Three writers on the ops key and two readers on the reporting key send
+   requests without pause while both are rotated the way the README
+   recommends: the file gains the new IDs and `SIGHUP` loads it; the clients
+   switch to the new secrets; the file loses the old IDs and the new ops key
+   calls `POST /v1/admin/keys/reload`, which names both as removed. No
+   request fails at any step (each admitted request finishes on the set it
+   was admitted with, and both sets hold the secret a client uses at every
+   instant), the old secrets then get 401, the new reporting key is still
+   refused writes, and merchant and bank balances equal the sum of every
+   acknowledged transfer.
+3. After a clean stop `ledgerd verify` reports the directory sound. A copy
+   has one transfer record rewritten the careful way: its amount inflated
+   in both postings so the record still balances, its CRC recomputed and
+   its link to the record before it kept. Startup stops with `hash chain
+   broken` at the next record and exit status 1, and `ledgerd verify`
+   reports `damaged` with exit status 1. The original directory starts with
+   the same balances and still refuses the retired secrets.
+
+The test takes under a second (about 4 s under the race detector), and
+complements the in-process tests: the permission and scope matrices over
+every route, the careful edit of every record in `internal/wal` and
+`internal/ledger`, and the flooding-key fairness test above.
+
 ## Hardening
 
 - API keys (at least 16 characters) are compared as SHA-256 digests with

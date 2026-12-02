@@ -118,6 +118,17 @@ current formats.
   transfers stay within burst + rate x time counted in transfers; a flood
   that ignores `Retry-After` mostly starves itself (4 or 5 batches in
   about 1.8 s against a bound of about 800 transfers).
+- `TestAccessControlEndToEnd` runs the real binary with a key file of
+  digests only. A read-only reporting key reads balances and is refused a
+  transfer, a hold, a batch, an account and a key reload with 403, with the
+  journal and balances unchanged. The reporting and writing keys are then
+  rotated live (new IDs by `SIGHUP`, clients moved, old IDs removed by the
+  reload endpoint) while three writers and two readers keep sending: no
+  request fails, the retired secrets get 401 and the balances equal every
+  acknowledged transfer. After a clean stop, one transfer record inflated
+  in both postings with its checksum recomputed and its link kept stops
+  startup with `hash chain broken` and `ledgerd verify` reports the copy
+  damaged; the untouched directory restarts to the same balances.
 
 ### Reconciliation v2 (#28)
 
