@@ -22,8 +22,23 @@
 // Every run first opens -accounts accounts named -prefix<n>, without
 // limits, so no transfer is refused for funds; the prefix is new each run
 // unless given. -pid samples the resident memory of the server's process
-// (Linux) during the run. The exit status is 1 when setup fails or any
-// measured arrival failed or was never sent, 2 for bad flags.
+// (Linux) during the run.
+//
+// Targets (-target):
+//
+//	ledgerd   ledgerd's API, with -key
+//	formance  Formance Ledger's v2 API, in the ledger named -ledger
+//
+// -docker IMAGE runs the target in a container on this machine first:
+// docker run with each -docker-flag before the image and each -docker-arg
+// after it, publishing container port -docker-port on a free local port
+// that replaces the port of -url. The report then adds the image's size,
+// the time from docker run, and from the process starting, to the
+// target's first ready answer (its cold start), and the resident memory
+// of the container's main process; the container is removed at the end.
+//
+// The exit status is 1 when setup fails or any measured arrival failed or
+// was never sent, 2 for bad flags.
 package main
 
 import (
@@ -61,15 +76,26 @@ type options struct {
 	timeout  time.Duration
 	pid      int
 	jsonOut  string
+	ledger   string
+
+	docker       ContainerSpec
+	readyTimeout time.Duration
 }
+
+// stringList is a flag that may be given more than once.
+type stringList []string
+
+func (l *stringList) String() string     { return strings.Join(*l, " ") }
+func (l *stringList) Set(v string) error { *l = append(*l, v); return nil }
 
 func parseFlags(args []string, stderr io.Writer) (*options, error) {
 	o := &options{}
 	fs := flag.NewFlagSet("ledgerbench", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.StringVar(&o.target, "target", "ledgerd", "ledger under test: ledgerd")
+	fs.StringVar(&o.target, "target", "ledgerd", "ledger under test: ledgerd or formance")
 	fs.StringVar(&o.url, "url", "http://localhost:8080", "base URL of the target")
-	fs.StringVar(&o.key, "key", os.Getenv("LEDGERD_API_KEY"), "API key with read and write permission (default $LEDGERD_API_KEY)")
+	fs.StringVar(&o.key, "key", os.Getenv("LEDGERD_API_KEY"), "API key with read and write permission (default $LEDGERD_API_KEY); for formance, a bearer token if it needs one")
+	fs.StringVar(&o.ledger, "ledger", "ledgerbench", "ledger to use on a formance target, created if missing")
 	fs.StringVar(&o.workload, "workload", "transfers", "traffic: "+strings.Join(workloadNames, ", "))
 	fs.Float64Var(&o.run.Rate, "rate", 1000, "arrivals offered a second; 0 runs a closed loop as fast as the target answers")
 	fs.StringVar(&o.arrival, "arrival", "uniform", "spacing of arrivals: uniform or poisson")
@@ -86,6 +112,11 @@ func parseFlags(args []string, stderr io.Writer) (*options, error) {
 	fs.Int64Var(&o.wl.MaxAmount, "max-amount", 10_000, "largest amount of a transfer, in minor units")
 	fs.DurationVar(&o.timeout, "timeout", 10*time.Second, "longest one request may take")
 	fs.IntVar(&o.pid, "pid", 0, "process ID of the server, to sample its resident memory (Linux)")
+	fs.StringVar(&o.docker.Image, "docker", "", "image to run the target from in Docker on this machine, removed after the run")
+	fs.Var((*stringList)(&o.docker.Flags), "docker-flag", "argument to docker run before the image, such as --env=K=V (repeatable)")
+	fs.Var((*stringList)(&o.docker.Args), "docker-arg", "argument after the image, to its entry point (repeatable)")
+	fs.IntVar(&o.docker.Port, "docker-port", 0, "container port to publish on a free port of 127.0.0.1, which replaces the port of -url; 0 uses -url as given")
+	fs.DurationVar(&o.readyTimeout, "ready-timeout", time.Minute, "longest a -docker target may take to answer ready")
 	fs.StringVar(&o.jsonOut, "json", "", "write the full report as JSON to this file; - writes it to standard output and the summary to standard error")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
@@ -94,9 +125,9 @@ func parseFlags(args []string, stderr io.Writer) (*options, error) {
 		return nil, fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	}
 	switch {
-	case o.target != "ledgerd":
-		return nil, fmt.Errorf("unknown target %q (want ledgerd)", o.target)
-	case o.key == "":
+	case o.target != "ledgerd" && o.target != "formance":
+		return nil, fmt.Errorf("unknown target %q (want ledgerd or formance)", o.target)
+	case o.target == "ledgerd" && o.key == "":
 		return nil, errors.New("no API key: give -key or set LEDGERD_API_KEY")
 	case o.run.Rate < 0:
 		return nil, errors.New("-rate must not be negative")
@@ -110,6 +141,17 @@ func parseFlags(args []string, stderr io.Writer) (*options, error) {
 		return nil, errors.New("-timeout must be positive")
 	case o.pid < 0:
 		return nil, errors.New("-pid must not be negative")
+	case o.docker.Image != "" && o.pid != 0:
+		return nil, errors.New("-pid and -docker cannot be used together: a -docker run samples the container's process")
+	case o.docker.Image == "" && (len(o.docker.Flags) > 0 || len(o.docker.Args) > 0 || o.docker.Port != 0):
+		return nil, errors.New("-docker-flag, -docker-arg and -docker-port need -docker")
+	case o.docker.Port < 0 || o.docker.Port > 65535:
+		return nil, errors.New("-docker-port must be from 0 to 65535")
+	case o.readyTimeout <= 0:
+		return nil, errors.New("-ready-timeout must be positive")
+	}
+	if err := checkBaseURL(o.url); err != nil {
+		return nil, err
 	}
 	switch o.arrival {
 	case "uniform":
@@ -138,12 +180,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "ledgerbench:", err)
 		return 2
 	}
-	t, err := newLedgerdTarget(o.url, o.key, o.run.Workers, o.timeout)
+	t, err := newTarget(o, o.url)
 	if err != nil {
 		fmt.Fprintln(stderr, "ledgerbench:", err)
 		return 2
 	}
-	rep, err := bench(ctx, o, t, wl, stderr)
+	var rep *Report
+	if o.docker.Image != "" {
+		rep, err = benchContainer(ctx, o, newDockerCLI(), wl, stderr)
+	} else {
+		rep, err = bench(ctx, o, t, wl, stderr)
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, "ledgerbench:", err)
 		return 1
@@ -163,6 +210,69 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// newTarget returns the target -target names, at base.
+func newTarget(o *options, base string) (Target, error) {
+	if o.target == "formance" {
+		return newFormanceTarget(base, o.ledger, o.key, o.run.Workers, o.timeout)
+	}
+	return newLedgerdTarget(base, o.key, o.run.Workers, o.timeout)
+}
+
+// benchContainer starts the target in Docker, times its cold start, runs
+// the benchmark against it while sampling the container's process, and
+// removes the container, whether or not the run worked.
+func benchContainer(ctx context.Context, o *options, d *dockerCLI, wl Workload, log io.Writer) (*Report, error) {
+	fmt.Fprintf(log, "starting %s in Docker\n", o.docker.Image)
+	c, err := d.Start(ctx, o.docker)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err := d.Remove(context.WithoutCancel(ctx), c.ID); err != nil {
+			fmt.Fprintf(log, "ledgerbench: removing container %s: %v\n", short(c.ID), err)
+		}
+	}()
+	base := o.url
+	if c.HostPort != 0 {
+		if base, err = withPort(o.url, c.HostPort); err != nil {
+			return nil, err
+		}
+	}
+	t, err := newTarget(o, base)
+	if err != nil {
+		return nil, err
+	}
+	r, ok := t.(Readier)
+	if !ok {
+		return nil, fmt.Errorf("target %s cannot say when it is ready", t.Name())
+	}
+	ready, err := WaitReady(ctx, r, 2*time.Millisecond, o.readyTimeout)
+	if err != nil {
+		if logs := d.Logs(context.WithoutCancel(ctx), c.ID); logs != "" {
+			err = fmt.Errorf("%w; container output ends:\n%s", err, logs)
+		}
+		return nil, err
+	}
+	cr := &ContainerReport{
+		Image:                c.Image,
+		ImageID:              c.ImageID,
+		ImageBytes:           c.ImageBytes,
+		LaunchToReadySeconds: ready.Sub(c.Launched).Seconds(),
+		StartToReadySeconds:  ready.Sub(c.Started).Seconds(),
+		PID:                  c.PID,
+	}
+	fmt.Fprintf(log, "container %s ready %.0f ms after docker run, %.0f ms after its process started\n",
+		short(c.ID), cr.LaunchToReadySeconds*1e3, cr.StartToReadySeconds*1e3)
+	run := *o
+	run.pid = c.PID
+	rep, err := bench(ctx, &run, t, wl, log)
+	if err != nil {
+		return nil, err
+	}
+	rep.Container = cr
+	return rep, nil
 }
 
 // bench sets the workload up on t, runs it and builds the report.
@@ -227,7 +337,9 @@ type Report struct {
 	Latency Latency              `json:"latency"`
 	Ops     map[string]*OpReport `json:"ops"`
 	RSS     *RSSReport           `json:"rss,omitempty"`
-	Host    Host                 `json:"host"`
+	// Container is set when the run started the target in Docker.
+	Container *ContainerReport `json:"container,omitempty"`
+	Host      Host             `json:"host"`
 }
 
 // Latency summarizes a histogram in microseconds, with its raw buckets as
@@ -347,6 +459,10 @@ func (r *Report) WriteText(w io.Writer) {
 			fmt.Fprintf(w, " (sampling stopped: %s)", r.RSS.Error)
 		}
 		fmt.Fprintln(w)
+	}
+	if c := r.Container; c != nil {
+		fmt.Fprintf(w, "container  image %s %.1f MiB, ready %s after docker run, %s after its process started\n",
+			c.Image, mib(uint64(c.ImageBytes)), fmtUS(c.LaunchToReadySeconds*1e6), fmtUS(c.StartToReadySeconds*1e6))
 	}
 }
 

@@ -23,6 +23,15 @@ current formats.
   `transfers`, `two-phase`, `hot` and `reads`, behind a `Target` interface
   other ledgers can implement. `-pid` samples the server's resident memory
   on Linux; `-json` writes the full report with raw histogram buckets.
+- `ledgerbench -target formance` drives Formance Ledger's v2 API with the
+  same workloads: accounts are created by setting metadata, transfers are
+  one forced posting, and holds move the amount to an escrow account and
+  on to the credit account or back.
+- `ledgerbench -docker IMAGE` runs the target in a container on the same
+  machine (`-docker-flag`, `-docker-arg`, `-docker-port`), times its cold
+  start from `docker run` and from the process starting to the first ready
+  answer, reports the image size, samples the container process's
+  resident memory and removes the container afterwards.
 
 ### Access control and tamper evidence (#29)
 

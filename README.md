@@ -521,6 +521,22 @@ transfer fsynced, a closed loop of 64 workers committed 25,000 transfers/s
 p99 of 3.7 ms. The method and the rest of the figures are in
 [docs/DESIGN.md](docs/DESIGN.md#measuring-under-load).
 
+The same workloads drive Formance Ledger's v2 API (`-target formance
+-ledger NAME`), and `-docker IMAGE` starts the target in a container on the
+same machine first, so each ledger is measured the same way: the report
+adds the image size, the time from `docker run` and from the process
+starting to the first ready answer, and the resident memory of the
+container's process, and the container is removed afterwards.
+
+```console
+$ docker build -t ledgerd:bench .
+$ ./ledgerbench -docker ledgerd:bench -docker-port 8080 -docker-flag=--env=LEDGERD_API_KEYS="$KEY" -key "$KEY" -rate 0 -duration 30s
+```
+
+The ledgerd image is 18.4 MiB; on the VM above an empty server answered
+ready about 170 to 290 ms after Docker started its container (37 ms as a
+plain process).
+
 ## Further reading
 
 The design notes in [docs/DESIGN.md](docs/DESIGN.md) cover the data model,
@@ -532,7 +548,7 @@ out as follows:
 
 ```text
 cmd/ledgerd        server entry point and configuration
-cmd/ledgerbench    HTTP load generator: open-loop arrivals, latency histograms, workloads
+cmd/ledgerbench    HTTP load generator: open-loop arrivals, latency histograms, workloads, ledgerd and Formance targets, Docker runs
 internal/money     currency table, checked arithmetic, exact decimal parsing
 internal/wal       checksummed, hash-chained append-only log in sealed segments: batched append, replay, segment drop
 internal/ledger    accounts, transfers, journal, writer with group commit, idempotency, snapshots, queries, invariants

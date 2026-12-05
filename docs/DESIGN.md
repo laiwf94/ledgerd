@@ -2603,6 +2603,54 @@ grows by about 2 KiB per journal entry; both are what the rest of week 7
 (fewer allocations, compact per-account history, the 50 million entry
 ledger) is measured against.
 
+### Other ledgers and containers
+
+The comparison drives each ledger through the same `Target` interface
+from the same timetable, so only the adapter differs. `-target formance`
+speaks Formance Ledger's v2 API. Formance has neither account creation
+nor pending transfers, so the adapter maps them onto what it has, as its
+documentation suggests:
+
+| Operation | ledgerd | Formance |
+|---|---|---|
+| open account | `POST /v1/accounts` | metadata on the address (`POST /v2/{ledger}/accounts/{address}/metadata`), after creating the ledger if missing |
+| transfer | one transfer | one transaction of one posting, `?force=true` so a source may go negative as an account opened without limits may |
+| reserve | pending transfer | move to an escrow account `<debit>:hold:<n>` |
+| post / void | post or void the pending transfer | move from escrow to the credit account, or back to the debit account |
+| balance | `GET /v1/accounts/{id}` | `GET /v2/{ledger}/accounts/{address}?expand=volumes` |
+
+Each step is one request and one committed transaction on both sides, so
+the request counts match. A fake of the v2 API in the tests enforces
+Formance's rules (address pattern, a ledger created once, refusal of an
+overdraft without `force`, `errorCode` answers), and every workload is run
+against it checking that balances sum to zero and every escrow ends empty.
+
+`-docker IMAGE` makes the run measure the deployment as well as the
+traffic. It runs `docker run --detach` with each `-docker-flag` before the
+image and each `-docker-arg` after it, publishing `-docker-port` on a free
+port of 127.0.0.1 (or using `-url` as given, for `--network=host`), reads
+the container's main process ID, start time and image back with `docker
+inspect`, and asks the target whether it is ready every 2 ms until it is.
+The report's `container` section gives the image's size as `docker image
+inspect` reports it (uncompressed layers), the time from invoking `docker
+run` to the first ready answer, which includes creating the container, and
+the time from Docker's start of the process to that answer, which is the
+cold start the roadmap's 100 ms target is about. The resident memory of
+the container's main process is then sampled from `/proc` as with `-pid`,
+which needs the generator on the same Linux machine as the daemon. The
+container and its anonymous volumes are removed whether the run worked or
+not; if the target never answers ready within `-ready-timeout`, the error
+carries the end of the container's output.
+
+Against the image built from this repository's Dockerfile (18.4 MiB, on
+the 4 vCPU VM above, port published through Docker's proxy), an empty
+ledgerd answered ready 230 to 290 ms after Docker started its process, or
+about 170 ms with `--network=host`, where the same binary started as a
+plain process answers in 37 ms; the difference is the container's
+runtime setup, which the other ledgers' containers pay too. A closed loop
+of 64 workers committed 11,700 fsynced transfers/s through the published
+port (p50 5.1 ms, p99 13 ms) at 144 MiB resident.
+
 ## Hardening
 
 - API keys (at least 16 characters) are compared as SHA-256 digests with

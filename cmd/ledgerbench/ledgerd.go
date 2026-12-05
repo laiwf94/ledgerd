@@ -49,10 +49,22 @@ type ledgerdTarget struct {
 const pendingTimeout = 3600
 
 func newLedgerdTarget(base, key string, conns int, timeout time.Duration) (*ledgerdTarget, error) {
-	u, err := url.Parse(base)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("url %q is not an http or https URL", base)
+	if err := checkBaseURL(base); err != nil {
+		return nil, err
 	}
+	return &ledgerdTarget{
+		base:     strings.TrimRight(base, "/"),
+		auth:     "Bearer " + key,
+		currency: "USD",
+		client:   newHTTPClient(conns, timeout),
+		bufs:     sync.Pool{New: func() any { return new(bytes.Buffer) }},
+	}, nil
+}
+
+// newHTTPClient keeps up to conns connections to one host open and never
+// goes through a proxy, so every target is measured over the same plain
+// HTTP/1.1 connections.
+func newHTTPClient(conns int, timeout time.Duration) *http.Client {
 	tr := &http.Transport{
 		Proxy:               nil,
 		MaxIdleConns:        conns,
@@ -61,16 +73,24 @@ func newLedgerdTarget(base, key string, conns int, timeout time.Duration) (*ledg
 		DisableCompression:  true,
 		ForceAttemptHTTP2:   false,
 	}
-	return &ledgerdTarget{
-		base:     strings.TrimRight(base, "/"),
-		auth:     "Bearer " + key,
-		currency: "USD",
-		client:   &http.Client{Transport: tr, Timeout: timeout},
-		bufs:     sync.Pool{New: func() any { return new(bytes.Buffer) }},
-	}, nil
+	return &http.Client{Transport: tr, Timeout: timeout}
+}
+
+// checkBaseURL refuses a base URL that is not http or https.
+func checkBaseURL(base string) error {
+	u, err := url.Parse(base)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("url %q is not an http or https URL", base)
+	}
+	return nil
 }
 
 func (*ledgerdTarget) Name() string { return "ledgerd" }
+
+// Ready answers nil once the server reports itself ready to serve.
+func (t *ledgerdTarget) Ready(ctx context.Context) error {
+	return t.do(ctx, http.MethodGet, "/readyz", nil, nil)
+}
 
 // do sends one request and reads the whole answer, so the connection goes
 // back to the pool. A 2xx answer's body is decoded into out when out is
