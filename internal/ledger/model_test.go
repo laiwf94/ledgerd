@@ -1116,12 +1116,12 @@ func (g *gen) amounts(id string) Amounts {
 		}
 		return g.scaled(t, of)
 	case g.r.Intn(2) == 0:
-		return Amounts{Amount: 1 + g.r.Int63n(t.postings[0].amount+2)}
+		return Amounts{Amount: 1 + g.r.Int63n(satAdd(t.postings[0].amount, 2))}
 	default:
 		var ps []PartialAmount
 		for _, p := range t.postings {
 			if g.r.Intn(4) != 0 {
-				ps = append(ps, PartialAmount{Account: p.acct, Amount: 1 + g.r.Int63n(p.amount+1)})
+				ps = append(ps, PartialAmount{Account: p.acct, Amount: 1 + g.r.Int63n(satAdd(p.amount, 1))})
 			}
 		}
 		if len(ps) == 0 {
@@ -1942,5 +1942,13 @@ func compare(t *testing.T, round int, l *Ledger, m *model) {
 	}
 	if v := allChecks(l); len(v) > 0 {
 		t.Fatalf("round %d: invariants broken: %v", round, v)
+	}
+}
+
+func TestAmountBoundsAtTheLargestAmount(t *testing.T) {
+	// The generator draws partial amounts below amount+2; at the largest
+	// amount that bound must saturate, not wrap negative.
+	if satAdd(math.MaxInt64, 2) != math.MaxInt64 || satAdd(math.MaxInt64, 1) != math.MaxInt64 {
+		t.Fatal("bound wrapped")
 	}
 }
