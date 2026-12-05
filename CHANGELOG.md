@@ -8,6 +8,22 @@ current formats.
 
 ## Unreleased
 
+### Performance baseline and the leader benchmark (#30)
+
+#### Added
+
+- `cmd/ledgerbench`, an HTTP load generator. Arrivals are offered on a
+  fixed timetable (`-rate`, evenly or `-arrival poisson`) and each latency
+  runs from the arrival's due time, so stalls are charged to every request
+  queued behind them; `-rate 0` runs a closed loop. Latencies go into
+  HdrHistogram-style histograms (within 0.79%, about 2 ns a record) and are
+  reported as p50, p90, p99, p99.9 and max per arrival and per kind of
+  request, with failures counted by status and code and every offered
+  arrival accounted for as completed, failed or unsent. Workloads:
+  `transfers`, `two-phase`, `hot` and `reads`, behind a `Target` interface
+  other ledgers can implement. `-pid` samples the server's resident memory
+  on Linux; `-json` writes the full report with raw histogram buckets.
+
 ### Access control and tamper evidence (#29)
 
 #### Added

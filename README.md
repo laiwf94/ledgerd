@@ -495,6 +495,32 @@ single transfers, at about 6 allocations and 167 log bytes per transfer (4
 vCPU 2.1 GHz Xeon VM; batches of 1 and 100 and the HTTP figures are in
 [docs/DESIGN.md](docs/DESIGN.md#what-a-batch-costs)).
 
+### Load testing over HTTP
+
+`cmd/ledgerbench` drives a running server over its API and reports what a
+client sees: throughput, latency percentiles of each kind of request and,
+with `-pid`, the server's resident memory (Linux). It offers arrivals on a
+fixed timetable (an open loop), so a stall is charged to every request that
+queued behind it, as it would be for real clients, rather than to the one
+request that saw it; `-rate 0` runs a closed loop to find the most the
+server can take.
+
+```console
+$ go build ./cmd/ledgerbench
+$ ./ledgerbench -url http://localhost:8080 -key "$KEY" -workload transfers -rate 5000 -duration 30s -pid "$(pidof ledgerd)" -json run.json
+```
+
+Workloads are `transfers` (between two accounts chosen uniformly),
+`two-phase` (a pending transfer, then posting it, or voiding a share),
+`hot` (90% of transfers touching one of 10 hot accounts) and `reads`
+(balance lookups). Each run opens its own accounts (`-accounts`, 10,000 by
+default), and `-json` writes the report with the raw histogram buckets. On a
+4 vCPU 2.3 GHz Xeon VM, with the generator on the same machine and every
+transfer fsynced, a closed loop of 64 workers committed 25,000 transfers/s
+(p50 2.2 ms, p99 9.3 ms), and an open loop of balance reads at 10,000/s had a
+p99 of 3.7 ms. The method and the rest of the figures are in
+[docs/DESIGN.md](docs/DESIGN.md#measuring-under-load).
+
 ## Further reading
 
 The design notes in [docs/DESIGN.md](docs/DESIGN.md) cover the data model,
@@ -506,6 +532,7 @@ out as follows:
 
 ```text
 cmd/ledgerd        server entry point and configuration
+cmd/ledgerbench    HTTP load generator: open-loop arrivals, latency histograms, workloads
 internal/money     currency table, checked arithmetic, exact decimal parsing
 internal/wal       checksummed, hash-chained append-only log in sealed segments: batched append, replay, segment drop
 internal/ledger    accounts, transfers, journal, writer with group commit, idempotency, snapshots, queries, invariants

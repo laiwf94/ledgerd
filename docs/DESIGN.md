@@ -2527,6 +2527,82 @@ complements the in-process tests: the permission and scope matrices over
 every route, the careful edit of every record in `internal/wal` and
 `internal/ledger`, and the flooding-key fairness test above.
 
+## Measuring under load
+
+`cmd/ledgerbench` measures the server the way its clients see it, over
+HTTP, rather than the writer in process. Three choices shape what it
+reports.
+
+**Open-loop arrivals.** A load generator that waits for each answer
+before sending the next request (a closed loop) slows down exactly when
+the server does, so a 300 ms stall shows up as one slow request instead
+of the hundreds that real clients would have queued behind it (Gil Tene's
+"coordinated omission"). ledgerbench schedules arrivals on a timetable
+fixed in advance: arrival *n* is due at *n*/rate seconds after the start,
+or after exponential gaps with `-arrival poisson`. Arrivals go to a queue
+whether or not earlier ones have finished, up to `-workers` run at once,
+and each latency is measured from the arrival's due time, so time spent
+waiting for a free worker counts. A test drives a fake target that stalls
+for 300 ms once at 1,000 arrivals a second: the open loop charges the
+stall to about 300 arrivals (p75 above 20 ms), the closed loop to one.
+`-rate 0` still runs a closed loop, which is the right tool for finding
+the most the server can take, and the report says which mode ran.
+
+**Histograms.** Latencies go into a fixed-size log-linear histogram in
+the manner of HdrHistogram: exact below 256 ns, then each power of two cut
+into 128 sub-buckets, so a percentile is reported at most 1/128 (0.79%)
+above the true value, never below it, across the whole range of a
+`time.Duration` in 58 KiB. Recording costs about 2 ns and no allocation.
+Each worker keeps its own histograms and they are added together at the
+end, so recording takes no lock. Only successful requests enter the
+latency histograms; failures are counted by status and error code
+(`422 limit_exceeded`), `transport` (no answer) or `cancelled`.
+
+**Accounting for every arrival.** Each run reports the arrivals due in
+the measured window (`offered`) and splits them into `completed`, `failed`
+(any request of the arrival failed) and `unsent` (still queued when
+`-drain` ran out after the window closed). Throughput is completed
+arrivals over the time from the start of the window to the last
+completion, so a server that falls behind is credited with what it served,
+not with what was offered. Arrivals during `-warmup` run but are not
+counted. The exit status is non-zero if any arrival failed or was unsent.
+
+The workloads use only operations every ledger in the comparison has
+(open accounts, transfer, reserve, post, void, read a balance), behind a
+small `Target` interface, so the same timetable and choices of accounts
+(seeded by `-seed`) can drive another ledger. Accounts are opened without
+limits so no transfer is refused for funds and every failure is a real
+one. `transfers` picks two distinct accounts uniformly; `two-phase`
+reserves and then posts the reservation, or voids `-void-share` of them,
+recording the second request from when it could start; `hot` sends
+`-hot-share` of transfers through one of `-hot` accounts, where ledgers
+that lock accounts contend; `reads` looks up balances. Requests are
+encoded without reflection and responses read whole so connections are
+reused, which keeps the generator's own cost small next to the server's.
+`-pid` samples the server's `VmRSS` every 100 ms from `/proc` and reports
+the peak, the last sample and the kernel's `VmHWM`.
+
+First figures, on a 4 vCPU 2.3 GHz Xeon VM with the generator on the same
+machine, 10,000 accounts, a data directory on local disk and every
+transfer fsynced (10 s measured after 2 s of warmup; one server process
+for the five runs, in this order, so later runs start on a larger ledger):
+
+| Workload | Loop | Throughput | p50 | p99 | p99.9 | Server RSS after |
+|---|---|---|---|---|---|---|
+| transfers | closed, 64 workers | 25,008/s | 2.21 ms | 9.31 ms | 22.5 ms | 563 MiB |
+| transfers | open, 5,000/s | 5,000/s | 0.76 ms | 154 ms | 222 ms | 702 MiB |
+| two-phase | open, 2,000/s | 2,000/s | 1.36 ms | 234 ms | 300 ms | 772 MiB |
+| hot | open, 5,000/s | 5,000/s | 0.78 ms | 92 ms | 152 ms | 926 MiB |
+| reads | open, 10,000/s | 10,000/s | 0.22 ms | 3.69 ms | 7.63 ms | 968 MiB |
+
+The same open loop of transfers at 5,000/s against a fresh server with
+snapshots off had a p99 of 4.9 ms and a p99.9 of 29 ms at 128 MiB. The
+open loop exposes stalls of 100 to 300 ms on the ledger that already holds
+a few hundred thousand transfers, which a closed loop hides, and memory
+grows by about 2 KiB per journal entry; both are what the rest of week 7
+(fewer allocations, compact per-account history, the 50 million entry
+ledger) is measured against.
+
 ## Hardening
 
 - API keys (at least 16 characters) are compared as SHA-256 digests with
