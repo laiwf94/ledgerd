@@ -31,7 +31,11 @@ current formats.
   machine (`-docker-flag`, `-docker-arg`, `-docker-port`), times its cold
   start from `docker run` and from the process starting to the first ready
   answer, reports the image size, samples the container process's
-  resident memory and removes the container afterwards.
+  resident memory and removes the container afterwards. The image size is
+  the sum of its uncompressed layers from `docker image history`; `docker
+  image inspect` also counted the compressed blobs under Docker's
+  containerd image store, so ledgerd's image was first given as 18.4 MiB
+  rather than 14.0 MiB (#90).
 - `ledgerbench -target tigerbeetle -url tcp://host:port` drives a
   TigerBeetle 0.18 replica over its binary protocol, written in Go with the
   standard library: AEGIS-128L header and body checksums (checked against

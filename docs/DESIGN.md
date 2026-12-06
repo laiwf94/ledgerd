@@ -2694,8 +2694,11 @@ image and each `-docker-arg` after it, publishing `-docker-port` on a free
 port of 127.0.0.1 (or using `-url` as given, for `--network=host`), reads
 the container's main process ID, start time and image back with `docker
 inspect`, and asks the target whether it is ready every 2 ms until it is.
-The report's `container` section gives the image's size as `docker image
-inspect` reports it (uncompressed layers), the time from invoking `docker
+The report's `container` section gives the image's size as the sum of
+the layer sizes `docker image history` prints, which are uncompressed
+under both of Docker's image stores (`docker image inspect`'s `Size`
+also counts the compressed blobs under the containerd store, the default
+since Docker 29), the time from invoking `docker
 run` to the first ready answer, which includes creating the container, and
 the time from Docker's start of the process to that answer, which is the
 cold start the roadmap's 100 ms target is about. The resident memory of
@@ -2705,7 +2708,7 @@ container and its anonymous volumes are removed whether the run worked or
 not; if the target never answers ready within `-ready-timeout`, the error
 carries the end of the container's output.
 
-Against the image built from this repository's Dockerfile (18.4 MiB, on
+Against the image built from this repository's Dockerfile (14.0 MiB of layers, on
 the 4 vCPU VM above, port published through Docker's proxy), an empty
 ledgerd answered ready 230 to 290 ms after Docker started its process, or
 about 170 ms with `--network=host`, where the same binary started as a

@@ -48,8 +48,8 @@ func (f *fakeDocker) cli() *dockerCLI {
 			return []byte("Unable to find image locally\nabc123def4567890\n"), nil
 		case args[0] == "container" && args[1] == "inspect":
 			return fmt.Appendf(nil, "%d %s sha256:feed\n", f.pid, f.started.Format(time.RFC3339Nano)), nil
-		case args[0] == "image" && args[1] == "inspect":
-			return []byte("19300000\n"), nil
+		case args[0] == "image" && args[1] == "history":
+			return []byte("0\n12300000\n0\n7000000\n"), nil
 		case args[0] == "logs":
 			return []byte("listening\nfailed: disk full\n"), nil
 		case args[0] == "rm":
@@ -82,7 +82,7 @@ func TestDockerStart(t *testing.T) {
 	cmds := f.commands()
 	want := "run --detach --publish=127.0.0.1:" + strconv.Itoa(c.HostPort) + ":3068 --env=A=b --memory=1g img:1 serve --x"
 	if len(cmds) != 3 || cmds[0] != want || cmds[1] != "container inspect --format {{.State.Pid}} {{.State.StartedAt}} {{.Image}} abc123def4567890" ||
-		cmds[2] != "image inspect --format {{.Size}} sha256:feed" {
+		cmds[2] != "image history --no-trunc --human=false --format {{.Size}} sha256:feed" {
 		t.Fatalf("commands %q", cmds)
 	}
 	// Without a port nothing is published.
@@ -297,4 +297,19 @@ func TestRealContainer(t *testing.T) {
 		t.Fatalf("%s", b)
 	}
 	t.Logf("%s", &stdout)
+}
+
+func TestSumLayerSizes(t *testing.T) {
+	// The ledgerd image's layers as docker image history printed them
+	// with the containerd image store, where docker image inspect said
+	// 19284333 because it adds the compressed blobs.
+	n, err := sumLayerSizes([]byte("0\n0\n0\n0\n0\n8192\n9191424\n319488\n16384\n12288\n8192\n12288\n16384\n12288\n4096\n151552\n4235264\n86016\n581632\n"))
+	if err != nil || n != 14655488 {
+		t.Fatalf("%d %v", n, err)
+	}
+	for _, bad := range []string{"", "0\n0\n", "12 MB\n", "-5\n10\n", "1e6\n"} {
+		if n, err := sumLayerSizes([]byte(bad)); err == nil {
+			t.Errorf("%q: got %d, want an error", bad, n)
+		}
+	}
 }

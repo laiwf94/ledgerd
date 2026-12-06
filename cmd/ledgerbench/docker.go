@@ -44,8 +44,8 @@ type Container struct {
 	// Launched is when docker run was invoked, by the generator's clock;
 	// Started is when the container's process started, by Docker's.
 	Launched, Started time.Time
-	// ImageBytes is the image's size as docker image inspect reports it,
-	// the uncompressed size of all its layers.
+	// ImageBytes is the uncompressed size of all the image's layers, from
+	// docker image history.
 	ImageBytes int64
 }
 
@@ -136,14 +136,31 @@ func (d *dockerCLI) inspect(ctx context.Context, c *Container) error {
 		return fmt.Errorf("container start time %q: %w", f[1], err)
 	}
 	c.ImageID = f[2]
-	out, err = d.exec(ctx, "image", "inspect", "--format", "{{.Size}}", c.ImageID)
+	out, err = d.exec(ctx, "image", "history", "--no-trunc", "--human=false", "--format", "{{.Size}}", c.ImageID)
 	if err != nil {
 		return err
 	}
-	if c.ImageBytes, err = strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64); err != nil || c.ImageBytes <= 0 {
-		return fmt.Errorf("unexpected image size %q", strings.TrimSpace(string(out)))
+	c.ImageBytes, err = sumLayerSizes(out)
+	return err
+}
+
+// sumLayerSizes adds up the layer sizes docker image history prints, one
+// a line in bytes. They are the uncompressed sizes under both of Docker's
+// image stores, where docker image inspect's Size is that total with the
+// classic store but adds the compressed blobs with the containerd one.
+func sumLayerSizes(out []byte) (int64, error) {
+	var total int64
+	for _, f := range strings.Fields(string(out)) {
+		n, err := strconv.ParseInt(f, 10, 64)
+		if err != nil || n < 0 {
+			return 0, fmt.Errorf("unexpected layer size %q in docker image history", f)
+		}
+		total += n
 	}
-	return nil
+	if total <= 0 {
+		return 0, fmt.Errorf("docker image history gave no layer sizes (%q)", strings.TrimSpace(string(out)))
+	}
+	return total, nil
 }
 
 // Logs returns the end of the container's output, for an error message.

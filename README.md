@@ -535,7 +535,7 @@ $ docker build -t ledgerd:bench .
 $ ./ledgerbench -docker ledgerd:bench -docker-port 8080 -docker-flag=--env=LEDGERD_API_KEYS="$KEY" -key "$KEY" -rate 0 -duration 30s
 ```
 
-The ledgerd image is 18.4 MiB; on the VM above an empty server answered
+The ledgerd image is 14.0 MiB; on the VM above an empty server answered
 ready about 170 to 290 ms after Docker started its container (37 ms as a
 plain process).
 
