@@ -32,6 +32,16 @@ current formats.
   start from `docker run` and from the process starting to the first ready
   answer, reports the image size, samples the container process's
   resident memory and removes the container afterwards.
+- `ledgerbench -target tigerbeetle -url tcp://host:port` drives a
+  TigerBeetle 0.18 replica over its binary protocol, written in Go with the
+  standard library: AEGIS-128L header and body checksums (checked against
+  TigerBeetle's test vectors, about 2.6 µs a request), a registered session
+  per worker with request numbers and the reply hash chain, multi-batch
+  bodies, and evictions reported by reason. Transfers, pending transfers,
+  posts and voids are one event per request, and balances are
+  `lookup_accounts`. `-tb-cluster`, `-tb-ledger` and `-tb-release` match
+  the cluster under test. A failed or cancelled request replaces its
+  session; a refused event is counted by its result name.
 
 ### Access control and tamper evidence (#29)
 

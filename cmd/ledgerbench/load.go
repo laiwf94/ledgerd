@@ -91,10 +91,10 @@ func (r *Recorder) Observe(op string, from time.Time, err error) {
 // errorClass names a failure for the report: the target's status and
 // code, cancelled, or transport.
 func errorClass(err error) string {
-	var se *StatusError
+	var c interface{ Class() string }
 	switch {
-	case errors.As(err, &se):
-		return se.Class()
+	case errors.As(err, &c):
+		return c.Class()
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return errCancelled
 	default:

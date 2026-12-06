@@ -1,5 +1,5 @@
-// Command ledgerbench drives a running ledger over HTTP and reports the
-// throughput and latency it saw.
+// Command ledgerbench drives a running ledger over HTTP (or TigerBeetle's
+// own protocol) and reports the throughput and latency it saw.
 //
 //	ledgerbench -url http://localhost:8080 -key $KEY -workload transfers -rate 5000 -duration 30s
 //
@@ -26,8 +26,11 @@
 //
 // Targets (-target):
 //
-//	ledgerd   ledgerd's API, with -key
-//	formance  Formance Ledger's v2 API, in the ledger named -ledger
+//	ledgerd      ledgerd's API, with -key
+//	formance     Formance Ledger's v2 API, in the ledger named -ledger
+//	tigerbeetle  a TigerBeetle 0.18 replica at -url tcp://host:port (default
+//	             tcp://127.0.0.1:3000), over its binary protocol, on ledger
+//	             -tb-ledger of cluster -tb-cluster, as client release -tb-release
 //
 // -docker IMAGE runs the target in a container on this machine first:
 // docker run with each -docker-flag before the image and each -docker-arg
@@ -78,6 +81,10 @@ type options struct {
 	jsonOut  string
 	ledger   string
 
+	tbCluster uint64
+	tbRelease string
+	tbLedger  uint
+
 	docker       ContainerSpec
 	readyTimeout time.Duration
 }
@@ -92,10 +99,13 @@ func parseFlags(args []string, stderr io.Writer) (*options, error) {
 	o := &options{}
 	fs := flag.NewFlagSet("ledgerbench", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.StringVar(&o.target, "target", "ledgerd", "ledger under test: ledgerd or formance")
-	fs.StringVar(&o.url, "url", "http://localhost:8080", "base URL of the target")
+	fs.StringVar(&o.target, "target", "ledgerd", "ledger under test: ledgerd, formance or tigerbeetle")
+	fs.StringVar(&o.url, "url", "http://localhost:8080", "base URL of the target; tcp://host:port for tigerbeetle (default tcp://127.0.0.1:3000)")
 	fs.StringVar(&o.key, "key", os.Getenv("LEDGERD_API_KEY"), "API key with read and write permission (default $LEDGERD_API_KEY); for formance, a bearer token if it needs one")
 	fs.StringVar(&o.ledger, "ledger", "ledgerbench", "ledger to use on a formance target, created if missing")
+	fs.Uint64Var(&o.tbCluster, "tb-cluster", 0, "cluster ID of a tigerbeetle target")
+	fs.StringVar(&o.tbRelease, "tb-release", "0.18.0", "client release to present to a tigerbeetle target, which must accept it")
+	fs.UintVar(&o.tbLedger, "tb-ledger", 1, "ledger number for tigerbeetle accounts and transfers")
 	fs.StringVar(&o.workload, "workload", "transfers", "traffic: "+strings.Join(workloadNames, ", "))
 	fs.Float64Var(&o.run.Rate, "rate", 1000, "arrivals offered a second; 0 runs a closed loop as fast as the target answers")
 	fs.StringVar(&o.arrival, "arrival", "uniform", "spacing of arrivals: uniform or poisson")
@@ -124,9 +134,14 @@ func parseFlags(args []string, stderr io.Writer) (*options, error) {
 	if fs.NArg() > 0 {
 		return nil, fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	}
+	urlSet := false
+	fs.Visit(func(f *flag.Flag) { urlSet = urlSet || f.Name == "url" })
+	if o.target == "tigerbeetle" && !urlSet {
+		o.url = "tcp://127.0.0.1:3000"
+	}
 	switch {
-	case o.target != "ledgerd" && o.target != "formance":
-		return nil, fmt.Errorf("unknown target %q (want ledgerd or formance)", o.target)
+	case o.target != "ledgerd" && o.target != "formance" && o.target != "tigerbeetle":
+		return nil, fmt.Errorf("unknown target %q (want ledgerd, formance or tigerbeetle)", o.target)
 	case o.target == "ledgerd" && o.key == "":
 		return nil, errors.New("no API key: give -key or set LEDGERD_API_KEY")
 	case o.run.Rate < 0:
@@ -150,7 +165,17 @@ func parseFlags(args []string, stderr io.Writer) (*options, error) {
 	case o.readyTimeout <= 0:
 		return nil, errors.New("-ready-timeout must be positive")
 	}
-	if err := checkBaseURL(o.url); err != nil {
+	if o.target == "tigerbeetle" {
+		if _, err := tbAddress(o.url); err != nil {
+			return nil, err
+		}
+		if _, err := parseTBRelease(o.tbRelease); err != nil {
+			return nil, fmt.Errorf("-tb-release: %w", err)
+		}
+		if o.tbLedger == 0 || o.tbLedger > 1<<32-1 {
+			return nil, errors.New("-tb-ledger must be from 1 to 4294967295")
+		}
+	} else if err := checkBaseURL(o.url); err != nil {
 		return nil, err
 	}
 	switch o.arrival {
@@ -214,8 +239,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 // newTarget returns the target -target names, at base.
 func newTarget(o *options, base string) (Target, error) {
-	if o.target == "formance" {
+	switch o.target {
+	case "formance":
 		return newFormanceTarget(base, o.ledger, o.key, o.run.Workers, o.timeout)
+	case "tigerbeetle":
+		return newTigerbeetleTarget(base, o.tbCluster, o.tbRelease, uint32(o.tbLedger), o.run.Workers, o.timeout)
 	}
 	return newLedgerdTarget(base, o.key, o.run.Workers, o.timeout)
 }

@@ -2611,19 +2611,82 @@ speaks Formance Ledger's v2 API. Formance has neither account creation
 nor pending transfers, so the adapter maps them onto what it has, as its
 documentation suggests:
 
-| Operation | ledgerd | Formance |
-|---|---|---|
-| open account | `POST /v1/accounts` | metadata on the address (`POST /v2/{ledger}/accounts/{address}/metadata`), after creating the ledger if missing |
-| transfer | one transfer | one transaction of one posting, `?force=true` so a source may go negative as an account opened without limits may |
-| reserve | pending transfer | move to an escrow account `<debit>:hold:<n>` |
-| post / void | post or void the pending transfer | move from escrow to the credit account, or back to the debit account |
-| balance | `GET /v1/accounts/{id}` | `GET /v2/{ledger}/accounts/{address}?expand=volumes` |
+| Operation | ledgerd | Formance | TigerBeetle |
+|---|---|---|---|
+| open account | `POST /v1/accounts` | metadata on the address (`POST /v2/{ledger}/accounts/{address}/metadata`), after creating the ledger if missing | `create_accounts`, up to 8,189 to a request; `exists` counts as created |
+| transfer | one transfer | one transaction of one posting, `?force=true` so a source may go negative as an account opened without limits may | `create_transfers` with one transfer |
+| reserve | pending transfer | move to an escrow account `<debit>:hold:<n>` | one transfer flagged `pending`, no timeout |
+| post / void | post or void the pending transfer | move from escrow to the credit account, or back to the debit account | one transfer flagged `post_pending_transfer` (amount all ones: the whole pending amount) or `void_pending_transfer` |
+| balance | `GET /v1/accounts/{id}` | `GET /v2/{ledger}/accounts/{address}?expand=volumes` | `lookup_accounts` with one ID |
 
 Each step is one request and one committed transaction on both sides, so
 the request counts match. A fake of the v2 API in the tests enforces
 Formance's rules (address pattern, a ledger created once, refusal of an
 overdraft without `force`, `errorCode` answers), and every workload is run
 against it checking that balances sum to zero and every escrow ends empty.
+
+`-target tigerbeetle` speaks TigerBeetle's own binary protocol over TCP
+(`-url tcp://host:port`), written here with the standard library because
+TigerBeetle's Go client needs cgo. It follows TigerBeetle 0.18's sources:
+
+- Every message is a 256-byte header and a body. The header's first 16
+  bytes are a checksum of the rest of the header, which carries a checksum
+  of the body. TigerBeetle's checksum is AEGIS-128L used as a MAC with an
+  all-zero key and nonce, the input absorbed as associated data, keeping a
+  128-bit tag. Go's standard library has AES but not a single AES round,
+  so `aegis.go` builds the round from the S-box and four 1 KiB tables and
+  AEGIS-128L on top. It matches TigerBeetle's test vectors, a full AES-128
+  built from the same round matches `crypto/aes` on the FIPS-197 vector,
+  and checksumming a create_transfers request and its reply costs about
+  2.6 µs on the VM above, which is included in TigerBeetle's latencies.
+- Each connection registers a client session (a random 128-bit client ID,
+  operation `register`, request number 0, a zero `RegisterRequest`) and
+  sends `ping_client` as TigerBeetle's clients do. The reply's commit
+  number becomes the session number and its `batch_size_limit` caps
+  request bodies. Every later request carries the session, a request
+  number one higher than the last, and as `parent` the `context` of the
+  previous reply, so the replica can check the client's hash chain.
+- Request and reply bodies use the multi-batch encoding: the events, then
+  a trailer padded to a whole event holding each batch's event count and,
+  last, the number of batches, the padding filled with 0xffff. The adapter
+  always sends one batch.
+- A reply is accepted only if both checksums hold, the frame is clean, it
+  names this client, request number and request checksum, the same
+  operation and cluster, and its op equals its commit. Pongs and replies to
+  earlier requests are skipped; an eviction ends the session with its
+  reason (`client_release_too_low`, `no_session`, ...).
+
+Each call takes a session from a pool of `-workers` sessions, so as with
+the HTTP targets there are as many requests in flight as workers and each
+carries one operation. TigerBeetle's own clients instead batch the events
+of concurrent callers into one request; driving it one event per request
+measures it doing the same work per request as the others, and is the
+setting where its batching cannot help. A session whose request failed in
+transit, timed out or was cancelled is closed and replaced, since its
+request numbers and hash chain can no longer be trusted; a refused event
+(`exceeds_credits`, `pending_transfer_already_posted`, ...) is counted
+under that name and the session is kept. Account IDs are the FNV-128a hash
+of the workload's account names, and transfer IDs put the generator's
+start time in the high 64 bits and a counter in the low ones, so they rise
+as TigerBeetle prefers. `-tb-cluster`, `-tb-ledger` and `-tb-release` (the
+client release presented, which the cluster must accept: not newer than
+its own release nor older than its oldest supported client) match the
+cluster being measured.
+
+The tests run every workload against a fake one-replica cluster that
+checks what a replica checks: both checksums, a zero frame and protocol 0,
+the cluster ID, the release (evicting a client that is too old or too
+new), register before anything else, the session number, request numbers
+rising by one, each parent equal to the previous reply's context, the
+multi-batch body, and the state machine's rules for the events (IDs not 0
+or the largest, accounts different and on the same ledger, a pending
+transfer posted or voided once, `post_pending_transfer` with the all-ones
+amount posting the whole amount). After each run every pending amount is
+settled and debits posted equal credits posted. Other tests corrupt a
+reply's body, send replies for another request, cluster, operation or
+batch layout, evict mid-run, and leave a request unanswered until its
+timeout or cancellation, and check each is refused and the session
+replaced.
 
 `-docker IMAGE` makes the run measure the deployment as well as the
 traffic. It runs `docker run --detach` with each `-docker-flag` before the

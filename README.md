@@ -522,7 +522,9 @@ p99 of 3.7 ms. The method and the rest of the figures are in
 [docs/DESIGN.md](docs/DESIGN.md#measuring-under-load).
 
 The same workloads drive Formance Ledger's v2 API (`-target formance
--ledger NAME`), and `-docker IMAGE` starts the target in a container on the
+-ledger NAME`) and a TigerBeetle replica over its binary protocol
+(`-target tigerbeetle -url tcp://host:3000`, spoken in Go without cgo, one
+event per request from a session per worker), and `-docker IMAGE` starts the target in a container on the
 same machine first, so each ledger is measured the same way: the report
 adds the image size, the time from `docker run` and from the process
 starting to the first ready answer, and the resident memory of the
@@ -548,7 +550,7 @@ out as follows:
 
 ```text
 cmd/ledgerd        server entry point and configuration
-cmd/ledgerbench    HTTP load generator: open-loop arrivals, latency histograms, workloads, ledgerd and Formance targets, Docker runs
+cmd/ledgerbench    HTTP load generator: open-loop arrivals, latency histograms, workloads, ledgerd, Formance and TigerBeetle targets, Docker runs
 internal/money     currency table, checked arithmetic, exact decimal parsing
 internal/wal       checksummed, hash-chained append-only log in sealed segments: batched append, replay, segment drop
 internal/ledger    accounts, transfers, journal, writer with group commit, idempotency, snapshots, queries, invariants
