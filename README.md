@@ -535,6 +535,10 @@ $ docker build -t ledgerd:bench .
 $ ./ledgerbench -docker ledgerd:bench -docker-port 8080 -docker-flag=--env=LEDGERD_API_KEYS="$KEY" -key "$KEY" -rate 0 -duration 30s
 ```
 
+`bench/run.sh` runs all three ledgers this way with the same settings,
+and [bench/RESULTS.md](bench/RESULTS.md) records the machine, versions,
+method and figures, with the raw reports beside it.
+
 The ledgerd image is 14.0 MiB; on the VM above an empty server answered
 ready about 170 to 290 ms after Docker started its container (37 ms as a
 plain process).
@@ -550,6 +554,7 @@ out as follows:
 
 ```text
 cmd/ledgerd        server entry point and configuration
+bench              head-to-head benchmark script, pinned TigerBeetle and Formance images, results and raw reports
 cmd/ledgerbench    HTTP load generator: open-loop arrivals, latency histograms, workloads, ledgerd, Formance and TigerBeetle targets, Docker runs
 internal/money     currency table, checked arithmetic, exact decimal parsing
 internal/wal       checksummed, hash-chained append-only log in sealed segments: batched append, replay, segment drop

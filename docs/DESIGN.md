@@ -2717,6 +2717,18 @@ runtime setup, which the other ledgers' containers pay too. A closed loop
 of 64 workers committed 11,700 fsynced transfers/s through the published
 port (p50 5.1 ms, p99 13 ms) at 144 MiB resident.
 
+`bench/run.sh` turns this into the head-to-head comparison in
+[bench/RESULTS.md](../bench/RESULTS.md). It runs every target in a fresh
+container with the same workloads and settings. Formance gets a fresh
+PostgreSQL for every run, and that database's memory is sampled
+alongside the service, as PSS summed over its processes so that shared
+buffers count once. TigerBeetle and Formance publish their images only
+on ghcr.io, so the script builds equivalents from their official
+release archives, pinned by SHA-256. The TigerBeetle entry point formats
+a one-replica cluster on first start, and that time counts in its cold
+start. Docker's default seccomp profile refuses io_uring, so
+TigerBeetle's container runs without it.
+
 ## Hardening
 
 - API keys (at least 16 characters) are compared as SHA-256 digests with

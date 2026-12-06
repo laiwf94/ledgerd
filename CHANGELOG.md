@@ -46,6 +46,18 @@ current formats.
   `lookup_accounts`. `-tb-cluster`, `-tb-ledger` and `-tb-release` match
   the cluster under test. A failed or cancelled request replaces its
   session; a refused event is counted by its result name.
+- `bench/run.sh` runs the head-to-head benchmark. ledgerd, TigerBeetle
+  0.18.0 and Formance Ledger v2.4.19 each run in Docker on the same
+  machine, Formance with a fresh PostgreSQL 16.6 for every run whose
+  memory is counted as summed PSS. Each target gets five workloads, and
+  `bench/run.sh table` turns the raw reports into tables. The TigerBeetle
+  and Formance images are built from the release archives, checked
+  against pinned SHA-256 sums.
+- `bench/RESULTS.md` gives the hardware, versions, method and ledgerd's
+  figures, with the raw reports in `bench/raw/`. Through Docker's
+  published port, ledgerd committed 11,200 fsynced transfers/s with p99
+  at 14.4 ms, and served 23,400 balance reads/s at 27.5 MiB. The
+  TigerBeetle and Formance rows are still to come.
 
 ### Access control and tamper evidence (#29)
 
