@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -349,6 +350,33 @@ func TestBackoffGrowsAndIsCapped(t *testing.T) {
 		for i := 0; i < 100; i++ {
 			if got := d.backoff(attempt); got < want/2 || got > want {
 				t.Fatalf("attempt %d: %s, want %s to %s", attempt, got, want/2, want)
+			}
+		}
+	}
+}
+
+// A base in the hours range doubled with a shift wraps past the int64 limit
+// to a small positive value before the cap is reached; the delay must stay
+// between half of and the full exact value, cut to the cap.
+func TestBackoffDoesNotWrapBelowTheCap(t *testing.T) {
+	for _, c := range []struct{ base, max time.Duration }{
+		{17592223000000, 72958632918837},
+		{19098645826410, 81693432077258},
+		{59889024000000, 83443731082218},
+		{5566277756971, 41614930814808},
+		{time.Millisecond, 24 * time.Hour},
+		{time.Second, time.Hour},
+		{24 * time.Hour, 24 * time.Hour},
+	} {
+		d := &Dispatcher{o: Options{BackoffBase: c.base, BackoffMax: c.max}}
+		for attempt := 1; attempt <= 1000; attempt++ {
+			want := new(big.Int).Lsh(big.NewInt(int64(c.base)), uint(attempt-1))
+			if want.Cmp(big.NewInt(int64(c.max))) > 0 {
+				want.SetInt64(int64(c.max))
+			}
+			full := time.Duration(want.Int64())
+			if got := d.backoff(attempt); got < full/2 || got > full {
+				t.Fatalf("base %d max %d attempt %d: %d, want %d to %d", c.base, c.max, attempt, got, full/2, full)
 			}
 		}
 	}

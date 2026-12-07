@@ -413,10 +413,13 @@ func (w *worker) attempt(h *ledger.Webhook, id string, body []byte) error {
 // for each attempt before it, capped at BackoffMax, with the lower half
 // jittered so endpoints that failed together do not retry together.
 func (d *Dispatcher) backoff(attempt int) time.Duration {
-	delay := d.o.BackoffMax
-	if attempt-1 < 62 {
-		if b := d.o.BackoffBase << (attempt - 1); b > 0 && b < delay {
-			delay = b
+	delay := min(d.o.BackoffBase, d.o.BackoffMax)
+	for i := 1; i < attempt && delay < d.o.BackoffMax; i++ {
+		// Doubling stops at the cap, so it never overflows.
+		if delay > d.o.BackoffMax/2 {
+			delay = d.o.BackoffMax
+		} else {
+			delay *= 2
 		}
 	}
 	half := delay / 2
