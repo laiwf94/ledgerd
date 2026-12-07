@@ -36,6 +36,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 )
@@ -102,7 +103,12 @@ type Log struct {
 	size   int64     // bytes in all segments
 	syncs  uint64
 	broken error
+	buf    []byte // Append's framing buffer, kept between calls
 }
+
+// maxKeptBuffer is the largest framing buffer Append keeps for the next
+// call; one grown past it by an unusually large batch is dropped.
+const maxKeptBuffer = 4 << 20
 
 // Open replays the log in dir through apply, in index order, drops a torn
 // tail, and opens the newest segment for appending. The directory and an
@@ -510,12 +516,21 @@ func (l *Log) Append(payloads ...[]byte) error {
 		}
 		n += len(p) + 2*HashSize + 11
 	}
-	buf := make([]byte, 0, n)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.broken != nil {
 		return fmt.Errorf("%w: %v", ErrBroken, l.broken)
 	}
+	// The batch is framed into a buffer kept between calls: Write copies
+	// it, so nothing else holds it once Append returns.
+	buf := slices.Grow(l.buf[:0], n)
+	defer func() {
+		if cap(buf) <= maxKeptBuffer {
+			l.buf = buf[:0]
+		} else {
+			l.buf = nil
+		}
+	}()
 	head := l.head
 	for _, p := range payloads {
 		start := len(buf)

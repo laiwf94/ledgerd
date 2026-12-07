@@ -752,3 +752,43 @@ func BenchmarkAppend(b *testing.B) {
 		}
 	}
 }
+
+// Append frames each batch in a buffer it keeps for the next one, and
+// drops a buffer that an unusually large batch grew past maxKeptBuffer.
+// Reusing it must never change a record already written.
+func TestAppendReusesItsBuffer(t *testing.T) {
+	dir := t.TempDir()
+	l, err := Open(dir, Options{}, nop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	big := bytes.Repeat([]byte("b"), maxKeptBuffer+1)
+	var want []string
+	appendAll := func(ps ...[]byte) {
+		t.Helper()
+		if err := l.Append(ps...); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range ps {
+			want = append(want, fmt.Sprintf("%d:%s", len(want)+1, p))
+		}
+	}
+	appendAll([]byte("first"), []byte("second"))
+	kept := cap(l.buf)
+	if kept == 0 || len(l.buf) != 0 {
+		t.Fatalf("after a small batch the buffer is %d of %d bytes", len(l.buf), kept)
+	}
+	appendAll([]byte("x"))
+	if cap(l.buf) != kept {
+		t.Fatalf("a smaller batch regrew the buffer from %d to %d bytes", kept, cap(l.buf))
+	}
+	appendAll(big, []byte("after big"))
+	if l.buf != nil {
+		t.Fatalf("kept a %d byte buffer after a batch larger than %d", cap(l.buf), maxKeptBuffer)
+	}
+	appendAll([]byte("last"))
+	l.Close()
+	if got := collect(t, dir, Options{}); strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("replayed %d records that differ from the %d written", len(got), len(want))
+	}
+}

@@ -64,6 +64,26 @@ current formats.
 - `ledgerbench -tb-sessions` (32 by default) caps the TigerBeetle
   sessions, and workers beyond it share them.
 
+#### Changed
+
+- The write path allocates only what it hands on. The writer reuses one
+  transaction from batch to batch, including the account copies whose
+  fields commit copied back into the state, along with its batch, result
+  and record slices. `Do` takes requests and their reply channels from a
+  pool. A batch's log records are encoded into one kept buffer (still
+  byte for byte what `json.Marshal` gives), and the log frames them in
+  another. A single transfer through `Do` now makes 6 allocations and
+  1,800 heap bytes, down from 26 and 4,260 (`BenchmarkWritePath`, and
+  `TestWritePathAllocs` holds it there). One client in memory runs 84,000
+  transfers/s, up from 64,000, and a batch of 8,190 runs at 5.0
+  allocations and 2.3 KB per transfer, down from 6.1 and 4.0 KB.
+- The HTTP router makes one allocation per request for its response
+  wrapper, request ID and principal, sets fixed headers from shared
+  values, caches each route's request counters by status code, logs with
+  typed attributes, and reads bodies into pooled buffers. A single
+  transfer through the handler makes 52 allocations, down from 89, about
+  19 of them the test harness's (`BenchmarkBatchHTTP`).
+
 #### Fixed
 
 - Against a live TigerBeetle 0.18.0 replica, ledgerbench opened a session

@@ -386,7 +386,10 @@ func (c *Command) validateBatch() *Error {
 			return itemError(i, err)
 		}
 	}
-	p, err := json.Marshal(c)
+	// Marshal a copy: handing c itself to Marshal would make every
+	// command Do validates escape to the heap.
+	cc := *c
+	p, err := json.Marshal(&cc)
 	if err != nil {
 		return errf(CodeInvalid, "the batch cannot be encoded: %v", err)
 	}

@@ -849,28 +849,92 @@ benchmark checks. Snapshots are off, so it measures the commit path alone.
 HTTP handler without a network, so it adds authentication, JSON decoding
 and the response. Allocations and bytes are counted across the whole
 process while the timer runs, writer and background goroutines included.
-Medians of three 3-second runs on a 4 vCPU 2.1 GHz Xeon VM, where an fsync
+Medians of three 3-second runs on a 4 vCPU 2.3 GHz Xeon VM, where an fsync
 takes about 0.2 ms:
 
 | Command | In memory | On disk | Over HTTP (in memory) | Allocs per transfer (memory / HTTP) | Heap bytes per transfer (memory / HTTP) | Log bytes per transfer |
 |---|---|---|---|---|---|---|
-| `create_transfer` | 54,000 /s | 3,650 /s | 19,800 /s | 26 / 90 | 4,200 / 14,600 | 270 |
-| batch of 1 | 45,700 /s | 4,170 /s | 17,200 /s | 34 / 109 | 4,950 / 15,900 | 286 |
-| batch of 100 | 155,000 /s | 82,200 /s | 93,100 /s | 7.5 / 12.5 | 3,640 / 5,310 | 168 |
-| batch of 8,190 | 164,000 /s | 156,000 /s | 103,000 /s | 6.1 / 10.1 | 4,000 / 6,550 | 167 |
+| `create_transfer` | 79,000 /s | 4,850 /s | 29,900 /s | 6 / 52 | 1,930 / 11,140 | 335 |
+| batch of 1 | 58,500 /s | 4,660 /s | 23,900 /s | 15 / 72 | 2,900 / 12,490 | 351 |
+| batch of 100 | 228,000 /s | 128,000 /s | 131,500 /s | 5.3 / 10.0 | 2,280 / 3,570 | 169 |
+| batch of 8,190 | 262,000 /s | 218,000 /s | 139,900 /s | 5.0 / 9.1 | 2,310 / 5,110 | 167 |
 
-A batch of 1 costs a little more than a plain transfer (eight allocations
-and about 3 µs for the batch wrapper and its savepoint), so a client with
+A batch of 1 costs a little more than a plain transfer (nine allocations
+and about 4 µs for the batch wrapper and its savepoint), so a client with
 one transfer should send it on its own. From 100 transfers up, the cost per
 transfer stops depending on the round trip to the writer and the fsync: a
-batch of 8,190 on disk runs as fast as in memory, about 40 times one client
-sending single transfers, and its log record takes 167 bytes per transfer
-against 270, since the command's fields are written once for the batch.
-What is left per transfer, about 6 µs and 4 KB, is mostly what the ledger
-keeps: the journal entry and its lines, two history rows, the transfer and
-its index entries, plus the record's JSON. Over HTTP, decoding and encoding
-add about 4 µs and 2.5 KB per transfer at 8,190; a full batch takes about
-87 ms to commit, 1.1 MB in and 2.9 MB out.
+batch of 8,190 on disk runs nearly as fast as in memory, about 45 times one
+client sending single transfers, and its log record takes 167 bytes per
+transfer against 335, since the command's fields are written once for the
+batch. What is left per transfer, about 4 µs and 2.3 KB in five
+allocations, is what the ledger keeps: the transfer and its postings, the
+journal entry's lines, its list of entries and its ID (see [What the write
+path allocates](#what-the-write-path-allocates)). Over HTTP, decoding and
+encoding add about 3.5 µs and 2.8 KB per transfer at 8,190; a full batch
+takes about 59 ms to commit, 1.1 MB in and 2.9 MB out. The HTTP figures
+include about 19 allocations per request that `httptest` makes to build
+the request and record the response, which a real connection's server
+makes differently.
+
+### What the write path allocates
+
+Every allocation the writer makes is work for the garbage collector, which
+runs alongside it and, with Go's default settings, lets the heap grow to
+twice what is live before it collects. So the write path allocates only
+what it hands on to someone who keeps it: the state, the caller or the
+log. Everything else is reused:
+
+- **The transaction.** The writer keeps one `txn` and resets it for each
+  group commit: its maps are cleared and its slices cut back to zero
+  length, keeping their storage, with every element cleared so nothing of
+  the last batch stays reachable. Recovery replays through the same txn.
+- **Account copies.** A command works on a copy of each account it
+  touches, so readers keep seeing the committed state while the batch is
+  being fsynced. Commit copies the balance, version, status and limits
+  back into the state's account, so for an account that already existed
+  the copy is garbage afterwards; the txn keeps those copies and uses them
+  for the next batch's accounts. A new account's copy becomes the state's
+  account and is never reused. Outcomes hold account states by value, so
+  nothing else points at a copy.
+- **Requests.** `Do` takes a request and its reply channel from a pool and
+  copies the command into it, so neither the request, the channel nor the
+  command escapes to the heap. A request goes back to the pool only after
+  its caller has received the reply; the writer never touches a request
+  after replying to it. A caller that gives up before the reply leaves its
+  request to the garbage collector, because the writer may still answer
+  it.
+- **Log records.** The writer encodes a batch's records with one
+  `json.Encoder` into one buffer it keeps, and the log frames them into a
+  second kept buffer for its single write. Each record is byte for byte
+  what `json.Marshal` gives (a test checks this), so the log format is
+  unchanged. Either buffer is dropped once a batch grows it past 4 MiB,
+  so one large batch doesn't pin its memory.
+- **IDs and HTTP.** A transfer ID is built in place and costs one
+  allocation, the string. The router makes one allocation per request for
+  its response wrapper, the request's ID and principal together, stores
+  them in the context once, sets the fixed response headers from shared
+  slices that no response changes, counts the request through a counter
+  it looked up once per route and status code, and logs it with typed
+  attributes. Request bodies are read into pooled buffers of up to 64 KiB.
+
+`BenchmarkWritePath` (`internal/ledger`) measures `Do` alone for
+single-phase transfers between existing accounts, with the commands built
+before the timer, counting allocations across every goroutine.
+`TestWritePathAllocs` fails if a transfer takes more than 6. Before and
+after, on the VM above (200,000 transfers, medians of three runs):
+
+| | Allocs per transfer | Heap bytes per transfer | In memory, 1 client | In memory, 64 clients |
+|---|---|---|---|---|
+| Before | 26 (27 on disk) | 4,260 (4,610 on disk) | 64,000 /s | 177,000 /s |
+| After | 6 | 1,800 | 84,000 /s | 196,000 /s |
+
+What remains are the transfer, its postings, the journal entry's lines,
+its list of entries, its ID and the caller's outcome. Over HTTP a single
+transfer fell from 89 to 52 allocations and from 14,760 to 11,140 bytes,
+and the throughput of one client through the handler rose from 24,200 to
+29,900 transfers/s (`BenchmarkBatchHTTP`). Of what is left there, about 19
+allocations are the test harness's, and most of the rest are JSON decoding
+and encoding and the write's timeout.
 
 ## Balancing transfers
 

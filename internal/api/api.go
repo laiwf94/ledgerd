@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -263,9 +264,36 @@ func (m authMode) permission() Permission {
 
 type ctxKey int
 
-const (
-	requestIDKey ctxKey = iota
-	principalKey
+// infoKey holds a request's *reqInfo in its context.
+const infoKey ctxKey = 0
+
+// reqInfo is what the router learns about a request before its handler
+// runs, kept in the request's context.
+type reqInfo struct {
+	id string     // the request ID
+	p  *principal // the API key that made it, once authenticated
+}
+
+func infoOf(r *http.Request) *reqInfo {
+	i, _ := r.Context().Value(infoKey).(*reqInfo)
+	return i
+}
+
+// requestIDOf returns the request's ID, or "" outside the router.
+func requestIDOf(r *http.Request) string {
+	if i := infoOf(r); i != nil {
+		return i.id
+	}
+	return ""
+}
+
+// Header values the router sets on every response. They are shared by
+// every response and never modified: a later Set replaces the slice, and
+// an Add, finding no spare capacity, copies it.
+var (
+	noStoreValue = []string{"no-store"}
+	nosniffValue = []string{"nosniff"}
+	jsonValue    = []string{"application/json"}
 )
 
 var requestIDRe = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
@@ -279,10 +307,14 @@ func requestID(r *http.Request) string {
 	return hex.EncodeToString(b[:])
 }
 
-// statusWriter remembers the response code for logs and metrics.
+// statusWriter remembers the response code for logs and metrics. It also
+// holds the request's reqInfo and the value of its X-Request-Id header, so
+// the router makes one allocation for all three.
 type statusWriter struct {
 	http.ResponseWriter
-	code int
+	code  int
+	info  reqInfo
+	idHdr [1]string
 }
 
 func (w *statusWriter) WriteHeader(code int) {
@@ -320,14 +352,17 @@ func (s *Server) route(pattern string, h handler, mode authMode, bodyLimit ...in
 		s.routes[pattern] = mode.permission()
 	}
 	latency := s.m.Histogram("ledgerd_http_request_duration_seconds", `route="`+path+`"`, "HTTP request latency.")
+	requests := &routeCounters{m: s.m, path: path}
 	s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		id := requestID(r)
-		sw := &statusWriter{ResponseWriter: w}
-		sw.Header().Set(requestIDHeader, id)
-		sw.Header().Set("Cache-Control", "no-store")
-		sw.Header().Set("X-Content-Type-Options", "nosniff")
-		ctx := context.WithValue(r.Context(), requestIDKey, id)
+		sw := &statusWriter{ResponseWriter: w, info: reqInfo{id: id}}
+		sw.idHdr[0] = id
+		hdr := sw.Header()
+		hdr[requestIDHeader] = sw.idHdr[:]
+		hdr["Cache-Control"] = noStoreValue
+		hdr["X-Content-Type-Options"] = nosniffValue
+		ctx := context.WithValue(r.Context(), infoKey, &sw.info)
 		r = r.WithContext(ctx)
 		var keyID string // logged, so every request names the key that made it
 		defer func() {
@@ -342,14 +377,17 @@ func (s *Server) route(pattern string, h handler, mode authMode, bodyLimit ...in
 				code = http.StatusOK
 			}
 			latency.Observe(time.Since(start))
-			s.m.Counter("ledgerd_http_requests_total", fmt.Sprintf(`route=%q,code="%d"`, path, code), "HTTP requests.").Inc()
+			requests.get(code).Inc()
 			lvl := slog.LevelInfo
 			if code >= 500 {
 				lvl = slog.LevelError
 			}
-			s.log.Log(ctx, lvl, "request", "request_id", id, "method", r.Method, "route", path,
-				"key", keyID, "status", code, "replayed", sw.Header().Get(replayedHeader) == "true",
-				"duration_ms", float64(time.Since(start).Microseconds())/1000)
+			if s.log.Enabled(ctx, lvl) {
+				s.log.LogAttrs(ctx, lvl, "request", slog.String("request_id", id), slog.String("method", r.Method),
+					slog.String("route", path), slog.String("key", keyID), slog.Int("status", code),
+					slog.Bool("replayed", sw.Header().Get(replayedHeader) == "true"),
+					slog.Float64("duration_ms", float64(time.Since(start).Microseconds())/1000))
+			}
 		}()
 		switch mode {
 		case authNone:
@@ -367,7 +405,7 @@ func (s *Server) route(pattern string, h handler, mode authMode, bodyLimit ...in
 					s.fail(sw, r, err)
 					return
 				}
-				r = r.WithContext(context.WithValue(r.Context(), principalKey, p))
+				sw.info.p = p
 			}
 		default:
 			p, err := s.authorized(r)
@@ -387,7 +425,7 @@ func (s *Server) route(pattern string, h handler, mode authMode, bodyLimit ...in
 				s.fail(sw, r, errPermission(p, perm))
 				return
 			}
-			r = r.WithContext(context.WithValue(r.Context(), principalKey, p))
+			sw.info.p = p
 		}
 		if r.Method == http.MethodPost {
 			r.Body = http.MaxBytesReader(sw, r.Body, limit)
@@ -396,6 +434,40 @@ func (s *Server) route(pattern string, h handler, mode authMode, bodyLimit ...in
 			s.fail(sw, r, err)
 		}
 	})
+}
+
+// routeCounters holds a route's ledgerd_http_requests_total counter for
+// each status code it has answered with, so counting a request costs a map
+// lookup rather than formatting its labels. The map is replaced, never
+// changed, when a new code appears.
+type routeCounters struct {
+	m     *metrics.Registry
+	path  string
+	mu    sync.Mutex
+	codes atomic.Pointer[map[int]*metrics.Counter]
+}
+
+func (rc *routeCounters) get(code int) *metrics.Counter {
+	if m := rc.codes.Load(); m != nil {
+		if c, ok := (*m)[code]; ok {
+			return c
+		}
+	}
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	next := map[int]*metrics.Counter{}
+	if m := rc.codes.Load(); m != nil {
+		if c, ok := (*m)[code]; ok {
+			return c
+		}
+		for k, v := range *m {
+			next[k] = v
+		}
+	}
+	c := rc.m.Counter("ledgerd_http_requests_total", fmt.Sprintf(`route=%q,code="%d"`, rc.path, code), "HTTP requests.")
+	next[code] = c
+	rc.codes.Store(&next)
+	return c
 }
 
 // authorized returns the key the bearer token belongs to. The token is
@@ -498,7 +570,7 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.As(err, &le):
 		status := statusOf(le.Code)
 		if status >= 500 {
-			s.log.Error("ledger error", "request_id", r.Context().Value(requestIDKey), "code", string(le.Code), "error", le.Message)
+			s.log.Error("ledger error", "request_id", requestIDOf(r), "code", string(le.Code), "error", le.Message)
 		}
 		writeError(w, r, status, string(le.Code), le.Message)
 	case errors.Is(err, context.DeadlineExceeded):
@@ -506,18 +578,18 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, context.Canceled):
 		writeError(w, r, 499, "canceled", "the client went away")
 	default:
-		s.log.Error("internal error", "request_id", r.Context().Value(requestIDKey), "error", err.Error())
+		s.log.Error("internal error", "request_id", requestIDOf(r), "error", err.Error())
 		writeError(w, r, http.StatusInternalServerError, "internal", "internal error")
 	}
 }
 
 func writeError(w http.ResponseWriter, r *http.Request, status int, code, msg string) {
-	id, _ := r.Context().Value(requestIDKey).(string)
+	id := requestIDOf(r)
 	writeJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": msg, "request_id": id}})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
+	w.Header()["Content-Type"] = jsonValue
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
@@ -556,10 +628,36 @@ func requireType(r *http.Request, want string) error {
 	return nil
 }
 
+// bodyBuf is a reusable buffer for reading a request body. Decoding copies
+// everything it keeps out of the body, so the buffer is free again once
+// decode returns.
+type bodyBuf struct {
+	buf bytes.Buffer
+	rd  bytes.Reader
+}
+
+var bodyBufs = sync.Pool{New: func() any { return new(bodyBuf) }}
+
+// maxPooledBody is the largest body buffer put back for reuse, so a rare
+// large batch doesn't pin its buffer.
+const maxPooledBody = 64 << 10
+
+func (bb *bodyBuf) put() {
+	if bb.buf.Cap() > maxPooledBody {
+		return
+	}
+	bb.buf.Reset()
+	bb.rd.Reset(nil)
+	bodyBufs.Put(bb)
+}
+
 // decode reads a strict JSON body: one object, no unknown fields, nothing
 // after it. With optional set, an empty body counts as {}.
 func decode(r *http.Request, v any, optional bool) error {
-	body, err := io.ReadAll(r.Body)
+	bb := bodyBufs.Get().(*bodyBuf)
+	defer bb.put()
+	_, err := bb.buf.ReadFrom(r.Body)
+	body := bb.buf.Bytes()
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
@@ -573,7 +671,8 @@ func decode(r *http.Request, v any, optional bool) error {
 	if err := requireType(r, "application/json"); err != nil {
 		return err
 	}
-	dec := json.NewDecoder(bytes.NewReader(body))
+	bb.rd.Reset(body)
+	dec := json.NewDecoder(&bb.rd)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		return badRequest("invalid JSON body: %v", err)
@@ -850,7 +949,7 @@ func (s *Server) createBatch(w http.ResponseWriter, r *http.Request) error {
 		if *le.Item < len(items) {
 			items[*le.Item] = batchItem{Status: itemFailed, Error: &ledger.Error{Code: le.Code, Message: le.Message}}
 		}
-		id, _ := r.Context().Value(requestIDKey).(string)
+		id := requestIDOf(r)
 		writeJSON(w, statusOf(le.Code), map[string]any{
 			"error":   map[string]any{"code": le.Code, "message": le.Message, "item": *le.Item, "request_id": id},
 			"results": items})
@@ -1097,7 +1196,7 @@ func (s *Server) invariants(w http.ResponseWriter, r *http.Request) error {
 	start := time.Now()
 	head, v := s.l.Audit()
 	if len(v) > 0 {
-		s.log.Error("ledger invariants violated", "request_id", r.Context().Value(requestIDKey), "count", len(v), "first", v[0])
+		s.log.Error("ledger invariants violated", "request_id", requestIDOf(r), "count", len(v), "first", v[0])
 	}
 	if v == nil {
 		v = []string{}

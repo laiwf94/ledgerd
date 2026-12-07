@@ -150,7 +150,7 @@ func (s *Server) streamEntries(w http.ResponseWriter, r *http.Request) error {
 		}
 		st.mRevoked.Inc()
 		s.log.Info("closing an entry stream: its API key "+why,
-			"request_id", r.Context().Value(requestIDKey), "key", kw.p.id, "position", after)
+			"request_id", requestIDOf(r), "key", kw.p.id, "position", after)
 		return true
 	}
 
@@ -179,7 +179,7 @@ func (s *Server) streamEntries(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			if errors.Is(err, os.ErrDeadlineExceeded) {
 				st.mSlow.Inc()
-				s.log.Warn("closing a slow entry stream", "request_id", r.Context().Value(requestIDKey), "position", after)
+				s.log.Warn("closing a slow entry stream", "request_id", requestIDOf(r), "position", after)
 			}
 			return false
 		}

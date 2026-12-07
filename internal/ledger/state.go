@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/laiwf94/ledgerd/internal/money"
@@ -111,6 +112,13 @@ type txn struct {
 	hookGen   uint64              // webhook versions handed out by this txn
 	monOps    []monitorOp         // monitors created and deleted, in order
 	recons    []*reconRun         // runs saved or reviewed, in order
+
+	// Scratch kept between batches by the writer, which reuses one txn
+	// (see reset): next holds a posting's new balances, and spare holds
+	// account copies whose fields commit copied into the state, free to
+	// hold the next batch's copies.
+	next  []Balance
+	spare []*account
 }
 
 // savepoint is what a txn looked like when a batch began, so a failed batch
@@ -184,6 +192,28 @@ func newTxn(st *state, now time.Time) *txn {
 	return &txn{st: st, now: now, accounts: map[string]*account{}, transfers: map[string]*Transfer{}}
 }
 
+// reset readies a committed or dropped txn for the next batch, keeping its
+// maps and slices so a batch allocates only what it hands to the state.
+// Elements are cleared so the txn keeps nothing of the last batch alive.
+func (t *txn) reset(st *state, now time.Time) {
+	t.st, t.now = st, now
+	clear(t.accounts)
+	clear(t.transfers)
+	clear(t.order)
+	t.order = t.order[:0]
+	clear(t.entries)
+	t.entries = t.entries[:0]
+	clear(t.rows)
+	t.rows = t.rows[:0]
+	clear(t.expiries)
+	t.expiries = t.expiries[:0]
+	t.open, t.sp, t.hooks, t.hookGen = 0, nil, nil, 0
+	clear(t.monOps)
+	t.monOps = t.monOps[:0]
+	clear(t.recons)
+	t.recons = t.recons[:0]
+}
+
 func (t *txn) nextSeq() uint64 { return t.st.head() + uint64(len(t.entries)) + 1 }
 
 // account returns the txn's copy of an account, copying it on first use.
@@ -198,10 +228,16 @@ func (t *txn) account(id string) (*account, bool) {
 	if !ok {
 		return nil, false
 	}
-	c := *a
+	var c *account
+	if n := len(t.spare); n > 0 {
+		c, t.spare = t.spare[n-1], t.spare[:n-1]
+	} else {
+		c = new(account)
+	}
+	*c = *a
 	c.rows = nil
-	t.accounts[id] = &c
-	return &c, true
+	t.accounts[id] = c
+	return c, true
 }
 
 // transfer returns the newest version of a transfer for reading.
@@ -235,6 +271,11 @@ func (t *txn) commit() {
 				v.keepAccount(a)
 			}
 			a.bal, a.version, a.life, a.limits = c.bal, c.version, c.life, c.limits
+			// Nothing else points at the copy: outcomes hold values, and
+			// a savepoint's copies were either restored into t.accounts
+			// or dropped with the batch.
+			*c = account{}
+			t.spare = append(t.spare, c)
 		} else {
 			t.st.addAccount(c)
 		}
@@ -826,7 +867,8 @@ func currenciesOf(ps []Posting) []string {
 // every check passes.
 func (t *txn) post(kind EntryKind, transferID, currency string, lines []Line, fx, conv *FX) (uint64, *Error) {
 	accts := make([]*account, len(lines))
-	next := make([]Balance, len(lines))
+	t.next = slices.Grow(t.next[:0], len(lines))[:len(lines)]
+	next := t.next
 	for i, ln := range lines {
 		a, ok := t.account(ln.Account)
 		if !ok {

@@ -408,8 +408,10 @@ func (ks *keyset) holds(p *principal) bool {
 }
 
 func caller(r *http.Request) *principal {
-	p, _ := r.Context().Value(principalKey).(*principal)
-	return p
+	if i := infoOf(r); i != nil {
+		return i.p
+	}
+	return nil
 }
 
 func errPermission(p *principal, perm Permission) error {

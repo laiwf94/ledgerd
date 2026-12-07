@@ -20,6 +20,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -125,6 +126,9 @@ type Ledger struct {
 	aging     agingCache        // open reconciliation breaks; see aging.go
 	dropMu    sync.Mutex        // serializes segment drops; tests hold it to keep segments in place
 
+	// Scratch the writer keeps between batches; see process.
+	w writerScratch
+
 	mCommitted, mRejected, mBatches, mRecords *metrics.Counter
 	mSnapOK, mSnapFailed, mSegDropped         *metrics.Counter
 	mCommit                                   *metrics.Histogram
@@ -135,6 +139,24 @@ type request struct {
 	cmd  *Command // nil asks for an expiry sweep only
 	idem *Idem
 	resp chan response
+	// cmdv holds the command Do was given, so cmd can point at it without
+	// a separate allocation.
+	cmdv Command
+}
+
+// requests recycles requests and their reply channels. A request goes back
+// only after its caller has received the reply, so the writer, which never
+// touches a request after sending it one, can't see it reused.
+var requests = sync.Pool{New: func() any { return &request{resp: make(chan response, 1)} }}
+
+// writerScratch is what the writer reuses from one batch to the next. Only
+// the writer goroutine touches it.
+type writerScratch struct {
+	batch   []*request
+	results []result
+	recs    [][]byte
+	enc     recordEncoder
+	txn     *txn
 }
 
 type response struct {
@@ -434,7 +456,15 @@ func (l *Ledger) replay(p []byte, first bool) error {
 		l.lastSnap, l.sinceSnap = r.Snap, 0
 		return nil
 	case recCmd, recExpire:
-		t := newTxn(l.st, r.Time)
+		// Recovery runs before the writer starts, so it can use the
+		// writer's txn.
+		t := l.w.txn
+		if t == nil {
+			t = newTxn(l.st, r.Time)
+			l.w.txn = t
+		} else {
+			t.reset(l.st, r.Time)
+		}
 		var out Outcome
 		var aerr *Error
 		if r.Type == recExpire {
@@ -470,7 +500,10 @@ func (l *Ledger) replay(p []byte, first bool) error {
 func randomID() string {
 	var b [12]byte
 	_, _ = rand.Read(b[:])
-	return "tr_" + hex.EncodeToString(b[:])
+	var id [3 + 2*len(b)]byte // built in place, so the string is the only allocation
+	copy(id[:], "tr_")
+	hex.Encode(id[3:], b[:])
+	return string(id[:])
 }
 
 func (l *Ledger) now() time.Time { return l.opts.Clock().UTC().Round(0) }
@@ -560,19 +593,33 @@ func (l *Ledger) ExpireDue(ctx context.Context) (int, error) {
 }
 
 func (l *Ledger) submit(ctx context.Context, cmd *Command, idem *Idem) (Outcome, error) {
-	req := &request{ctx: ctx, cmd: cmd, idem: idem, resp: make(chan response, 1)}
+	req := requests.Get().(*request)
+	req.ctx, req.idem = ctx, idem
+	if cmd != nil {
+		req.cmdv = *cmd
+		req.cmd = &req.cmdv
+	}
 	if err := l.enqueue(req); err != nil {
 		l.finishFlight(idem, nil)
+		recycle(req)
 		return Outcome{}, err
 	}
 	// From here the writer owns the request, including the idempotency
 	// flight: it completes even if this caller stops waiting.
 	select {
 	case r := <-req.resp:
+		recycle(req)
 		return r.out, r.err
 	case <-ctx.Done():
+		// The writer may still reply, so the request is left to the
+		// garbage collector rather than reused.
 		return Outcome{}, ctx.Err()
 	}
+}
+
+func recycle(req *request) {
+	*req = request{resp: req.resp}
+	requests.Put(req)
 }
 
 func (l *Ledger) enqueue(req *request) error {
@@ -694,15 +741,17 @@ func (l *Ledger) run() {
 // whole group-commit mechanism: while one batch is being fsynced, the next
 // one queues up behind it.
 func (l *Ledger) drain(first *request) []*request {
-	batch := []*request{first}
+	batch := append(l.w.batch[:0], first)
 	for len(batch) < l.opts.MaxBatch {
 		select {
 		case req := <-l.queue:
 			batch = append(batch, req)
 		default:
+			l.w.batch = batch
 			return batch
 		}
 	}
+	l.w.batch = batch
 	return batch
 }
 
@@ -719,13 +768,20 @@ type result struct {
 
 // process applies a batch, makes it durable with one fsync, publishes it to
 // readers and replies.
+//
+// Everything it needs only for the batch (the txn, results, log records and
+// their bytes) is kept in l.w and reused by the next batch, so what a batch
+// allocates is what it hands to the state, its callers or the log.
 func (l *Ledger) process(batch []*request) {
-	results := make([]result, len(batch))
+	results := slices.Grow(l.w.results[:0], len(batch))[:len(batch)]
+	l.w.results = results
 	reply := func() {
 		for i, req := range batch {
 			l.finishFlight(req.idem, results[i].idem)
 			req.resp <- response{out: results[i].out, err: results[i].err}
+			batch[i] = nil // the caller may now reuse the request
 		}
+		clear(results)
 	}
 	failAll := func(err error) {
 		for i := range results {
@@ -738,8 +794,20 @@ func (l *Ledger) process(batch []*request) {
 		return
 	}
 	now := l.now()
-	t := newTxn(l.st, now)
-	var recs [][]byte
+	t := l.w.txn
+	if t == nil {
+		t = newTxn(l.st, now)
+		l.w.txn = t
+	} else {
+		t.reset(l.st, now)
+	}
+	enc := &l.w.enc
+	enc.reset()
+	recs := l.w.recs[:0]
+	defer func() {
+		clear(recs)
+		l.w.recs = recs[:0]
+	}()
 	expired, err := t.sweep()
 	if err != nil {
 		l.halt(err)
@@ -747,8 +815,11 @@ func (l *Ledger) process(batch []*request) {
 		return
 	}
 	for _, tr := range expired {
-		p, _ := encodeRecord(record{Type: recExpire, Time: now, Seq: tr.Entries[len(tr.Entries)-1].Seq, ID: tr.ID})
-		recs = append(recs, p)
+		if err := enc.add(record{Type: recExpire, Time: now, Seq: tr.Entries[len(tr.Entries)-1].Seq, ID: tr.ID}); err != nil {
+			l.halt(fmt.Errorf("encoding a log record: %w", err))
+			failAll(l.unavailable())
+			return
+		}
 	}
 	committed, rejected := 0, 0
 	for i, req := range batch {
@@ -792,14 +863,13 @@ func (l *Ledger) process(batch []*request) {
 		if req.idem != nil {
 			results[i].idem = &idemEntry{hash: req.idem.Hash, out: out, err: aerr, at: now}
 		}
-		p, err := encodeRecord(rec)
-		if err != nil {
+		if err := enc.add(rec); err != nil {
 			l.halt(fmt.Errorf("encoding a log record: %w", err))
 			failAll(l.unavailable())
 			return
 		}
-		recs = append(recs, p)
 	}
+	recs = enc.records(recs)
 	if len(recs) > 0 && l.log != nil {
 		start := time.Now()
 		if err := l.log.Append(recs...); err != nil {

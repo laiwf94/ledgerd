@@ -147,7 +147,7 @@ func (s *Server) exportJournal(w http.ResponseWriter, r *http.Request) error {
 		// The status is sent; the client's file has no manifest, which is
 		// how it learns the export failed.
 		s.mExportFailed.Inc()
-		s.log.Warn("export ended early", "request_id", r.Context().Value(requestIDKey), "error", err.Error())
+		s.log.Warn("export ended early", "request_id", requestIDOf(r), "error", err.Error())
 		return nil
 	}
 	s.mExports.Inc()

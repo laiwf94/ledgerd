@@ -71,6 +71,58 @@ func (f *idemField) idem() (*Idem, error) {
 
 func encodeRecord(r record) ([]byte, error) { return json.Marshal(r) }
 
+// recordEncoder encodes a batch's log records into one buffer that the
+// writer reuses from batch to batch. Each record is exactly what
+// encodeRecord returns for it.
+type recordEncoder struct {
+	buf  bytes.Buffer
+	enc  *json.Encoder // writes to buf
+	rec  record        // what enc encodes, so the record is not boxed anew each time
+	ends []int         // where each record ends in buf
+}
+
+// maxKeptRecordBuffer is the most buffer the writer keeps between batches.
+// A larger one, left by an unusually big batch, is dropped and regrown.
+const maxKeptRecordBuffer = 4 << 20
+
+// reset forgets the records of the last batch. Slices records returned
+// are no longer valid.
+func (e *recordEncoder) reset() {
+	if e.buf.Cap() > maxKeptRecordBuffer {
+		e.buf, e.enc = bytes.Buffer{}, nil
+	}
+	e.buf.Reset()
+	e.ends = e.ends[:0]
+}
+
+// add encodes one record after the others.
+func (e *recordEncoder) add(r record) error {
+	if e.enc == nil {
+		e.enc = json.NewEncoder(&e.buf)
+	}
+	e.rec = r
+	err := e.enc.Encode(&e.rec)
+	e.rec = record{}
+	if err != nil {
+		return err
+	}
+	e.buf.Truncate(e.buf.Len() - 1) // Encode ends each value with a newline
+	e.ends = append(e.ends, e.buf.Len())
+	return nil
+}
+
+// records appends the encoded records to dst, in order. They share the
+// encoder's buffer and are valid until the next reset.
+func (e *recordEncoder) records(dst [][]byte) [][]byte {
+	b := e.buf.Bytes()
+	start := 0
+	for _, end := range e.ends {
+		dst = append(dst, b[start:end:end])
+		start = end
+	}
+	return dst
+}
+
 func decodeRecord(p []byte) (record, error) {
 	var r record
 	dec := json.NewDecoder(bytes.NewReader(p))

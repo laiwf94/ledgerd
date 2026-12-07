@@ -454,7 +454,8 @@ func (s *ReconSpec) validate() *Error {
 
 // fits checks that a save command fits in one log record.
 func (c *Command) reconFits() *Error {
-	p, err := json.Marshal(c)
+	cc := *c // a copy, so c doesn't escape; see validateBatch
+	p, err := json.Marshal(&cc)
 	if err != nil {
 		return errf(CodeInvalid, "the reconciliation cannot be encoded: %v", err)
 	}

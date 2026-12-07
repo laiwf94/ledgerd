@@ -489,11 +489,15 @@ flush. The gain grows with the number of transfers that queue up while a
 flush is in progress. Without the disk, the writer and state machine run
 about 390,000 transfers/s, and a balance-as-of read takes 0.11 µs.
 
-One client sending atomic batches of 8,190 transfers commits about 156,000
-transfers/s on disk with one fsync per batch, against 3,650/s sending
-single transfers, at about 6 allocations and 167 log bytes per transfer (4
-vCPU 2.1 GHz Xeon VM; batches of 1 and 100 and the HTTP figures are in
-[docs/DESIGN.md](docs/DESIGN.md#what-a-batch-costs)).
+One client sending atomic batches of 8,190 transfers commits about 218,000
+transfers/s on disk with one fsync per batch, against 4,850/s sending
+single transfers, at about 5 allocations and 167 log bytes per transfer (4
+vCPU 2.3 GHz Xeon VM; batches of 1 and 100 and the HTTP figures are in
+[docs/DESIGN.md](docs/DESIGN.md#what-a-batch-costs)). The writer reuses
+its transaction, requests and encode buffers, so a single transfer makes 6
+allocations in the ledger, down from 26, all of them for what the ledger
+or the caller keeps
+([docs/DESIGN.md](docs/DESIGN.md#what-the-write-path-allocates)).
 
 ### Load testing over HTTP
 
