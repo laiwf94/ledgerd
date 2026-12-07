@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -37,6 +38,11 @@ import (
 //   - Transfer is one transfer; Reserve a pending transfer with no
 //     timeout; Post posts the whole pending amount and Void voids it.
 //   - Balance looks up the account.
+//
+// A TigerBeetle 0.18 replica accepts tbConnectionsMax client connections
+// and closes any more as soon as they connect, so a run has at most that
+// many sessions (-tb-sessions) and workers beyond it wait for a free one,
+// the wait counted in their latency.
 //
 // Account IDs are the FNV-128a hash of the workload's names. Transfer IDs
 // are the target's start time in the high 64 bits and a counter in the
@@ -63,6 +69,9 @@ const (
 	tbHeaderSize      = 256
 	tbMessageSizeMax  = 1 << 20
 	tbProtocolVersion = 0
+	// tbConnectionsMax is how many client connections a one-replica 0.18.0
+	// cluster accepted when measured: the 33rd and later are closed at once.
+	tbConnectionsMax = 32
 
 	tbCmdPingClient = 3
 	tbCmdPongClient = 4
@@ -228,6 +237,13 @@ func (t *tigerbeetleTarget) open(ctx context.Context) (*tbSession, error) {
 	res, err := s.do(ctx, tbOpRegister, make([]byte, tbRegisterRequestSize))
 	if err != nil {
 		conn.Close()
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+			errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+			// A replica closes connections beyond its limit unanswered;
+			// the close is seen as EOF, or as a reset when it races the
+			// register request.
+			return nil, fmt.Errorf("%w (the replica closed the connection: it takes a limited number of clients, %d for 0.18, so lower -tb-sessions)", err, tbConnectionsMax)
+		}
 		return nil, err
 	}
 	if len(res) != tbRegisterResultSize {

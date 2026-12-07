@@ -30,7 +30,9 @@
 //	formance     Formance Ledger's v2 API, in the ledger named -ledger
 //	tigerbeetle  a TigerBeetle 0.18 replica at -url tcp://host:port (default
 //	             tcp://127.0.0.1:3000), over its binary protocol, on ledger
-//	             -tb-ledger of cluster -tb-cluster, as client release -tb-release
+//	             -tb-ledger of cluster -tb-cluster, as client release -tb-release,
+//	             with at most -tb-sessions sessions (32, as many connections
+//	             as a 0.18 replica accepts; more workers share them)
 //
 // -docker IMAGE runs the target in a container on this machine first:
 // docker run with each -docker-flag before the image and each -docker-arg
@@ -84,6 +86,8 @@ type options struct {
 	tbCluster uint64
 	tbRelease string
 	tbLedger  uint
+	// tbSessions caps the client sessions, each on its own connection.
+	tbSessions int
 
 	docker       ContainerSpec
 	readyTimeout time.Duration
@@ -106,6 +110,7 @@ func parseFlags(args []string, stderr io.Writer) (*options, error) {
 	fs.Uint64Var(&o.tbCluster, "tb-cluster", 0, "cluster ID of a tigerbeetle target")
 	fs.StringVar(&o.tbRelease, "tb-release", "0.18.0", "client release to present to a tigerbeetle target, which must accept it")
 	fs.UintVar(&o.tbLedger, "tb-ledger", 1, "ledger number for tigerbeetle accounts and transfers")
+	fs.IntVar(&o.tbSessions, "tb-sessions", tbConnectionsMax, "most client sessions on a tigerbeetle target, each its own connection; workers beyond it wait for a free session")
 	fs.StringVar(&o.workload, "workload", "transfers", "traffic: "+strings.Join(workloadNames, ", "))
 	fs.Float64Var(&o.run.Rate, "rate", 1000, "arrivals offered a second; 0 runs a closed loop as fast as the target answers")
 	fs.StringVar(&o.arrival, "arrival", "uniform", "spacing of arrivals: uniform or poisson")
@@ -175,6 +180,9 @@ func parseFlags(args []string, stderr io.Writer) (*options, error) {
 		if o.tbLedger == 0 || o.tbLedger > 1<<32-1 {
 			return nil, errors.New("-tb-ledger must be from 1 to 4294967295")
 		}
+		if o.tbSessions < 1 {
+			return nil, errors.New("-tb-sessions must be at least 1")
+		}
 	} else if err := checkBaseURL(o.url); err != nil {
 		return nil, err
 	}
@@ -243,7 +251,7 @@ func newTarget(o *options, base string) (Target, error) {
 	case "formance":
 		return newFormanceTarget(base, o.ledger, o.key, o.run.Workers, o.timeout)
 	case "tigerbeetle":
-		return newTigerbeetleTarget(base, o.tbCluster, o.tbRelease, uint32(o.tbLedger), o.run.Workers, o.timeout)
+		return newTigerbeetleTarget(base, o.tbCluster, o.tbRelease, uint32(o.tbLedger), min(o.run.Workers, o.tbSessions), o.timeout)
 	}
 	return newLedgerdTarget(base, o.key, o.run.Workers, o.timeout)
 }

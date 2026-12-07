@@ -2656,9 +2656,15 @@ TigerBeetle's Go client needs cgo. It follows TigerBeetle 0.18's sources:
   earlier requests are skipped; an eviction ends the session with its
   reason (`client_release_too_low`, `no_session`, ...).
 
-Each call takes a session from a pool of `-workers` sessions, so as with
-the HTTP targets there are as many requests in flight as workers and each
-carries one operation. TigerBeetle's own clients instead batch the events
+Each call takes a session from a pool of `-workers` sessions, capped at
+`-tb-sessions` (32), so as with the HTTP targets each request in flight
+carries one operation. The cap is TigerBeetle's: a 0.18.0 replica serves
+32 client connections and closes the 33rd and later as soon as they
+connect, which the first run against a live replica showed as a register
+failing with EOF for every worker past the 32nd. Workers beyond the cap
+wait for a free session, and the wait counts in their latency; a register
+that the replica closes unanswered is reported with a pointer to
+`-tb-sessions`. TigerBeetle's own clients instead batch the events
 of concurrent callers into one request; driving it one event per request
 measures it doing the same work per request as the others, and is the
 setting where its batching cannot help. A session whose request failed in
@@ -2728,6 +2734,16 @@ release archives, pinned by SHA-256. The TigerBeetle entry point formats
 a one-replica cluster on first start, and that time counts in its cold
 start. Docker's default seccomp profile refuses io_uring, so
 TigerBeetle's container runs without it.
+
+On the 4 vCPU 2.3 GHz VM, through Docker's published port with every
+write synced, a closed loop of 64 workers committed 17,000 transfers/s on
+ledgerd (p99 11.1 ms), 2,200/s on TigerBeetle (p99 53 ms, one event per
+request, which its 8-prepare pipeline bounds) and 481/s on Formance with
+PostgreSQL (p99 302 ms). Resident memory was 1.0 GiB for ledgerd after
+510,000 transfers, 3.0 GiB for TigerBeetle from the start (it allocates
+everything up front), and 152 MiB for Formance plus 1.2 GiB of PostgreSQL
+PSS. The full tables and the reading of them are in
+[bench/RESULTS.md](../bench/RESULTS.md).
 
 ## Hardening
 

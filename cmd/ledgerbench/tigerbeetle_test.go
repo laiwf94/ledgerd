@@ -34,6 +34,9 @@ type fakeTB struct {
 	evictAll byte
 	// batchLimit is what register reports.
 	batchLimit uint32
+	// connsMax is how many client connections it serves at once; it
+	// closes any more as soon as they connect, as a 0.18 replica does.
+	connsMax int
 
 	mu        sync.Mutex
 	commit    uint64
@@ -43,6 +46,8 @@ type fakeTB struct {
 	ops       map[byte]int
 	events    map[byte]int
 	conns     []net.Conn
+	live      int // connections being served
+	refused   int // connections closed for being over connsMax
 }
 
 type fakeTBSession struct {
@@ -69,7 +74,7 @@ func newFakeTB(t *testing.T, release uint32) *fakeTB {
 		t.Fatal(err)
 	}
 	f := &fakeTB{
-		t: t, ln: ln, release: release, batchLimit: tbMessageSizeMax - tbHeaderSize,
+		t: t, ln: ln, release: release, batchLimit: tbMessageSizeMax - tbHeaderSize, connsMax: tbConnectionsMax,
 		sessions: map[[16]byte]*fakeTBSession{}, accounts: map[[16]byte]*fakeTBAccount{},
 		transfers: map[[16]byte]*fakeTBTransfer{}, ops: map[byte]int{}, events: map[byte]int{},
 	}
@@ -96,9 +101,21 @@ func (f *fakeTB) serve() {
 			return
 		}
 		f.mu.Lock()
+		if f.live >= f.connsMax {
+			f.refused++
+			f.mu.Unlock()
+			c.Close()
+			continue
+		}
+		f.live++
 		f.conns = append(f.conns, c)
 		f.mu.Unlock()
-		go f.conn(c)
+		go func() {
+			f.conn(c)
+			f.mu.Lock()
+			f.live--
+			f.mu.Unlock()
+		}()
 	}
 }
 
@@ -950,5 +967,58 @@ func TestCommandAgainstTigerBeetle(t *testing.T) {
 	}
 	if u, err := withPort("tcp://127.0.0.1:3000", 4567); err != nil || u != "tcp://127.0.0.1:4567" {
 		t.Fatalf("withPort %q %v", u, err)
+	}
+}
+
+// A replica serves a limited number of client connections and closes the
+// rest unanswered. More sessions than that fail at register with an error
+// that says so; the command caps its sessions at -tb-sessions, so more
+// workers than a replica takes share them and nothing fails.
+func TestTigerBeetleConnectionLimit(t *testing.T) {
+	fake := newFakeTB(t, tbTestRelease)
+	fake.mu.Lock()
+	fake.connsMax = 2
+	fake.mu.Unlock()
+	tg := newTestTB(t, fake, 3)
+	var held []*tbSession
+	for range 2 {
+		s, err := tg.get(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, s)
+	}
+	_, err := tg.get(context.Background())
+	for _, s := range held {
+		tg.put(s, nil)
+	}
+	if err == nil || !strings.Contains(err.Error(), "-tb-sessions") || errorClass(err) != errTransport {
+		t.Fatalf("third session: %v", err)
+	}
+	fake.mu.Lock()
+	refused := fake.refused
+	fake.mu.Unlock()
+	if refused != 1 || tg.sessions.Load() != 2 {
+		t.Fatalf("refused %d, registered %d", refused, tg.sessions.Load())
+	}
+
+	// 64 workers against a replica taking 32 connections: the default
+	// -tb-sessions keeps every arrival working.
+	fake2 := newFakeTB(t, tbTestRelease)
+	t.Setenv("LEDGERD_API_KEY", "")
+	var stdout, stderr bytes.Buffer
+	args := []string{"-target", "tigerbeetle", "-url", fake2.url(), "-workload", "reads", "-rate", "0",
+		"-duration", "300ms", "-warmup", "0s", "-workers", "64", "-accounts", "10"}
+	if code := run(context.Background(), args, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d\nstdout: %s\nstderr: %s", code, &stdout, &stderr)
+	}
+	fake2.mu.Lock()
+	refused, registered := fake2.refused, fake2.ops[tbOpRegister]
+	fake2.mu.Unlock()
+	if refused != 0 || registered == 0 || registered > tbConnectionsMax {
+		t.Fatalf("refused %d, registered %d", refused, registered)
+	}
+	if _, err := parseFlags([]string{"-target", "tigerbeetle", "-tb-sessions", "0"}, io.Discard); err == nil || !strings.Contains(err.Error(), "-tb-sessions") {
+		t.Fatalf("-tb-sessions 0: %v", err)
 	}
 }

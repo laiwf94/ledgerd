@@ -1,0 +1,16 @@
+{
+  "target": "tigerbeetle",
+  "date": "2026-12-07T02:24:03Z",
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+  "cpus": 4,
+  "memory_bytes": 16868786176,
+  "kernel": "6.18.44-fc-v1252",
+  "docker": "29.9.3",
+  "storage_driver": "overlayfs",
+  "docker_root_fs": "ext2/ext3",
+  "ledgerd_commit": "f10a8affc8fe0e04e67bcbfbbd8050b9f7dbdab3",
+  "image": "ledgerbench-tigerbeetle:0.18.0",
+  "image_id": "sha256:d7105a1ee986b5fb5de340a9f503f1aa752ab2eae7137ede6693be371aad03e9",
+  "image_bytes": 40141872,
+  "settings": "DURATION=30s WARMUP=5s WORKERS=64 ACCOUNTS=10000 OPEN_RATE=2000 SEED=1"
+}

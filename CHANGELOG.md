@@ -53,11 +53,25 @@ current formats.
   `bench/run.sh table` turns the raw reports into tables. The TigerBeetle
   and Formance images are built from the release archives, checked
   against pinned SHA-256 sums.
-- `bench/RESULTS.md` gives the hardware, versions, method and ledgerd's
-  figures, with the raw reports in `bench/raw/`. Through Docker's
-  published port, ledgerd committed 11,200 fsynced transfers/s with p99
-  at 14.4 ms, and served 23,400 balance reads/s at 27.5 MiB. The
-  TigerBeetle and Formance rows are still to come.
+- `bench/RESULTS.md` gives the hardware, versions, method and all three
+  ledgers' figures from one machine, with the raw reports in
+  `bench/raw/`. Through Docker's published port with every write synced,
+  a closed loop of 64 workers committed 17,000 transfers/s on ledgerd
+  (p99 11.1 ms), 2,200/s on TigerBeetle one event per request (p99 53 ms)
+  and 481/s on Formance with PostgreSQL (p99 302 ms); ledgerd served
+  29,800 balance reads/s at 27.7 MiB. At 2,000 arrivals/s offered,
+  ledgerd and TigerBeetle kept up and Formance served 10,094 of 60,000.
+- `ledgerbench -tb-sessions` (32 by default) caps the TigerBeetle
+  sessions, and workers beyond it share them.
+
+#### Fixed
+
+- Against a live TigerBeetle 0.18.0 replica, ledgerbench opened a session
+  per worker, but the replica serves 32 client connections and closes the
+  rest as they connect, so with 64 workers about 3,000 requests a run
+  failed at register with EOF. Sessions are now capped at `-tb-sessions`,
+  a register the replica closes says so, and the test replica enforces
+  the same limit.
 
 ### Access control and tamper evidence (#29)
 

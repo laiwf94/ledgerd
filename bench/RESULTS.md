@@ -8,25 +8,24 @@ PostgreSQL. `bench/run.sh` runs everything. The raw reports are in
 [raw/](raw/): every latency histogram bucket, plus one `env-<target>.json`
 for each target recording the machine, versions and images.
 
-**Status, 6 December 2026:** only ledgerd has been measured so far. The
-TigerBeetle and Formance images below build from their pinned release
-archives, but the environment that produced these figures was not allowed
-to run third-party binaries. Their rows will be added by the next run of
-`bench/run.sh tigerbeetle formance` on the same machine type.
+**Status, 7 December 2026:** all three ledgers measured on one machine,
+in one session, with the same settings. Every run completed every
+arrival except Formance's open loop at 2,000/s, which it could not keep
+up with (see below).
 
 ## Machine and versions
 
 | | |
 |---|---|
-| CPU | Intel Xeon @ 2.10 GHz, 4 vCPUs (a virtual machine) |
+| CPU | Intel Xeon @ 2.30 GHz, 4 vCPUs (a virtual machine) |
 | Memory | 15.7 GiB |
 | Disk | ext4 on a virtual block device; Docker data on the same file system |
 | Kernel | Linux 6.18.44 |
 | Docker | 29.9.3, containerd image store, overlayfs |
-| ledgerd | commit 6ff342f, image built from this repository's `Dockerfile` (Go 1.27.4, distroless static) |
+| ledgerd | commit f10a8af, image built from this repository's `Dockerfile` (Go 1.27.4, distroless static) |
 | TigerBeetle | 0.18.0, `bench/tigerbeetle/Dockerfile` |
 | Formance Ledger | v2.4.19, `bench/formance/Dockerfile`, with PostgreSQL 16.6 (`postgres:16.6-alpine3.20`) |
-| Load generator | `cmd/ledgerbench` at the same commit, on the same machine |
+| Load generator | `cmd/ledgerbench` at commit f10a8af with `-tb-sessions` added (the commit that publishes these figures), on the same machine |
 
 ## Method
 
@@ -41,7 +40,8 @@ to run third-party binaries. Their rows will be added by the next run of
   - ledgerd fsyncs every group commit before it answers.
   - TigerBeetle writes its data file with direct I/O and syncs before it replies.
   - PostgreSQL runs with `fsync` and `synchronous_commit` on.
-- Every target is reached through a port that Docker publishes on 127.0.0.1. ledgerd and Formance are reached over HTTP. TigerBeetle is reached over its own binary protocol, one event per request, with a session per worker. This is the same per-request work as the HTTP targets, not TigerBeetle's batching.
+- Every target is reached through a port that Docker publishes on 127.0.0.1. ledgerd and Formance are reached over HTTP with one connection per worker. TigerBeetle is reached over its own binary protocol, one event per request, which is the same per-request work as the HTTP targets, not TigerBeetle's batching.
+- A TigerBeetle 0.18.0 replica serves 32 client connections and closes the 33rd and later as soon as they connect. So TigerBeetle gets 32 sessions (`-tb-sessions`, one connection each), and the 64 workers share them. A worker waiting for a free session is counted in its latency, as a worker waiting on a busy HTTP server is.
 - **Server RSS peak** is the largest resident set of the container's main process, sampled every 100 ms. For Formance, that process is the ledger service only, so **Database PSS peak** adds PostgreSQL's memory. It is the proportional set size summed over all of PostgreSQL's processes, so shared buffers are counted once.
 - **Image** is the uncompressed size of the image's layers, from `docker image history`.
 - **Ready after docker run** runs from invoking `docker run` to the target's first ready answer. For TigerBeetle, this includes formatting its data file on first start, as the entry point does.
@@ -79,34 +79,49 @@ generator must run on the same Linux machine as the Docker daemon.
 
 | Target | Throughput/s | p50 | p99 | p99.9 | Max | Failed | Server RSS peak | Database PSS peak | Image | Ready after docker run |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| ledgerd | 11209 | 5.24 ms | 14.35 ms | 42.21 ms | 152.56 ms | 0 | 721.5 MiB | none | 14 MiB | 267 ms |
+| formance | 481 | 122.68 ms | 301.99 ms | 383.78 ms | 457.55 ms | 0 | 151.7 MiB | 1211.1 MiB | 86.1 MiB | 494 ms |
+| ledgerd | 16997 | 3.34 ms | 11.08 ms | 42.99 ms | 192.64 ms | 0 | 1061 MiB | none | 14 MiB | 213 ms |
+| tigerbeetle | 2198 | 27.92 ms | 53.22 ms | 70.78 ms | 82 ms | 0 | 3098.6 MiB | none | 27.9 MiB | 1734 ms |
 
 #### transfers, open loop at 2000/s
 
 | Target | Throughput/s | p50 | p99 | p99.9 | Max | Failed | Server RSS peak | Database PSS peak | Image | Ready after docker run |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| ledgerd | 2000 | 2.61 ms | 8.59 ms | 33.55 ms | 44.53 ms | 0 | 149.3 MiB | none | 14 MiB | 270 ms |
+| formance | 252 | 26038.24 ms | 34896.61 ms | 34955.35 ms | 34955.35 ms | 49906 | 153.1 MiB | 1207.1 MiB | 86.1 MiB | 430 ms |
+| ledgerd | 2000 | 0.85 ms | 2.65 ms | 10.22 ms | 33.5 ms | 0 | 148.8 MiB | none | 14 MiB | 187 ms |
+| tigerbeetle | 2000 | 1.64 ms | 42.99 ms | 69.73 ms | 72.39 ms | 0 | 3098.6 MiB | none | 27.9 MiB | 1520 ms |
 
 #### two-phase, closed loop of 64 workers
 
 | Target | Throughput/s | p50 | p99 | p99.9 | Max | Failed | Server RSS peak | Database PSS peak | Image | Ready after docker run |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| ledgerd | 5594 | 10.68 ms | 25.82 ms | 77.07 ms | 161.69 ms | 0 | 604 MiB | none | 14 MiB | 304 ms |
+| formance | 219 | 278.92 ms | 536.87 ms | 658.51 ms | 702.44 ms | 0 | 152.5 MiB | 1205.5 MiB | 86.1 MiB | 432 ms |
+| ledgerd | 8485 | 6.88 ms | 19.4 ms | 87.56 ms | 259.86 ms | 0 | 835.6 MiB | none | 14 MiB | 177 ms |
+| tigerbeetle | 1141 | 54.26 ms | 93.32 ms | 108 ms | 114.6 ms | 0 | 3098.6 MiB | none | 27.9 MiB | 1502 ms |
 
 #### hot, closed loop of 64 workers
 
 | Target | Throughput/s | p50 | p99 | p99.9 | Max | Failed | Server RSS peak | Database PSS peak | Image | Ready after docker run |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| ledgerd | 11619 | 5.05 ms | 14.48 ms | 41.42 ms | 149.38 ms | 0 | 787.5 MiB | none | 14 MiB | 315 ms |
+| formance | 392 | 148.9 ms | 402.65 ms | 549.45 ms | 765.08 ms | 0 | 153.2 MiB | 1209.3 MiB | 86.1 MiB | 450 ms |
+| ledgerd | 16666 | 3.41 ms | 11.14 ms | 39.58 ms | 303.19 ms | 0 | 1032.4 MiB | none | 14 MiB | 215 ms |
+| tigerbeetle | 2307 | 26.87 ms | 46.92 ms | 70.78 ms | 74.75 ms | 0 | 3098.6 MiB | none | 27.9 MiB | 1519 ms |
 
 #### reads, closed loop of 64 workers
 
 | Target | Throughput/s | p50 | p99 | p99.9 | Max | Failed | Server RSS peak | Database PSS peak | Image | Ready after docker run |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| ledgerd | 23433 | 2.33 ms | 9.83 ms | 15.07 ms | 31.12 ms | 0 | 27.5 MiB | none | 14 MiB | 267 ms |
+| formance | 1418 | 41.94 ms | 103.28 ms | 128.45 ms | 190.55 ms | 0 | 164.5 MiB | 1208.6 MiB | 86.1 MiB | 474 ms |
+| ledgerd | 29774 | 1.84 ms | 7.93 ms | 12.19 ms | 32.06 ms | 0 | 27.7 MiB | none | 14 MiB | 194 ms |
+| tigerbeetle | 2536 | 25.03 ms | 33.42 ms | 48.23 ms | 67.08 ms | 0 | 3098.6 MiB | none | 27.9 MiB | 1483 ms |
 
-## Reading the ledgerd figures
+## Reading the figures
 
-- Through Docker's published port, a closed loop commits 11,200 fsynced transfers a second, about half of what the same binary does as a plain process (25,000/s, in the [README](../README.md#load-testing-over-http)). The difference is the cost of Docker's userland proxy and NAT on this 4 vCPU machine. The other targets go through the same path.
-- Memory grows with the journal: about 2 KiB per committed transfer in these runs (722 MiB after 336,000 transfers plus the warmup). Reads alone stay at 27.5 MiB. The compact per-account history and the allocation work later in week 7 are aimed at this number.
-- Two-phase does two writes per arrival, so it has about half the arrival rate of transfers and twice the latency.
+- **ledgerd** commits 17,000 fsynced transfers a second through Docker's published port, with p99 11.1 ms. That is 7.7 times TigerBeetle and 35 times Formance in this setting. Reads reach 29,800/s. The same binary does about 25,000 transfers/s as a plain process (see the [README](../README.md#load-testing-over-http)); the rest goes to Docker's userland proxy and NAT on this 4 vCPU machine, which the other targets pass through too.
+- **ledgerd's memory** still grows with the journal: 1,061 MiB after the 510,000 transfers of the closed loop plus warmup, about 2 KiB per transfer. Reads alone stay at 27.7 MiB. This is the number the compact per-account history and the allocation work later in week 7 are aimed at.
+- **TigerBeetle** handles 2,200 transfers a second here, at p50 28 ms. Each request carries one event, and the replica prepares, writes and syncs each request in turn, with at most 8 prepares in its pipeline. That caps it at a few thousand requests a second whatever each holds. Its own clients avoid this by packing the events of concurrent callers into one request, up to about 8,000 transfers. So these figures measure TigerBeetle doing the same per-request work as the others, not its peak. At 2,000/s offered it kept up, with p50 1.6 ms but p99 43 ms, as requests queued behind the pipeline.
+- **TigerBeetle's memory** is allocated up front: 3.0 GiB resident from the moment it starts, whatever the load. TigerBeetle allocates all its memory at startup by design; its default grid cache alone is 1 GiB. Its cold start (1.5 to 1.7 s) includes formatting the data file.
+- **Formance** commits 481 transfers a second at p50 123 ms, and reads 1,418 balances a second. Every request is a PostgreSQL transaction. Its ledger service stays near 152 MiB, and PostgreSQL adds 1.2 GiB of PSS summed over its processes.
+- **Formance's open loop at 2,000/s** offered 60,000 arrivals in 30 s. Formance served 10,094 of them: the 64 workers stayed busy for the 30 s window and its 10 s drain, and arrivals that waited in the queue saw latencies of 17 to 35 s. When the drain ran out, 64 were in flight and were cancelled, and 49,842 had never been sent. `ledgerbench` exits 1 for that run, as it does for any run with failed or unsent arrivals.
+- **Cold start**, from `docker run` to the first ready answer: ledgerd 177 to 215 ms, Formance 430 to 494 ms (with PostgreSQL already running), TigerBeetle 1.5 to 1.7 s.
+- **Images**: ledgerd 14.0 MiB, TigerBeetle 27.9 MiB, Formance 86.1 MiB plus PostgreSQL.

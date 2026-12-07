@@ -537,7 +537,12 @@ $ ./ledgerbench -docker ledgerd:bench -docker-port 8080 -docker-flag=--env=LEDGE
 
 `bench/run.sh` runs all three ledgers this way with the same settings,
 and [bench/RESULTS.md](bench/RESULTS.md) records the machine, versions,
-method and figures, with the raw reports beside it.
+method and figures, with the raw reports beside it. On a 4 vCPU VM through
+Docker's published port, a closed loop of 64 workers committed 17,000
+fsynced transfers/s on ledgerd (p99 11.1 ms), 2,200/s on TigerBeetle driven
+one event per request, and 481/s on Formance with PostgreSQL. A TigerBeetle
+0.18 replica takes 32 client connections, so ledgerbench opens at most
+`-tb-sessions` (32) sessions and more workers share them.
 
 The ledgerd image is 14.0 MiB; on the VM above an empty server answered
 ready about 170 to 290 ms after Docker started its container (37 ms as a
