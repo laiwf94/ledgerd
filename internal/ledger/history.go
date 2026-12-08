@@ -97,24 +97,42 @@ func (c *histCursor) next() (row, bool) {
 	c.off++
 	line := int(hdr >> 4)
 	if line == 15 {
-		v, k := binary.Uvarint(c.data[c.off:])
-		c.off += k
-		line += int(v)
+		line += int(c.uvarint())
 	}
-	ds, k := binary.Uvarint(c.data[c.off:])
-	c.off += k
-	c.r.seq += ds
+	c.r.seq += c.uvarint()
 	c.r.line = line
-	b := &c.r.balance
-	for j, f := range [4]*int64{&b.DebitsPosted, &b.CreditsPosted, &b.DebitsPending, &b.CreditsPending} {
-		if hdr&(1<<j) != 0 {
-			v, k := binary.Varint(c.data[c.off:])
-			c.off += k
-			*f += v
-		}
+	if hdr&1 != 0 {
+		c.r.balance.DebitsPosted += c.varint()
+	}
+	if hdr&2 != 0 {
+		c.r.balance.CreditsPosted += c.varint()
+	}
+	if hdr&4 != 0 {
+		c.r.balance.DebitsPending += c.varint()
+	}
+	if hdr&8 != 0 {
+		c.r.balance.CreditsPending += c.varint()
 	}
 	c.i++
 	return c.r, true
+}
+
+// uvarint reads an unsigned varint. Most are one byte: a sequence step
+// under 128, or a line.
+func (c *histCursor) uvarint() uint64 {
+	if b := c.data[c.off]; b < 0x80 {
+		c.off++
+		return uint64(b)
+	}
+	v, k := binary.Uvarint(c.data[c.off:])
+	c.off += k
+	return v
+}
+
+// varint reads a zig-zag varint.
+func (c *histCursor) varint() int64 {
+	u := c.uvarint()
+	return int64(u>>1) ^ -int64(u&1)
 }
 
 // from returns a cursor whose next row is row i (none when i >= len).

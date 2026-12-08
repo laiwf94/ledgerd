@@ -82,7 +82,7 @@ current formats.
   varint for each total that changed), with a mark every 32 rows holding
   the full sequence and balance. Over 200,000 commands a row takes 7.6
   bytes on 1,000 accounts and 6.6 on a hot account, down from 61.4 and
-  56.5 (`BenchmarkHistory`); a balance as of an entry takes up to 0.2 µs
+  56.5 (`BenchmarkHistory`); a balance as of an entry takes up to 0.15 µs
   longer to read. Formats on disk are unchanged.
 - The HTTP router makes one allocation per request for its response
   wrapper, request ID and principal, sets fixed headers from shared

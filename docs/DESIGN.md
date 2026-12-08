@@ -1152,13 +1152,14 @@ three 2-second runs on a 4 vCPU 2.3 GHz Xeon VM:
 | | Bytes per row, mixed | Bytes per row, hot | Balance as of, mixed / hot | 100-line statement, mixed / hot |
 |---|---|---|---|---|
 | Rows as values | 61.4 | 56.5 | 97 ns / 307 ns | 6.2 µs / 9.3 µs |
-| Encoded rows | 7.6 | 6.6 | 278 ns / 423 ns | 6.7 µs / 9.7 µs |
+| Encoded rows | 7.6 | 6.6 | 246 ns / 369 ns | 6.9 µs / 9.6 µs |
 
 History takes an eighth of the memory it did. A read as of an entry pays
-up to 0.2 µs to decode its block, and a statement costs about the same as
-before, since the entries it reads dominate. `TestHistoryBytesPerRow`
-fails if the mixed workload takes more than 12 bytes a row or the hot one
-more than 10. The write path keeps its 6 allocations per transfer, and its
+up to 0.15 µs to decode its block, and a statement costs about the same as
+before, since the entries it reads dominate. The decoder reads
+one-byte varints, the common case, without a call. `TestHistoryBytesPerRow`
+(20,000 commands) fails if the mixed workload takes more than 12 bytes a
+row or the hot one more than 10. The write path keeps its 6 allocations per transfer, and its
 heap bytes per transfer fell from about 1,900 to 1,480
 (`BenchmarkWritePath`, in memory). Committed transfers are
 immutable objects (a change publishes a new copy), so `GET /v1/transfers/{id}`

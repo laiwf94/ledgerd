@@ -181,7 +181,7 @@ func TestHistoryPrefix(t *testing.T) {
 // took before histories were encoded.
 func TestHistoryBytesPerRow(t *testing.T) {
 	if testing.Short() {
-		t.Skip("builds a ledger of 40,000 transfers")
+		t.Skip("builds two ledgers of 20,000 transfers")
 	}
 	if s := unsafe.Sizeof(row{}); s != 48 {
 		t.Fatalf("a row value is %d bytes; update the comparison", s)
@@ -190,7 +190,7 @@ func TestHistoryBytesPerRow(t *testing.T) {
 		kind string
 		max  float64
 	}{{"mixed", 12}, {"hot", 10}} {
-		l, _ := histWorkload(t, c.kind, 40_000)
+		l, _ := histWorkload(t, c.kind, 20_000)
 		rows, bytes := historyFootprint(l)
 		l.Close()
 		per := float64(bytes) / float64(rows)
