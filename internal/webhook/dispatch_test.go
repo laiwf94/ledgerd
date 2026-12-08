@@ -725,3 +725,67 @@ func TestDeliveryIsRepeatedWhenProgressIsNotLogged(t *testing.T) {
 		t.Fatalf("received %v", got)
 	}
 }
+
+func startWith(t *testing.T, o Options) *Dispatcher {
+	t.Helper()
+	l, err := ledger.Open(ledger.Options{Dir: t.TempDir(), SweepInterval: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.Ledger = l
+	d, err := Start(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close(); l.Close() })
+	return d
+}
+
+func TestStartFillsInDefaults(t *testing.T) {
+	for name, o := range map[string]Options{
+		"zero":     {},
+		"negative": {Timeout: -1, BackoffBase: -1, BackoffMax: -1, MaxAttempts: -1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := startWith(t, o).o
+			if got.Timeout != DefaultTimeout || got.BackoffBase != DefaultBackoffBase ||
+				got.BackoffMax != DefaultBackoffMax || got.MaxAttempts != DefaultMaxAttempts {
+				t.Fatalf("timeout %s, backoff %s to %s, %d attempts", got.Timeout, got.BackoffBase, got.BackoffMax, got.MaxAttempts)
+			}
+			if got.Clock == nil || got.Logger == nil || got.Metrics == nil || got.Client == nil {
+				t.Fatalf("a default was not set: %+v", got)
+			}
+			if d := time.Since(got.Clock()); d < 0 || d > time.Minute {
+				t.Fatalf("the default clock is %s off", d)
+			}
+		})
+	}
+}
+
+func TestStartKeepsExplicitOptionsAndRaisesALowCap(t *testing.T) {
+	got := startWith(t, Options{Timeout: time.Second, BackoffBase: 2 * time.Second, BackoffMax: 30 * time.Second, MaxAttempts: 3}).o
+	if got.Timeout != time.Second || got.BackoffBase != 2*time.Second || got.BackoffMax != 30*time.Second || got.MaxAttempts != 3 {
+		t.Fatalf("explicit options changed: %+v", got)
+	}
+	got = startWith(t, Options{BackoffBase: time.Minute, BackoffMax: time.Second}).o
+	if got.BackoffMax != time.Minute {
+		t.Fatalf("a cap of 1s under a base of 1m is %s, want 1m", got.BackoffMax)
+	}
+}
+
+func TestDefaultClientFollowsNoRedirects(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Redirect(w, r, "/elsewhere", http.StatusFound)
+	}))
+	defer srv.Close()
+	resp, err := startWith(t, Options{}).o.Client.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusFound || hits.Load() != 1 {
+		t.Fatalf("status %d after %d requests, want the 302 itself", resp.StatusCode, hits.Load())
+	}
+}
