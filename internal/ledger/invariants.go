@@ -64,13 +64,13 @@ type frozen struct {
 type accountImage struct {
 	bal     Balance
 	version uint64
-	rows    []row
+	hist    history
 	life    []statusChange
 	limits  []limitChange
 }
 
 func image(a *account) accountImage {
-	return accountImage{bal: a.bal, version: a.version, rows: a.rows[:len(a.rows):len(a.rows)], life: a.life, limits: a.limits}
+	return accountImage{bal: a.bal, version: a.version, hist: a.hist, life: a.life, limits: a.limits}
 }
 
 // keepAccount saves a's values before commit changes them for the first time
@@ -236,7 +236,7 @@ type acctCheck struct {
 	init     bounds // the limits the account was opened with
 	bal      Balance
 	version  uint64
-	rows     []row
+	hist     history
 	life     []statusChange
 	limits   []limitChange
 	folded   Balance
@@ -294,7 +294,7 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 				continue
 			}
 			accts = append(accts, acctCheck{id: id, cur: a.Currency, exchange: a.Exchange, normal: a.NormalBalance, init: initialBounds(&a.Account),
-				bal: im.bal, version: im.version, rows: im.rows, life: im.life, limits: im.limits})
+				bal: im.bal, version: im.version, hist: im.hist, life: im.life, limits: im.limits})
 		}
 		l.mu.RUnlock()
 		l.step("accounts")
@@ -397,11 +397,12 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 		if a.folded != a.bal {
 			bad("account %s balance %+v does not match its journal entries %+v", id, a.bal, a.folded)
 		}
-		if a.version != uint64(len(a.rows)) {
-			bad("account %s version %d but %d entries", id, a.version, len(a.rows))
+		if a.version != uint64(a.hist.len()) {
+			bad("account %s version %d but %d entries", id, a.version, a.hist.len())
 		}
 		var run, prev Balance
-		for _, r := range a.rows {
+		c := a.hist.from(0)
+		for r, ok := c.next(); ok; r, ok = c.next() {
 			if r.seq == 0 || r.seq > v.head || r.line >= len(v.entries[r.seq-1].Lines) || v.entries[r.seq-1].Lines[r.line].Account != id {
 				bad("account %s has a history row that points at the wrong entry", id)
 				break
@@ -443,8 +444,8 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 		// balance after its last entry: damage to the totals alone shows
 		// here as well as in the fold.
 		var last Balance
-		if n := len(a.rows); n > 0 {
-			last = a.rows[n-1].balance
+		if n := a.hist.len(); n > 0 {
+			last = a.hist.at(n - 1).balance
 		}
 		if err := boundsAt(a.init, a.limits, v.head).check(id, a.normal, last, a.bal); err != nil {
 			bad("account %s is past its limit: %s", id, err.Message)

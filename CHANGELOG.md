@@ -77,6 +77,13 @@ current formats.
   `TestWritePathAllocs` holds it there). One client in memory runs 84,000
   transfers/s, up from 64,000, and a batch of 8,190 runs at 5.0
   allocations and 2.3 KB per transfer, down from 6.1 and 4.0 KB.
+- Account history is stored compactly: each row is the difference from
+  the row before (a header byte, a varint sequence step and a zig-zag
+  varint for each total that changed), with a mark every 32 rows holding
+  the full sequence and balance. Over 200,000 commands a row takes 7.6
+  bytes on 1,000 accounts and 6.6 on a hot account, down from 61.4 and
+  56.5 (`BenchmarkHistory`); a balance as of an entry takes up to 0.2 µs
+  longer to read. Formats on disk are unchanged.
 - The HTTP router makes one allocation per request for its response
   wrapper, request ID and principal, sets fixed headers from shared
   values, caches each route's request counters by status code, logs with

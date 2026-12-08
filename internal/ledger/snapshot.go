@@ -1640,7 +1640,7 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 			}
 			*b = nb
 			a := st.accounts[ln.Account]
-			a.rows = append(a.rows, row{seq: e.Seq, line: j, balance: nb})
+			a.hist.push(row{seq: e.Seq, line: j, balance: nb})
 		}
 		if r.ver >= 6 {
 			if e.ExpiresAt = r.when(); r.err == nil && e.ExpiresAt.IsZero() == (e.Kind == KindExtendPending) {
@@ -1672,7 +1672,7 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 			if b := folded[id]; b != nil {
 				f = *b
 			}
-			if f != a.bal || a.version != uint64(len(a.rows)) {
+			if f != a.bal || a.version != uint64(a.hist.len()) {
 				r.fail("account %s totals or version do not match its journal entries", id)
 				break
 			}

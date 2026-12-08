@@ -11,12 +11,13 @@ import (
 )
 
 // account is an account's definition plus its running state. The history
-// slice is append-only, so readers may keep a prefix of it without a lock.
+// is append-only, so readers may keep a copy of it, which is a prefix,
+// without a lock.
 type account struct {
 	Account
 	bal     Balance
 	version uint64
-	rows    []row
+	hist    history
 	// life lists the account's status changes, oldest first; nil while it
 	// has never left open. A new change replaces the slice, so readers may
 	// keep the old one without a lock.
@@ -235,7 +236,7 @@ func (t *txn) account(id string) (*account, bool) {
 		c = new(account)
 	}
 	*c = *a
-	c.rows = nil
+	c.hist = history{}
 	t.accounts[id] = c
 	return c, true
 }
@@ -282,7 +283,7 @@ func (t *txn) commit() {
 	}
 	for _, r := range t.rows {
 		a := t.st.accounts[r.account]
-		a.rows = append(a.rows, r.row)
+		a.hist.push(r.row)
 	}
 	for _, id := range t.order {
 		tr := t.transfers[id]

@@ -254,11 +254,11 @@ func (l *Ledger) Entries(f EntryFilter, after uint64, limit int) (EntryPage, err
 	if f.Alerts != AlertsOff {
 		alerts = l.st.alerts
 	}
-	var rows []row
+	var rows history
 	var known bool
 	if f.Account != "" {
 		if a, ok := l.st.accounts[f.Account]; ok {
-			rows, known = a.rows, true
+			rows, known = a.hist, true
 		}
 	}
 	l.mu.RUnlock()
@@ -279,7 +279,7 @@ func (l *Ledger) Entries(f EntryFilter, after uint64, limit int) (EntryPage, err
 	// or the account's own rows (one per line, so an entry with two lines on
 	// the account is visited once), or the entries that raised a wanted
 	// alert, or the last two merged.
-	next := l.baseSeqs(rows, f.Account != "", after, head)
+	next := l.baseSeqs(&rows, f.Account != "", after, head)
 	af := f.alertFilter()
 	firstAlert := sort.Search(len(alerts), func(i int) bool { return alerts[i].entry > after })
 	switch f.Alerts {
@@ -343,7 +343,7 @@ type seqIter func() (uint64, bool)
 
 // baseSeqs yields every sequence after after up to head, or with byAccount
 // the distinct sequences of an account's history rows after after.
-func (l *Ledger) baseSeqs(rows []row, byAccount bool, after, head uint64) seqIter {
+func (l *Ledger) baseSeqs(rows *history, byAccount bool, after, head uint64) seqIter {
 	if !byAccount {
 		seq := after
 		return func() (uint64, bool) {
@@ -354,14 +354,14 @@ func (l *Ledger) baseSeqs(rows []row, byAccount bool, after, head uint64) seqIte
 			return seq, true
 		}
 	}
-	i := sort.Search(len(rows), func(i int) bool { return rows[i].seq > after })
+	i, _ := rows.search(after)
+	c := rows.from(i)
 	var last uint64
 	return func() (uint64, bool) {
-		for ; i < len(rows); i++ {
-			if seq := rows[i].seq; seq != last {
-				last = seq
-				i++
-				return seq, true
+		for r, ok := c.next(); ok; r, ok = c.next() {
+			if r.seq != last {
+				last = r.seq
+				return r.seq, true
 			}
 		}
 		return 0, false

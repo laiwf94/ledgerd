@@ -351,8 +351,8 @@ func TestInvariantCheckerFindsDamage(t *testing.T) {
 				}
 			}
 		}, "reversals add up"},
-		"history":  {func(st *state) { st.accounts["alice"].rows[0].line = 9 }, "history row"},
-		"running":  {func(st *state) { st.accounts["alice"].rows[0].balance.CreditsPosted = 9 }, "running balance"},
+		"history":  {func(st *state) { damageRow(st.accounts["alice"], func(r *row) { r.line = 9 }) }, "history row"},
+		"running":  {func(st *state) { damageRow(st.accounts["alice"], func(r *row) { r.balance.CreditsPosted = 9 }) }, "running balance"},
 		"currency": {func(st *state) { st.accounts["alice"].Currency = "EUR" }, "holds another currency"},
 	}
 	for name, c := range cases {

@@ -1106,10 +1106,61 @@ account lock version) without holding locks across a client round trip.
 
 ## Reading balances and statements
 
-Each account keeps its history as `(sequence, line, balance after)`, so a
-balance as of entry *n* is a binary search over that account's rows, and a
-statement is the same rows paged by `after_seq`, each with its signed posted
-and pending change and the running balance after it. Committed transfers are
+Each account keeps its history as rows of `(sequence, line, balance
+after)`, so a balance as of entry *n* is a search over that account's rows,
+and a statement is the same rows paged by `after_seq`, each with its signed
+posted and pending change and the running balance after it.
+
+### How account history is stored
+
+A row held as a value takes 48 bytes: the sequence, the line and four
+totals. Neighbouring rows of one account differ little, so the history
+(`internal/ledger/history.go`) keeps each row as its difference from the
+row before, in one byte array per account:
+
+- a header byte whose low four bits say which totals changed (a transfer
+  changes one or two of the four) and whose high four bits hold the line,
+  with 15 meaning "15 or more, the rest follows as a varint";
+- the sequence minus the previous row's, as a varint: 0 for a second line
+  of the same entry, 1 or 2 bytes for an account that is touched every few
+  hundred entries;
+- for each changed total, the new value minus the old as a zig-zag
+  varint, computed with wrapping arithmetic so any pair of `int64` values
+  round-trips.
+
+Every 32 rows a mark records where the next block's bytes begin and the
+full sequence and balance before it. A balance as of entry *n* is a binary
+search over the marks and the decoding of at most one block; a statement
+decodes forward from the block its first line is in. The array and the
+marks are only ever appended to, so a copy of an account's history taken
+under the read lock is a consistent prefix that the feed, the alert
+expander and the invariant checker read with no lock while the writer
+appends, as they did with a slice of rows (`TestHistoryPrefix` runs this
+under the race detector). The bytes are built from the journal on every
+start, from the log or a snapshot, and never written to disk, so the
+formats on disk are unchanged.
+
+`BenchmarkHistory` (`internal/ledger`) builds two ledgers of 200,000
+commands in memory: "mixed" spreads transfers and holds (a fifth, each
+later posted or voided) over 1,000 accounts with amounts from 1 to
+1,000,000 minor units, and "hot" sends every transfer from one source to
+one of 64 sinks. Bytes per row count each array's capacity and, after the
+change, the 104-byte history header of each account (a slice header of 24
+before). Reads are on the busiest account, at random places. Medians of
+three 2-second runs on a 4 vCPU 2.3 GHz Xeon VM:
+
+| | Bytes per row, mixed | Bytes per row, hot | Balance as of, mixed / hot | 100-line statement, mixed / hot |
+|---|---|---|---|---|
+| Rows as values | 61.4 | 56.5 | 97 ns / 307 ns | 6.2 µs / 9.3 µs |
+| Encoded rows | 7.6 | 6.6 | 278 ns / 423 ns | 6.7 µs / 9.7 µs |
+
+History takes an eighth of the memory it did. A read as of an entry pays
+up to 0.2 µs to decode its block, and a statement costs about the same as
+before, since the entries it reads dominate. `TestHistoryBytesPerRow`
+fails if the mixed workload takes more than 12 bytes a row or the hot one
+more than 10. The write path keeps its 6 allocations per transfer, and its
+heap bytes per transfer fell from about 1,900 to 1,480
+(`BenchmarkWritePath`, in memory). Committed transfers are
 immutable objects (a change publishes a new copy), so `GET /v1/transfers/{id}`
 hands out a pointer without copying or holding a lock while it encodes.
 

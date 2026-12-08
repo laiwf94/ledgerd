@@ -2,7 +2,6 @@ package ledger
 
 import (
 	"slices"
-	"sort"
 	"strings"
 	"time"
 )
@@ -493,7 +492,7 @@ type alertSource struct {
 type alertAccount struct {
 	cur    string
 	normal Direction
-	rows   []row
+	hist   history
 }
 
 func (src *alertSource) account(id string) alertAccount {
@@ -502,7 +501,7 @@ func (src *alertSource) account(id string) alertAccount {
 	}
 	src.l.mu.RLock()
 	acct := src.l.st.accounts[id]
-	a := alertAccount{cur: acct.Currency, normal: acct.NormalBalance, rows: acct.rows}
+	a := alertAccount{cur: acct.Currency, normal: acct.NormalBalance, hist: acct.hist}
 	src.l.mu.RUnlock()
 	src.accts[id] = a
 	return a
@@ -517,7 +516,7 @@ func (src *alertSource) expand(seq uint64, r *alertRec) BalanceAlert {
 	if r.up {
 		al.Event = AlertTriggered
 	}
-	if b, ok := rowBalance(a.rows, r.entry, int(r.line)); ok {
+	if b, ok := rowBalance(&a.hist, r.entry, int(r.line)); ok {
 		al.Balance = b.View(a.normal)
 	}
 	return al
@@ -525,10 +524,12 @@ func (src *alertSource) expand(seq uint64, r *alertRec) BalanceAlert {
 
 // rowBalance finds the balance an account's history holds after line of
 // entry seq.
-func rowBalance(rows []row, seq uint64, line int) (Balance, bool) {
-	for k := sort.Search(len(rows), func(k int) bool { return rows[k].seq >= seq }); k < len(rows) && rows[k].seq == seq; k++ {
-		if rows[k].line == line {
-			return rows[k].balance, true
+func rowBalance(h *history, seq uint64, line int) (Balance, bool) {
+	k, _ := h.search(seq - 1)
+	c := h.from(k)
+	for r, ok := c.next(); ok && r.seq == seq; r, ok = c.next() {
+		if r.line == line {
+			return r.balance, true
 		}
 	}
 	return Balance{}, false
@@ -631,7 +632,7 @@ func monitorProblems(monitors map[string]monState, alerts []alertRec, entries []
 		case int(al.line) >= len(e.Lines) || e.Lines[al.line].Account != al.def.account || a == nil:
 			bad("balance alert %d names line %d of entry %d, which is not on account %s", seq, al.line, al.entry, al.def.account)
 		default:
-			b, ok := rowBalance(a.rows, al.entry, int(al.line))
+			b, ok := rowBalance(&a.hist, al.entry, int(al.line))
 			if !ok {
 				bad("balance alert %d: account %s's history has no row for entry %d", seq, al.def.account, al.entry)
 			} else if al.def.cond.Holds(b.View(a.normal)) != al.up {

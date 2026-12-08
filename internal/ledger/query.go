@@ -1,7 +1,6 @@
 package ledger
 
 import (
-	"sort"
 	"time"
 )
 
@@ -34,12 +33,8 @@ func (l *Ledger) Account(id string, asOf uint64) (AccountState, error) {
 	if asOf > head {
 		return AccountState{}, errf(CodeInvalid, "as_of_seq %d is after the newest entry %d", asOf, head)
 	}
-	n := sort.Search(len(a.rows), func(i int) bool { return a.rows[i].seq > asOf })
+	n, b := a.hist.search(asOf)
 	st := AccountState{Account: a.Account, Version: uint64(n), AsOfSeq: asOf}
-	var b Balance
-	if n > 0 {
-		b = a.rows[n-1].balance
-	}
 	st.Balance = b.View(a.NormalBalance)
 	st.setStatus(statusAt(a.life, asOf))
 	st.Limits = limitsView(&a.Account, a.limits, asOf)
@@ -70,10 +65,12 @@ func (l *Ledger) Statement(id string, afterSeq uint64, limit int) (lines []State
 	if !ok {
 		return nil, 0, errf(CodeNotFound, "account %s does not exist", id)
 	}
-	start := sort.Search(len(a.rows), func(i int) bool { return a.rows[i].seq > afterSeq })
-	end := min(start+limit, len(a.rows))
+	start, _ := a.hist.search(afterSeq)
+	end := min(start+limit, a.hist.len())
 	lines = make([]StatementLine, 0, end-start)
-	for _, r := range a.rows[start:end] {
+	c := a.hist.from(start)
+	for range end - start {
+		r, _ := c.next()
 		e := &l.st.entries[r.seq-1]
 		ln := e.Lines[r.line]
 		sign := int64(1)
@@ -84,8 +81,8 @@ func (l *Ledger) Statement(id string, afterSeq uint64, limit int) (lines []State
 			Direction: ln.Direction, PostedChange: sign * ln.Posted, PendingChange: sign * ln.Pending,
 			Balance: r.balance.View(a.NormalBalance)})
 	}
-	if end < len(a.rows) {
-		next = a.rows[end-1].seq
+	if end < a.hist.len() {
+		next = c.r.seq
 	}
 	return lines, next, nil
 }
@@ -102,7 +99,8 @@ func (l *Ledger) Movements(id string, from, to time.Time) (Account, []Movement, 
 		return Account{}, nil, 0, errf(CodeNotFound, "account %s does not exist", id)
 	}
 	var out []Movement
-	for _, r := range a.rows {
+	c := a.hist.from(0)
+	for r, ok := c.next(); ok; r, ok = c.next() {
 		e := &l.st.entries[r.seq-1]
 		ln := e.Lines[r.line]
 		if ln.Posted == 0 || e.Time.Before(from) || !e.Time.Before(to) {
