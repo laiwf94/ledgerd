@@ -113,7 +113,7 @@ func TestLineLongerThanAnyRecordIsCorrupt(t *testing.T) {
 	l.Append([]byte("one"))
 	l.Close()
 	path := activePath(t, dir)
-	good, _ := os.ReadFile(path)
+	good, _ := readSeg(path)
 	if err := os.WriteFile(path, append(append([]byte{}, good...), over...), 0o600); err != nil {
 		t.Fatal(err)
 	}

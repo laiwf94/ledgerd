@@ -100,11 +100,33 @@ func logBytes(t testing.TB, dir string) []byte {
 	if len(paths) != 1 {
 		t.Fatalf("the log has %d segments, want 1", len(paths))
 	}
-	data, err := os.ReadFile(paths[0])
+	return segmentData(t, paths[0])
+}
+
+// segmentData returns a segment's contents as the log reads them: without
+// the zero bytes reserved for writes to come at the end of the newest one.
+func segmentData(t testing.TB, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return data
+	return bytes.TrimRight(data, "\x00")
+}
+
+// writeAtEnd writes b where the data of a segment ends, inside the space
+// reserved past it if there is any, as a write the log made would land.
+func writeAtEnd(t testing.TB, path string, b []byte) {
+	t.Helper()
+	end := len(segmentData(t, path))
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteAt(b, int64(end)); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func snapshotFiles(t testing.TB, dir string) []uint64 {
@@ -301,7 +323,7 @@ func TestSnapshotSkipsTheReplayedPrefix(t *testing.T) {
 		return crashed, func(rechain bool) string {
 			dir := copyDir(t, crashed, true)
 			path := activeSegment(t, dir)
-			data, _ := os.ReadFile(path)
+			data := segmentData(t, path)
 			i := bytes.Index(data, []byte(`"create_transfer"`))
 			start := bytes.LastIndexByte(data[:i], '\n') + 1
 			end := start + bytes.IndexByte(data[start:], '\n') + 1

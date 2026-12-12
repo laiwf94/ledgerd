@@ -18,7 +18,7 @@ func dirState(t *testing.T, dir string) string {
 	}
 	var b strings.Builder
 	for _, e := range entries {
-		data, _ := os.ReadFile(filepath.Join(dir, e.Name()))
+		data, _ := readSeg(filepath.Join(dir, e.Name()))
 		fmt.Fprintf(&b, "%s=%q\n", e.Name(), data)
 	}
 	return b.String()
@@ -83,7 +83,7 @@ func TestInspectFindsWhatOpenRefuses(t *testing.T) {
 		"missing newest":  func(dir string) { os.Remove(filepath.Join(dir, segName(7))) },
 		"flipped manifest": func(dir string) {
 			p := filepath.Join(dir, manifestName)
-			b, _ := os.ReadFile(p)
+			b, _ := readSeg(p)
 			b[len(manifestMagic)+1] ^= 1
 			os.WriteFile(p, b, 0o600)
 		},
@@ -98,7 +98,7 @@ func TestInspectFindsWhatOpenRefuses(t *testing.T) {
 		"segments without a manifest": func(dir string) { os.Remove(filepath.Join(dir, manifestName)) },
 		"flipped byte in a sealed segment": func(dir string) {
 			p := filepath.Join(dir, segName(4))
-			b, _ := os.ReadFile(p)
+			b, _ := readSeg(p)
 			b[12] ^= 1
 			os.WriteFile(p, b, 0o600)
 		},
@@ -109,7 +109,7 @@ func TestInspectFindsWhatOpenRefuses(t *testing.T) {
 		},
 		"sealed segment cut short": func(dir string) {
 			p := filepath.Join(dir, segName(1))
-			b, _ := os.ReadFile(p)
+			b, _ := readSeg(p)
 			os.WriteFile(p, b[:len(b)-3], 0o600)
 		},
 	}
@@ -133,7 +133,7 @@ func TestInspectFindsWhatOpenRefuses(t *testing.T) {
 func TestInspectKeepsCheckingAfterDamage(t *testing.T) {
 	dir := threeSegments(t)
 	p := filepath.Join(dir, segName(1))
-	b, _ := os.ReadFile(p)
+	b, _ := readSeg(p)
 	b[12] ^= 1
 	os.WriteFile(p, b, 0o600)
 	rep, got := inspect(t, dir, "")

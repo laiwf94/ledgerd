@@ -45,11 +45,24 @@ type FSFile interface {
 	io.Seeker
 	Stat() (fs.FileInfo, error)
 	Truncate(size int64) error
+	// Sync makes the file's data and size durable. Timestamps need not be.
 	Sync() error
 	Close() error
 }
 
-// OSFS is the operating system's file system.
+// Allocator is implemented by files that can reserve space ahead of
+// writes. Allocate makes the file at least size bytes long, the new bytes
+// reading as zero, and never shrinks it. Writing into reserved space does
+// not change the file's size, so a sync after it only has data to flush.
+// An error leaves the file as long as it was or longer, still with zeros
+// past the old end.
+type Allocator interface {
+	Allocate(size int64) error
+}
+
+// OSFS is the operating system's file system. On Linux its files sync with
+// fdatasync and preallocate with fallocate; on macOS they sync with
+// F_FULLFSYNC and do not preallocate.
 type OSFS struct{}
 
 func (OSFS) OpenFile(name string, flag int, perm fs.FileMode) (FSFile, error) {
@@ -57,8 +70,14 @@ func (OSFS) OpenFile(name string, flag int, perm fs.FileMode) (FSFile, error) {
 	if err != nil {
 		return nil, err // not a typed nil
 	}
-	return f, nil
+	return osFile{f}, nil
 }
+
+// osFile is an OSFS file.
+type osFile struct{ *os.File }
+
+func (f osFile) Sync() error               { return syncData(f.File) }
+func (f osFile) Allocate(size int64) error { return allocate(f.File, size) }
 
 func (OSFS) Stat(name string) (fs.FileInfo, error)      { return os.Stat(name) }
 func (OSFS) ReadDir(name string) ([]fs.DirEntry, error) { return os.ReadDir(name) }

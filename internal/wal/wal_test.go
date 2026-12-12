@@ -24,6 +24,13 @@ func collect(t *testing.T, dir string, opts Options) []string {
 	return got
 }
 
+// readSeg reads a file of the log as the log sees it: without the zero
+// bytes that preallocation reserves at the end of the newest segment.
+func readSeg(path string) ([]byte, error) {
+	b, err := os.ReadFile(path)
+	return bytes.TrimRight(b, "\x00"), err
+}
+
 func activePath(t *testing.T, dir string) string {
 	t.Helper()
 	paths, err := SegmentPaths(dir)
@@ -90,14 +97,14 @@ func TestTornTailIsDropped(t *testing.T) {
 	l.Append([]byte("one"), []byte("two"))
 	l.Close()
 	path := activePath(t, dir)
-	good, _ := os.ReadFile(path)
+	good, _ := readSeg(path)
 	torn := []string{"0", "deadbeef {\"x\"", "00000000 bad\n", "#seal 1 2", "#seal 1 2 34 00000000 00000000\n"}
 	for _, tail := range torn {
 		os.WriteFile(path, append(append([]byte{}, good...), tail...), 0o600)
 		if got := collect(t, dir, Options{}); len(got) != 2 {
 			t.Fatalf("tail %q: replayed %q", tail, got)
 		}
-		if b, _ := os.ReadFile(path); !bytes.Equal(b, good) {
+		if b, _ := readSeg(path); !bytes.Equal(b, good) {
 			t.Fatalf("tail %q was not truncated", tail)
 		}
 	}
@@ -109,7 +116,7 @@ func TestCorruptionInTheMiddleIsFatal(t *testing.T) {
 	l.Append([]byte("one"), []byte("two"), []byte("three"))
 	l.Close()
 	path := activePath(t, dir)
-	good, _ := os.ReadFile(path)
+	good, _ := readSeg(path)
 	cases := map[string]func([]byte) []byte{
 		"flipped payload byte": func(b []byte) []byte { b[10] ^= 1; return b },
 		"bad checksum hex":     func(b []byte) []byte { b[0] = 'z'; return b },
@@ -243,7 +250,7 @@ func TestSegmentsRollAndReplay(t *testing.T) {
 		if filepath.Base(p) != segName(wantFirst[i]) {
 			t.Fatalf("segment %d is %s", i, filepath.Base(p))
 		}
-		data, _ := os.ReadFile(p)
+		data, _ := readSeg(p)
 		total += int64(len(data))
 		// Every segment but the newest is sealed and checks out on its own.
 		c := chain{}
@@ -275,7 +282,7 @@ func TestDamagedSealedSegmentIsFatal(t *testing.T) {
 	l.Close()
 	paths, _ := SegmentPaths(dir)
 	sealed := paths[0]
-	good, _ := os.ReadFile(sealed)
+	good, _ := readSeg(sealed)
 	try := func(what string, data []byte) {
 		t.Helper()
 		os.WriteFile(sealed, data, 0o600)
@@ -317,13 +324,13 @@ func TestManifestAndSegmentSetDamage(t *testing.T) {
 		"missing newest":  func(dir string) { os.Remove(filepath.Join(dir, segName(7))) },
 		"flipped manifest": func(dir string) {
 			p := filepath.Join(dir, manifestName)
-			b, _ := os.ReadFile(p)
+			b, _ := readSeg(p)
 			b[len(manifestMagic)+1] ^= 1
 			os.WriteFile(p, b, 0o600)
 		},
 		"truncated manifest": func(dir string) {
 			p := filepath.Join(dir, manifestName)
-			b, _ := os.ReadFile(p)
+			b, _ := readSeg(p)
 			os.WriteFile(p, b[:len(b)-3], 0o600)
 		},
 		"gap in the manifest": func(dir string) { writeManifest(OSFS{}, dir, []uint64{1, 7}, nil) },
@@ -392,7 +399,7 @@ func TestInterruptedRollAndDrop(t *testing.T) {
 	os.Remove(filepath.Join(crash, segName(4)))
 	writeManifest(OSFS{}, crash, []uint64{1}, nil)
 	seg1 := filepath.Join(crash, segName(1))
-	b, _ := os.ReadFile(seg1)
+	b, _ := readSeg(seg1)
 	os.WriteFile(seg1, b[:len(b)-5], 0o600)
 	if got := collect(t, crash, Options{}); len(got) != 3 {
 		t.Fatalf("after a torn seal: %q", got)
@@ -434,7 +441,7 @@ func copyLog(t *testing.T, src, dst string) {
 		if e.Name() == lockName {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(src, e.Name()))
+		b, err := readSeg(filepath.Join(src, e.Name()))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -546,7 +553,7 @@ func TestLegacyLogIsAdopted(t *testing.T) {
 	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
 		t.Fatal("the legacy file is still there")
 	}
-	if b, _ := os.ReadFile(filepath.Join(dir, segName(1))); !bytes.Equal(b, data) {
+	if b, _ := readSeg(filepath.Join(dir, segName(1))); !bytes.Equal(b, data) {
 		t.Fatal("the adopted segment differs from the legacy log")
 	}
 

@@ -33,6 +33,9 @@
 // old file or the new one, never to nothing. Hard links share one file.
 // Locks live in memory and do not survive a cut.
 //
+// Files implement wal.Allocator, so a log on this file system preallocates
+// its newest segment and a cut can leave it ending in reserved zeros.
+//
 // The random choices come from the seed given to New, so a run with the
 // same seed and the same sequence of calls loses the same things.
 package faultfs
@@ -792,6 +795,28 @@ func (h *file) Truncate(size int64) error {
 	}
 	if err := h.fs.step(); err != nil {
 		return &fs.PathError{Op: "truncate", Path: h.name, Err: err}
+	}
+	h.n.truncate(size)
+	return nil
+}
+
+// Allocate implements wal.Allocator: a file shorter than size grows to it
+// with zero bytes, as fallocate does. Like a truncation the growth is
+// pending until the next sync, so a cut may or may not keep it.
+func (h *file) Allocate(size int64) error {
+	h.fs.mu.Lock()
+	defer h.fs.mu.Unlock()
+	if err := h.check("allocate"); err != nil {
+		return err
+	}
+	if !h.writable() || size < 0 {
+		return &fs.PathError{Op: "allocate", Path: h.name, Err: fs.ErrInvalid}
+	}
+	if size <= int64(len(h.n.data)) {
+		return nil
+	}
+	if err := h.fs.step(); err != nil {
+		return &fs.PathError{Op: "allocate", Path: h.name, Err: err}
 	}
 	h.n.truncate(size)
 	return nil

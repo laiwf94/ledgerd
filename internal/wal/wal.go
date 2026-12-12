@@ -19,6 +19,14 @@
 // disk flush. A record is durable once Append returns. A batch never spans
 // two segments.
 //
+// On Linux the newest segment is preallocated a few megabytes at a time
+// ahead of the write position (Options.Preallocate), and files are synced
+// with fdatasync: an append then changes neither the file's size nor its
+// block map, so the sync flushes data and nothing else. The reserved space
+// reads as zero bytes, which no record or seal ends with, so it is never
+// mistaken for part of the log; a seal cuts it off. On macOS files are
+// synced with F_FULLFSYNC and not preallocated.
+//
 // A crash can leave a torn final line in the newest segment. Open drops it,
 // because the batch it belonged to was never acknowledged. A bad record
 // anywhere else, a missing segment, or a seal that disagrees with its
@@ -82,6 +90,13 @@ type Options struct {
 	// Hashes, when set, is called during Open with the hash of each intact
 	// record's line, just before apply sees the record.
 	Hashes func(index uint64, h Hash)
+	// Preallocate is how many bytes past the write position the newest
+	// segment is reserved, in steps, so that an append writes into space
+	// the file already has and its sync has no size or block allocation to
+	// make durable. A reservation never goes past SegmentBytes. Default
+	// DefaultPreallocate; negative turns it off. It only has an effect on
+	// files that implement Allocator, which on OSFS means Linux.
+	Preallocate int64
 }
 
 type segment struct {
@@ -98,10 +113,13 @@ type Log struct {
 	lockf  io.Closer
 	segs   []segment // oldest first; the last takes appends
 	f      File      // the last segment
+	raw    FSFile    // the last segment, unwrapped
+	resv   int64     // bytes of the last segment reserved by Allocate
 	crc    uint32    // crc32c of the last segment's bytes
 	head   Hash      // hash of the newest record's line, which the next record links to
 	size   int64     // bytes in all segments
 	syncs  uint64
+	allocs uint64
 	broken error
 	buf    []byte // Append's framing buffer, kept between calls
 }
@@ -119,6 +137,9 @@ func Open(dir string, opts Options, apply func(index uint64, payload []byte) err
 	}
 	if opts.FS == nil {
 		opts.FS = OSFS{}
+	}
+	if opts.Preallocate == 0 {
+		opts.Preallocate = DefaultPreallocate
 	}
 	if err := MkdirAll(opts.FS, dir); err != nil {
 		return nil, err
@@ -189,7 +210,17 @@ func (l *Log) open(apply func(uint64, []byte) error) error {
 		if err != nil {
 			return err
 		}
-		s, err := scanSegment(f, first, &c, rec)
+		var r io.Reader = f
+		if last {
+			// The newest segment may end in space reserved by preallocation.
+			end, err := dataEnd(f)
+			if err != nil {
+				f.Close()
+				return err
+			}
+			r = io.LimitReader(f, end)
+		}
+		s, err := scanSegment(r, first, &c, rec)
 		if err == nil && !last && !s.sealed {
 			err = fmt.Errorf("%w: segment %s is not sealed but is not the newest", ErrCorrupt, segName(first))
 		}
@@ -214,7 +245,7 @@ func (l *Log) open(apply func(uint64, []byte) error) error {
 			f.Close()
 			return err
 		}
-		l.f, l.crc = l.wrap(f), s.crc
+		l.f, l.raw, l.resv, l.crc = l.wrap(f), f, s.end, s.crc
 		if s.sealed {
 			// A crash between sealing this segment and listing the next one.
 			if err := l.startSegment(next); err != nil {
@@ -233,7 +264,8 @@ func (l *Log) open(apply func(uint64, []byte) error) error {
 	return nil
 }
 
-// truncateTo cuts a torn tail off f and leaves it positioned for appends.
+// truncateTo cuts a torn tail and any reserved space off f and leaves it
+// positioned for appends.
 func truncateTo(f FSFile, end int64) error {
 	st, err := f.Stat()
 	if err != nil {
@@ -421,7 +453,16 @@ func ReadFS(fsys FS, dir string, apply func(index uint64, payload []byte) error)
 		if err != nil {
 			return 0, fmt.Errorf("%w: segment %s: %v", ErrCorrupt, segName(first), err)
 		}
-		s, err := scanSegment(f, first, &c, plain(apply))
+		var r io.Reader = f
+		if i == len(firsts)-1 {
+			end, err := dataEnd(f)
+			if err != nil {
+				f.Close()
+				return 0, err
+			}
+			r = io.LimitReader(f, end)
+		}
+		s, err := scanSegment(r, first, &c, plain(apply))
 		f.Close()
 		if err == nil && i < len(firsts)-1 && !s.sealed {
 			err = fmt.Errorf("%w: segment is not sealed but is not the newest", ErrCorrupt)
@@ -545,6 +586,7 @@ func (l *Log) Append(payloads ...[]byte) error {
 		}
 		active = &l.segs[len(l.segs)-1]
 	}
+	l.reserve(active.size + int64(len(buf)))
 	if _, err := l.f.Write(buf); err != nil {
 		l.broken = fmt.Errorf("write: %w", err)
 		return fmt.Errorf("%w: %v", ErrBroken, l.broken)
@@ -562,6 +604,29 @@ func (l *Log) Append(payloads ...[]byte) error {
 	return nil
 }
 
+// reserve makes sure the newest segment has space for its first need bytes,
+// reserving Options.Preallocate more at a time, up to SegmentBytes. It is
+// only an optimisation: if the file cannot preallocate, writes grow it as
+// they always would, and reserve does not try again until the write
+// position passes what it asked for.
+func (l *Log) reserve(need int64) {
+	if l.opts.Preallocate < 0 || need <= l.resv {
+		return
+	}
+	a, ok := l.raw.(Allocator)
+	if !ok {
+		return
+	}
+	target := need + l.opts.Preallocate
+	if target > l.opts.SegmentBytes {
+		target = max(need, l.opts.SegmentBytes)
+	}
+	if err := a.Allocate(target); err == nil {
+		l.allocs++
+	}
+	l.resv = target
+}
+
 // roll seals the newest segment and starts the next one. The order makes
 // every crash point recoverable: a sealed newest segment means the next one
 // was never listed, and Open finishes the roll; an unlisted newer file is
@@ -571,6 +636,14 @@ func (l *Log) roll() error {
 	seal := encodeFooter(footer{first: active.first, count: active.count, bytes: active.size, crc: l.crc})
 	if _, err := l.f.Write(seal); err != nil {
 		return err
+	}
+	end := active.size + int64(len(seal))
+	if l.resv > end {
+		// A sealed segment ends at its seal: drop the reserved space. The
+		// sync below makes the new size durable with the seal.
+		if err := l.raw.Truncate(end); err != nil {
+			return err
+		}
 	}
 	if err := l.f.Sync(); err != nil {
 		return err
@@ -586,12 +659,12 @@ func (l *Log) startSegment(first uint64) error {
 	if err := l.f.Close(); err != nil {
 		return err
 	}
-	l.f = nil
+	l.f, l.raw = nil, nil
 	osf, err := l.fs.OpenFile(filepath.Join(l.dir, segName(first)), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
-	l.f, l.crc = l.wrap(osf), 0
+	l.f, l.raw, l.resv, l.crc = l.wrap(osf), osf, 0, 0
 	if err := l.f.Sync(); err != nil {
 		return err
 	}
@@ -667,6 +740,14 @@ func (l *Log) Syncs() uint64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.syncs
+}
+
+// Allocations returns the number of times space was reserved ahead of
+// appends. It stays zero where files cannot preallocate.
+func (l *Log) Allocations() uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.allocs
 }
 
 // Segments returns the number of segments, sealed and active.

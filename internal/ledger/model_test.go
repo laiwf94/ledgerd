@@ -9,7 +9,6 @@ import (
 	"math"
 	"math/big"
 	"math/rand"
-	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -1832,12 +1831,7 @@ func runModel(t *testing.T, cfg modelRun) error {
 			copyLog(t, path, crashDir)
 			if r.Intn(2) == 0 {
 				torn := wal.Encode(nil, []byte(`{"t":"cmd","cmd":{"void":{"transfer_id":"x"}}}`))
-				f, err := os.OpenFile(activeSegment(t, crashDir), os.O_WRONLY|os.O_APPEND, 0)
-				if err != nil {
-					t.Fatal(err)
-				}
-				f.Write(torn[:1+r.Intn(len(torn)-1)])
-				f.Close()
+				writeAtEnd(t, activeSegment(t, crashDir), torn[:1+r.Intn(len(torn)-1)])
 			}
 			release()
 			l.Close()

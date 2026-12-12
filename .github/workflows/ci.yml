@@ -33,5 +33,23 @@ jobs:
           go test ./internal/api -run=^$ -fuzz=FuzzCreateTransfer -fuzztime=20s
           go test ./internal/api -run=^$ -fuzz=FuzzListQuery -fuzztime=20s
           go test ./internal/export -run=^$ -fuzz=FuzzVerify -fuzztime=20s
+      - name: Flush cost (fdatasync, preallocated segments)
+        run: go test ./internal/wal -run=^$ -bench=BenchmarkFlush -benchtime=2000x -count=3
       - name: Vulnerabilities
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+
+  # The log syncs differently on macOS (F_FULLFSYNC, no preallocation), so
+  # its tests also run there, and the flush cost is measured on both.
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Vet
+        run: go vet ./...
+      - name: Test the log
+        run: go test -race ./internal/wal/...
+      - name: Flush cost (F_FULLFSYNC)
+        run: go test ./internal/wal -run=^$ -bench=BenchmarkFlush -benchtime=300x -count=3

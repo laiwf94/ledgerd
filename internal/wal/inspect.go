@@ -3,6 +3,7 @@ package wal
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 )
@@ -17,6 +18,10 @@ type SegmentReport struct {
 	// Torn is the number of bytes after the last intact record (or seal):
 	// a write that never completed, which Open cuts off.
 	Torn int64 `json:"torn,omitempty"`
+	// Reserved is the number of zero bytes preallocated past the data of
+	// the newest segment for the writes to come. They are not part of the
+	// log and are neither damage nor a torn write.
+	Reserved int64 `json:"reserved,omitempty"`
 	// Problem describes damage that Open refuses; empty when the segment
 	// reads back as Open expects.
 	Problem string `json:"problem,omitempty"`
@@ -257,7 +262,18 @@ func inspectSegment(dir string, first uint64, last bool, next *uint64, c *chain,
 		c.known = false                                         // the first link after a gap cannot be checked
 		apply = func(uint64, []byte, Hash) error { return nil } // the gap is already reported
 	}
-	scan, err := scanSegment(f, first, c, apply)
+	var r io.Reader = f
+	end := s.Bytes
+	if last {
+		if end, err = dataEnd(f); err != nil {
+			problem("%v", err)
+			*next = 0
+			c.known = false
+			return s
+		}
+		r = io.LimitReader(f, end)
+	}
+	scan, err := scanSegment(r, first, c, apply)
 	s.Records, s.Sealed = scan.count, scan.sealed
 	switch {
 	case err != nil:
@@ -267,7 +283,8 @@ func inspectSegment(dir string, first uint64, last bool, next *uint64, c *chain,
 	case !last && s.Bytes != scan.end:
 		problem("does not end at its seal")
 	case last:
-		s.Torn = s.Bytes - scan.end
+		s.Torn = end - scan.end
+		s.Reserved = s.Bytes - end
 	}
 	*next = first + scan.count
 	return s

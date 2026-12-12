@@ -92,7 +92,9 @@ changing any record, even with a recomputed checksum, breaks the next
 record's link and stops startup, and every snapshot stores the hash of its
 own log record. The log is split into fixed-size segments; a full one is
 sealed with a checksummed footer, and segments that only hold records
-already in a kept snapshot are deleted. Concurrent transfers share one fsync (group commit), a torn
+already in a kept snapshot are deleted. On Linux the segment taking appends is
+preallocated and synced with fdatasync, so a flush writes data only (44 µs
+instead of 77 µs on an ext4 VM); macOS keeps F_FULLFSYNC. Concurrent transfers share one fsync (group commit), a torn
 tail is dropped on recovery, and the tests cut the log at every byte to
 prove it. If the disk returns an error the service stops taking writes
 rather than guess. Periodic checksummed snapshots let a restart load the

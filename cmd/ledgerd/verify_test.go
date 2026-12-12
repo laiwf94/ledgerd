@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -61,16 +62,25 @@ func TestVerifyCommand(t *testing.T) {
 		t.Fatalf("text report without the chain head: %d\n%s", code, out)
 	}
 
+	// On Linux the newest segment ends in space reserved for the next
+	// writes, which is neither damage nor a torn write.
+	if code, out, _ = runVerify(t, nil, dir); runtime.GOOS == "linux" && !strings.Contains(out, "reserved)  ok\n") {
+		t.Fatalf("no reserved space shown: %d\n%s", code, out)
+	}
+
+	// A torn write lands where the data ends, inside the reserved space.
 	seg := filepath.Join(dir, "wal", "00000000000000000001.seg")
-	f, _ := os.OpenFile(seg, os.O_APPEND|os.O_WRONLY, 0)
-	f.WriteString("0bad")
+	data, _ := os.ReadFile(seg)
+	end := len(bytes.TrimRight(data, "\x00"))
+	f, _ := os.OpenFile(seg, os.O_WRONLY, 0)
+	f.WriteAt([]byte("0bad"), int64(end))
 	f.Close()
 	if code, out, _ = runVerify(t, nil, dir); code != exitRepairable || !strings.Contains(out, "repairable: segment") ||
 		!strings.Contains(out, "torn tail of 4 bytes") {
 		t.Fatalf("repairable: %d\n%s", code, out)
 	}
 
-	data, _ := os.ReadFile(seg)
+	data, _ = os.ReadFile(seg)
 	data[12] ^= 1
 	os.WriteFile(seg, data, 0o600)
 	if code, out, _ = runVerify(t, nil, dir); code != exitDamaged || !strings.Contains(out, "DAMAGED") || !strings.Contains(out, "result: damaged") {

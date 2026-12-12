@@ -37,7 +37,7 @@ func carefulEdit(t *testing.T, dir string, index uint64) {
 	}
 	for _, p := range paths {
 		first, _ := parseSegName(filepath.Base(p))
-		data, _ := os.ReadFile(p)
+		data, _ := readSeg(p)
 		lines := segLines(data)
 		recs := uint64(len(lines))
 		sealed := len(lines) > 0 && bytes.HasPrefix(lines[len(lines)-1], []byte(sealPrefix))
@@ -139,7 +139,7 @@ func TestChainBreakOnTheLastLineIsNotATornWrite(t *testing.T) {
 	head := l.Head()
 	l.Close()
 	path := activePath(t, dir)
-	good, _ := os.ReadFile(path)
+	good, _ := readSeg(path)
 	cases := map[string][]byte{
 		"wrong link":            EncodeChained(nil, LineHash([]byte("elsewhere\n")), []byte("x")),
 		"zero link":             EncodeChained(nil, Hash{}, []byte("x")),
@@ -199,7 +199,7 @@ func TestChainContinuesALogWrittenBeforeIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	l.Close()
-	data, _ := os.ReadFile(activePath(t, dir))
+	data, _ := readSeg(activePath(t, dir))
 	lines := segLines(data)
 	if _, prev, chained, _ := decode(lines[3][:len(lines[3])-1]); !chained || prev != LineHash(lines[2]) {
 		t.Fatal("the first chained record does not link to the last unchained one")
@@ -244,8 +244,8 @@ func TestChainAcrossSegmentsAndDrops(t *testing.T) {
 	fill(t, l, 0, 12)
 	paths, _ := SegmentPaths(dir)
 	for i := 1; i < len(paths); i++ {
-		prevSeg, _ := os.ReadFile(paths[i-1])
-		seg, _ := os.ReadFile(paths[i])
+		prevSeg, _ := readSeg(paths[i-1])
+		seg, _ := readSeg(paths[i])
 		pl := segLines(prevSeg)
 		cur := segLines(seg)
 		if _, prev, _, _ := decode(cur[0][:len(cur[0])-1]); prev != LineHash(pl[len(pl)-2]) {
@@ -321,7 +321,7 @@ func TestChainDetectsRecordsDeletedDuplicatedSwappedOrInserted(t *testing.T) {
 	fill(t, l, 0, n)
 	head := l.Head()
 	l.Close()
-	good, _ := os.ReadFile(activePath(t, dir))
+	good, _ := readSeg(activePath(t, dir))
 	lines := segLines(good)
 	if len(lines) != n {
 		t.Fatalf("%d lines", len(lines))

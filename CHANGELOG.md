@@ -12,6 +12,19 @@ current formats.
 
 #### Added
 
+- Preallocated log segments and `fdatasync` on Linux. The newest segment
+  is reserved 4 MiB at a time ahead of the write position with
+  `fallocate` (`wal.Options.Preallocate`, never past the segment size),
+  and log, manifest and snapshot files sync with `fdatasync`, so an append
+  flushes data only. One durable 200-byte append costs 44 µs instead of
+  77 µs, and one client commits 14,200 transfers/s on disk instead of
+  9,400 (ext4, 4 vCPU VM). macOS keeps `F_FULLFSYNC` and does not
+  preallocate. Zeros at the end of the newest segment are reserved space,
+  never log data; a seal cuts them off, and `ledgerd verify` shows them as
+  `+N reserved` (`reserved` in JSON). `BenchmarkFlush` measures the four
+  combinations, and CI prints it on Linux and macOS, where the log's tests
+  now also run.
+
 - `cmd/ledgerbench`, an HTTP load generator. Arrivals are offered on a
   fixed timetable (`-rate`, evenly or `-arrival poisson`) and each latency
   runs from the arrival's due time, so stalls are charged to every request

@@ -396,6 +396,60 @@ and retried after the next snapshot or start; it costs disk space only.
 `ledgerd_log_segments` and `ledgerd_log_segments_dropped_total` report the
 segment count and drops.
 
+### Preallocation and the flush
+
+An append that grows a file leaves the file system two things to make
+durable besides the data: the new size and, at block boundaries, the
+blocks it just allocated. On ext4 and XFS that is a journal commit on
+every flush. So on Linux the newest segment is reserved ahead of the
+write position with `fallocate`, 4 MiB at a time and never past the
+segment size (`wal.Options.Preallocate`), and segments, manifests and
+snapshots are synced with `fdatasync` instead of `fsync`. Writing into
+reserved space changes neither size nor block map, so the sync has only
+data to flush; `fdatasync` also skips the timestamps that `fsync` would
+journal. `fdatasync` still makes a size change durable, so a seal, which
+truncates the reserved space away, is safe with it too.
+
+The reserved space reads as zero bytes, and every record and seal ends
+with a newline, so zeros at the end of the newest segment are never part
+of the log. Open and `verify` read the newest segment only up to its last
+non-zero byte and then apply the usual rules: a damaged final line is a
+torn write, anything else is damage. A torn write inside the reserved
+space therefore reads exactly as it did at the end of a growing file.
+Open cuts the reserved space off with the torn tail and reserves again on
+the next append. Sealing writes the footer, truncates the segment to end
+at it, and syncs; a crash between the footer and the truncation leaves a
+sealed newest segment that ends in zeros, which Open treats as the
+interrupted roll it is. Zeros after the seal of any older segment are
+damage. `verify` shows the reserved bytes beside the newest segment
+(`+4194304 reserved`) and `reserved` in JSON. The power-loss file system
+implements preallocation too, so every cut test also cuts with growth
+that may or may not have reached the disk. If `fallocate` fails (a file
+system without it), the log grows as before and tries again only after
+the next 4 MiB.
+
+On macOS Go's `Sync` is `fcntl(F_FULLFSYNC)`, the only call that makes
+the drive flush its own cache; plain `fsync` there is not durable across a
+power cut. It is kept, and segments are not preallocated. CI runs the
+log's tests on macOS as well and prints the flush cost on both platforms
+(`BenchmarkFlush`).
+
+The cost of one durable append of a 200-byte record (`BenchmarkFlush`,
+5,000 appends, medians of 3, ext4 on a 4 vCPU 2.3 GHz Xeon VM):
+
+| | segment grows | preallocated |
+|---|--:|--:|
+| `fsync` | 77 µs | 51 µs |
+| `fdatasync` | 84 µs | 44 µs |
+
+Preallocation is most of the gain; `fdatasync` helps only once the size no
+longer changes. Through the ledger (`BenchmarkWritePath`, on disk, medians
+of 3), one client goes from 9,400 to 14,200 transfers/s and 64 clients
+from 111,000 to 129,000. On an Apple M4 Max `F_FULLFSYNC` takes about
+4 ms, as in [One writer, shared fsyncs](#one-writer-shared-fsyncs), so
+there the flush is fifty to a hundred times dearer and group commit
+matters even more.
+
 A data directory from an earlier version holds the log as one file,
 `ledger.wal`. On first start it is adopted as segment 1: hard-linked into
 `wal/`, the manifest written, then the old name removed. A crash at any

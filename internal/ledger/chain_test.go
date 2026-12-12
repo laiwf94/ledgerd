@@ -32,7 +32,7 @@ func TestTamperedLogIsRefusedAtStartup(t *testing.T) {
 	}
 
 	path := activeSegment(t, e.dir)
-	data, _ := os.ReadFile(path)
+	data := segmentData(t, path)
 	lines := bytes.SplitAfter(data, []byte("\n"))
 	lines = lines[:len(lines)-1] // the empty string after the last newline
 	for k := range lines {
@@ -91,7 +91,7 @@ func TestRecordsDeletedCopiedOrSwappedAreRefusedAtStartup(t *testing.T) {
 	}
 	e.l.Close()
 	path := activeSegment(t, e.dir)
-	data, _ := os.ReadFile(path)
+	data := segmentData(t, path)
 	lines := bytes.SplitAfter(data, []byte("\n"))
 	lines = lines[:len(lines)-1]
 	n := len(lines)

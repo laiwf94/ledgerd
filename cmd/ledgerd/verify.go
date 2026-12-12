@@ -104,7 +104,11 @@ func printReport(w io.Writer, r *ledger.VerifyReport) {
 			case s.Torn > 0:
 				verdict = fmt.Sprintf("ok, torn tail of %d bytes", s.Torn)
 			}
-			fmt.Fprintf(w, "  %s  %s  %d records  %d bytes  %s\n", s.Name, state, s.Records, s.Bytes, verdict)
+			size := fmt.Sprintf("%d bytes", s.Bytes-s.Reserved)
+			if s.Reserved > 0 {
+				size += fmt.Sprintf(" (+%d reserved)", s.Reserved)
+			}
+			fmt.Fprintf(w, "  %s  %s  %d records  %s  %s\n", s.Name, state, s.Records, size, verdict)
 		}
 		switch {
 		case lg.ChainedFrom == 0:

@@ -161,9 +161,7 @@ func TestVerifyRepairable(t *testing.T) {
 		want   string
 	}{
 		"torn final write": {func(t *testing.T, dir string) {
-			f, _ := os.OpenFile(activeSegment(t, dir), os.O_APPEND|os.O_WRONLY, 0)
-			f.WriteString("0badf00d {\"t\":")
-			f.Close()
+			writeAtEnd(t, activeSegment(t, dir), []byte("0badf00d {\"t\":"))
 		}, "torn write of 14 bytes"},
 		"temporary files": {func(t *testing.T, dir string) {
 			os.WriteFile(filepath.Join(dir, snapName(99)+snapTmpSuffix), []byte("half"), 0o600)

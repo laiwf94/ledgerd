@@ -297,6 +297,7 @@ func TestCrashAtEveryByteAcrossSegmentsAndSnapshots(t *testing.T) {
 			} else if err != nil {
 				t.Fatal(err)
 			}
+			data = bytes.TrimRight(data, "\x00") // space reserved past the data
 			if old := segFiles[first]; len(data) >= len(old) {
 				if !bytes.HasPrefix(data, old) {
 					t.Fatalf("segment %d was rewritten, not appended to", first)

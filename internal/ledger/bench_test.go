@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -118,14 +119,22 @@ func BenchmarkAccountRead(b *testing.B) {
 func writeBenchLog(b *testing.B, path string, first, last uint64) {
 	b.Helper()
 	var prev wal.Hash
-	if old, err := os.ReadFile(path); err == nil && len(old) > 0 {
+	old, _ := os.ReadFile(path)
+	old = bytes.TrimRight(old, "\x00") // space reserved past the data
+	if len(old) > 0 {
 		prev = wal.LineHash(old[bytes.LastIndexByte(old[:len(old)-1], '\n')+1:])
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE, 0o600)
 	if err != nil {
 		b.Fatal(err)
 	}
 	defer f.Close()
+	if err := f.Truncate(int64(len(old))); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := f.Seek(int64(len(old)), io.SeekStart); err != nil {
+		b.Fatal(err)
+	}
 	w := bufio.NewWriterSize(f, 1<<20)
 	at := time.Unix(1_700_000_000, 0).UTC()
 	var line []byte

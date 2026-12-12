@@ -401,6 +401,71 @@ func TestPendingTruncate(t *testing.T) {
 	}
 }
 
+// TestAllocate checks that Allocate grows a file with zeros as fallocate
+// does, never shrinks it, refuses what a truncation refuses, and that a cut
+// before the next sync may or may not keep the growth.
+func TestAllocate(t *testing.T) {
+	var _ wal.Allocator = (*file)(nil)
+	f := New(1)
+	h := create(t, f, "/x")
+	writeString(t, h, "abc")
+	a := h.(wal.Allocator)
+	must(t, a.Allocate(8))
+	must(t, a.Allocate(5)) // never shrinks
+	if got := read(t, f, "/x"); got != "abc\x00\x00\x00\x00\x00" {
+		t.Fatalf("contents %q", got)
+	}
+	if off, err := h.Seek(0, io.SeekCurrent); err != nil || off != 3 {
+		t.Fatalf("offset %d %v, want 3: Allocate must not move it", off, err)
+	}
+	writeString(t, h, "d")
+	if got := read(t, f, "/x"); got != "abcd\x00\x00\x00\x00" {
+		t.Fatalf("contents after a write into reserved space %q", got)
+	}
+	if err := a.Allocate(-1); err == nil {
+		t.Fatal("negative allocate accepted")
+	}
+	ro, err := f.OpenFile("/x", os.O_RDONLY, 0)
+	must(t, err)
+	if err := ro.(wal.Allocator).Allocate(100); err == nil {
+		t.Fatal("allocate on a read-only file succeeded")
+	}
+	ro.Close()
+	must(t, h.Close())
+	if err := a.Allocate(100); !errors.Is(err, fs.ErrClosed) {
+		t.Fatalf("allocate after close: %v", err)
+	}
+
+	seen := map[string]bool{}
+	for seed := int64(0); seed < 200; seed++ {
+		f := New(seed)
+		must(t, f.WriteFile("/x", []byte("ab")))
+		h, err := f.OpenFile("/x", os.O_RDWR, 0)
+		must(t, err)
+		must(t, h.(wal.Allocator).Allocate(4))
+		got := read(t, f.PowerCut(), "/x")
+		if got != "ab" && got != "ab\x00\x00" {
+			t.Fatalf("seed %d: %q", seed, got)
+		}
+		seen[got] = true
+	}
+	if len(seen) != 2 {
+		t.Fatalf("outcomes %v", seen)
+	}
+
+	// Allocate is a mutating operation: it spends the cut budget, and
+	// fails once the power is off.
+	f = New(1)
+	h = create(t, f, "/y")
+	f.CutAfter(0)
+	if err := h.(wal.Allocator).Allocate(10); !errors.Is(err, ErrPowerLost) {
+		t.Fatalf("allocate past the budget: %v", err)
+	}
+	if err := h.(wal.Allocator).Allocate(10); !errors.Is(err, ErrPowerLost) {
+		t.Fatalf("allocate with the power off: %v", err)
+	}
+}
+
 // TestDirectoryChanges checks that unsynced creations, removals and
 // renames can each be lost, that a rename is never half done, and that a
 // synced directory keeps its entries.

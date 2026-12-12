@@ -227,3 +227,44 @@ func putReader(br *bufio.Reader) {
 }
 
 func crc32Checksum(b []byte) uint32 { return crc32.Checksum(b, crcTable) }
+
+// DefaultPreallocate is how far ahead of the write position the newest
+// segment is reserved when Options.Preallocate is zero.
+const DefaultPreallocate = 4 << 20
+
+// dataEnd returns the length of f without the zero bytes at its end, and
+// leaves f positioned at its start. Every record and seal ends with a
+// newline, so zeros at the end of a segment are never part of the log:
+// they are space reserved by preallocation that no write has reached yet.
+// Only the newest segment can have them; a sealed one is cut to its seal.
+func dataEnd(f FSFile) (int64, error) {
+	st, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	end := st.Size()
+	var buf [64 << 10]byte
+	var zero [len(buf)]byte
+	for end > 0 {
+		n := min(end, int64(len(buf)))
+		if _, err := f.Seek(end-n, io.SeekStart); err != nil {
+			return 0, err
+		}
+		b := buf[:n]
+		if _, err := io.ReadFull(f, b); err != nil {
+			return 0, err
+		}
+		if bytes.Equal(b, zero[:n]) {
+			end -= n
+			continue
+		}
+		i := len(b) - 1
+		for b[i] == 0 {
+			i--
+		}
+		end -= n - int64(i) - 1
+		break
+	}
+	_, err = f.Seek(0, io.SeekStart)
+	return end, err
+}
