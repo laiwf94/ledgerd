@@ -442,6 +442,17 @@ The cost of one durable append of a 200-byte record (`BenchmarkFlush`,
 | `fsync` | 77 µs | 51 µs |
 | `fdatasync` | 84 µs | 44 µs |
 
+The same benchmark on CI's runners (medians of 3; shared machines, so the
+spread between runs is wide):
+
+| Runner | `fsync`, grows | `fsync`, preallocated | `fdatasync`, grows | `fdatasync`, preallocated |
+|---|--:|--:|--:|--:|
+| Linux, AMD EPYC 9V74, 4 vCPU | 338 µs | 173 µs | 231 µs | 98 µs |
+| macOS, Apple M1 (virtual), 3 vCPU | 716 µs | 590 µs | 799 µs | 830 µs |
+
+On macOS all four are the same `F_FULLFSYNC` into a growing file, so its
+row is one cost measured four times: 0.6 to 0.8 ms on that virtual disk.
+
 Preallocation is most of the gain; `fdatasync` helps only once the size no
 longer changes. Through the ledger (`BenchmarkWritePath`, on disk, medians
 of 3), one client goes from 9,400 to 14,200 transfers/s and 64 clients
