@@ -554,6 +554,8 @@ func statusOf(c ledger.Code) int {
 		return http.StatusUnprocessableEntity
 	case ledger.CodeUnavailable:
 		return http.StatusServiceUnavailable
+	case ledger.CodeResourceExhausted:
+		return http.StatusTooManyRequests
 	}
 	return http.StatusInternalServerError
 }

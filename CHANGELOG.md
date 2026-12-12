@@ -12,6 +12,19 @@ current formats.
 
 #### Added
 
+- Caps on what the ledger holds in memory: `LEDGERD_MAX_ACCOUNTS`,
+  `LEDGERD_MAX_OPEN_TRANSFERS` and `LEDGERD_MAX_IDEMPOTENCY_KEYS`
+  (`ledger.Options.MaxAccounts` and the like), off by default. A request
+  past a cap gets 429 with the new code `resource_exhausted`; it is not
+  written to the log and does not spend its idempotency key, so the same
+  request runs once there is room. Recovery ignores the caps, so lowering
+  one below what a ledger holds only refuses new work. Refusals are counted
+  in `ledgerd_capacity_refusals_total{cap=...}`.
+- `BenchmarkScale` builds, closes and reopens a ledger of N entries and
+  reports live heap per entry, peak RSS, snapshot size and startup time,
+  with a heap profile on request. At 5 million entries: 789 bytes of heap
+  per entry after a reopen, 5.8 GB peak RSS and 28.7 s to start from the
+  snapshot (DESIGN.md, "What a large ledger costs").
 - Preallocated log segments and `fdatasync` on Linux. The newest segment
   is reserved 4 MiB at a time ahead of the write position with
   `fallocate` (`wal.Options.Preallocate`, never past the segment size),

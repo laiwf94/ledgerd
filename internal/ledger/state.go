@@ -113,6 +113,9 @@ type txn struct {
 	hookGen   uint64              // webhook versions handed out by this txn
 	monOps    []monitorOp         // monitors created and deleted, in order
 	recons    []*reconRun         // runs saved or reviewed, in order
+	// newAccounts counts the accounts the txn creates, for caps.accounts.
+	newAccounts int
+	caps        caps // set by the writer for live commands; zero on replay; see caps.go
 
 	// Scratch kept between batches by the writer, which reuses one txn
 	// (see reset): next holds a posting's new balances, and spare holds
@@ -127,15 +130,15 @@ type txn struct {
 // txn's own copy of each account and transfer the batch touches, from just
 // before the first touch, and the lengths of the append-only parts.
 type savepoint struct {
-	entries, rows, expiries, order, open int
-	accounts                             map[string]*account // nil: the txn had no copy
-	transfers                            map[string]*Transfer
+	entries, rows, expiries, order, open, newAccounts int
+	accounts                                          map[string]*account // nil: the txn had no copy
+	transfers                                         map[string]*Transfer
 }
 
 // begin starts a savepoint. Batches do not nest.
 func (t *txn) begin() {
 	t.sp = &savepoint{entries: len(t.entries), rows: len(t.rows), expiries: len(t.expiries), order: len(t.order),
-		open: t.open, accounts: map[string]*account{}, transfers: map[string]*Transfer{}}
+		open: t.open, newAccounts: t.newAccounts, accounts: map[string]*account{}, transfers: map[string]*Transfer{}}
 }
 
 // keep drops the savepoint, keeping everything done since begin.
@@ -167,7 +170,7 @@ func (t *txn) rollback() {
 	t.rows = t.rows[:sp.rows]
 	t.expiries = t.expiries[:sp.expiries]
 	t.order = t.order[:sp.order]
-	t.open = sp.open
+	t.open, t.newAccounts = sp.open, sp.newAccounts
 }
 
 // saveAccount remembers the txn's copy of an account before a batch first
@@ -208,7 +211,7 @@ func (t *txn) reset(st *state, now time.Time) {
 	t.rows = t.rows[:0]
 	clear(t.expiries)
 	t.expiries = t.expiries[:0]
-	t.open, t.sp, t.hooks, t.hookGen = 0, nil, nil, 0
+	t.open, t.sp, t.hooks, t.hookGen, t.newAccounts = 0, nil, nil, 0, 0
 	clear(t.monOps)
 	t.monOps = t.monOps[:0]
 	clear(t.recons)
@@ -398,6 +401,10 @@ func (t *txn) createAccount(s *AccountSpec) (Outcome, *Error) {
 	if !ok {
 		return Outcome{}, errf(CodeInvalid, "unknown currency %q", s.Currency)
 	}
+	if err := t.roomForAccount(); err != nil {
+		return Outcome{}, err
+	}
+	t.newAccounts++
 	a := &account{Account: Account{ID: s.ID, Currency: cur.Code, Exponent: cur.Exponent, NormalBalance: s.NormalBalance,
 		NonNegative: s.NonNegative, NonPositive: s.NonPositive, Exchange: s.Exchange, Metadata: copyMap(s.Metadata), CreatedAt: t.now}}
 	t.accounts[s.ID] = a
@@ -451,6 +458,9 @@ func (t *txn) createTransfer(s *TransferSpec, id string) (Outcome, *Error) {
 	kind := KindPosted
 	if s.Pending {
 		kind = KindPending
+		if err := t.roomForPending(); err != nil {
+			return Outcome{}, err
+		}
 	}
 	tr := &Transfer{ID: id, State: StatePosted, Currency: s.Currency, Reference: s.Reference,
 		Metadata: copyMap(s.Metadata), CreatedAt: t.now, Postings: make([]Posting, len(s.Postings))}

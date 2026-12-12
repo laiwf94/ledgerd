@@ -24,6 +24,11 @@
 //	LEDGERD_MAX_BATCH        most commands sharing one fsync (default 1024; 1 disables group commit)
 //	LEDGERD_SNAPSHOT_EVERY   log records between snapshots (default 100000; 0 disables snapshots)
 //	LEDGERD_SEGMENT_BYTES    size at which a log segment is sealed (default 67108864; 4096 to 4294967296)
+//	LEDGERD_MAX_ACCOUNTS          most accounts the ledger holds (default 0: no cap)
+//	LEDGERD_MAX_OPEN_TRANSFERS    most pending transfers open at once (default 0: no cap)
+//	LEDGERD_MAX_IDEMPOTENCY_KEYS  most idempotency keys kept, in flight included (default 0: no cap);
+//	                              a request past a cap gets 429 resource_exhausted, is not logged and does not
+//	                              spend its idempotency key
 //	LEDGERD_WEBHOOK_TIMEOUT       time one webhook delivery attempt may take (default 10s, 1s to 5m)
 //	LEDGERD_WEBHOOK_BACKOFF       delay after a delivery's first failed attempt, doubling after each (default 1s)
 //	LEDGERD_WEBHOOK_BACKOFF_MAX   longest delay between attempts (default 1h)
@@ -90,12 +95,17 @@ type config struct {
 	snapEvery  int
 	segBytes   int64
 	logLevel   slog.Level
+	// Caps on what the ledger holds; 0 is none.
+	maxAccounts, maxOpen, maxKeys int
 
 	hookTimeout, hookBackoff, hookBackoffMax time.Duration
 	hookAttempts                             int
 }
 
 const maxIdempotencyTTL = 30 * 24 * time.Hour
+
+// maxCap is the largest value LEDGERD_MAX_ACCOUNTS and the other caps take.
+const maxCap = 1 << 40
 
 func loadConfig(getenv func(string) string) (config, error) {
 	c := config{addr: ":8080", idemTTL: ledger.DefaultIdempotencyTTL, maxBatch: ledger.DefaultMaxBatch,
@@ -180,6 +190,22 @@ func loadConfig(getenv func(string) string) (config, error) {
 			return c, errors.New("LEDGERD_SEGMENT_BYTES must be between 4096 and 4294967296")
 		}
 		c.segBytes = n
+	}
+	for _, cp := range []struct {
+		name string
+		dst  *int
+	}{
+		{"LEDGERD_MAX_ACCOUNTS", &c.maxAccounts},
+		{"LEDGERD_MAX_OPEN_TRANSFERS", &c.maxOpen},
+		{"LEDGERD_MAX_IDEMPOTENCY_KEYS", &c.maxKeys},
+	} {
+		if v := getenv(cp.name); v != "" {
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || n < 0 || n > maxCap {
+				return c, fmt.Errorf("%s must be between 0 (no cap) and %d", cp.name, int64(maxCap))
+			}
+			*cp.dst = int(n)
+		}
 	}
 	for _, d := range []struct {
 		name     string
@@ -272,7 +298,8 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 	reg := metrics.New()
 	start := time.Now()
 	l, err := ledger.Open(ledger.Options{Dir: cfg.dataDir, IdempotencyTTL: cfg.idemTTL, MaxBatch: cfg.maxBatch,
-		SnapshotEvery: cfg.snapEvery, SegmentBytes: cfg.segBytes, Logger: log, Metrics: reg})
+		SnapshotEvery: cfg.snapEvery, SegmentBytes: cfg.segBytes, MaxAccounts: cfg.maxAccounts, MaxOpenTransfers: cfg.maxOpen,
+		MaxIdempotencyKeys: cfg.maxKeys, Logger: log, Metrics: reg})
 	if err != nil {
 		return fmt.Errorf("opening ledger: %w", err)
 	}

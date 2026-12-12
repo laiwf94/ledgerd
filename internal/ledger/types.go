@@ -42,6 +42,10 @@ const (
 	CodeUnavailable      Code = "unavailable"
 	CodeAccountFrozen    Code = "account_frozen"
 	CodeAccountClosed    Code = "account_closed"
+	// CodeResourceExhausted refuses a command that would take the ledger
+	// past a configured cap (Options.MaxAccounts and the like). It is not a
+	// result: the command did not run, and a retry runs it fresh.
+	CodeResourceExhausted Code = "resource_exhausted"
 )
 
 // Error is a ledger error with a stable code. Errors returned while executing

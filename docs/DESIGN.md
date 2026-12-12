@@ -2515,6 +2515,93 @@ accounts, so all of these also cross power cuts and snapshots.
 | API keys | 1,000 keys, 64 account prefixes each, key file 1 MiB | Every request compares its token with every key in constant time; a reload of 1,000 keys takes about 3 ms. |
 | Rate limit | 0 (none) to 1,000,000 requests a second, burst 1 to 1,000,000; one bucket per limited key | Token buckets live in memory, one per key in the current set. |
 | Request deadline | 5 s | A timed-out write may still commit; retry with the key to find out. |
+| Accounts, open pending transfers, idempotency keys | No cap unless `LEDGERD_MAX_ACCOUNTS`, `LEDGERD_MAX_OPEN_TRANSFERS` or `LEDGERD_MAX_IDEMPOTENCY_KEYS` sets one (up to 2^40) | Everything the ledger holds is in memory; a cap turns running out of it into a clean refusal. See [Caps on what the ledger holds](#caps-on-what-the-ledger-holds). |
+
+### Caps on what the ledger holds
+
+The whole ledger lives in memory, so an operator who sizes a machine needs
+a way to say "no more than this" that fails one request instead of the
+process. Three caps do that, each off by default:
+
+| Variable | Counts | Checked |
+|---|---|---|
+| `LEDGERD_MAX_ACCOUNTS` | accounts, open or not | by the writer, when `create_account` runs |
+| `LEDGERD_MAX_OPEN_TRANSFERS` | pending transfers not yet posted, voided or expired | by the writer, when a pending transfer (alone or in a batch) is created |
+| `LEDGERD_MAX_IDEMPOTENCY_KEYS` | keys kept for retries, plus keyed requests still running | by `Do`, before a keyed request is queued |
+
+A request past a cap gets **429 `resource_exhausted`** and a message naming
+the cap. The writer counts against the committed state plus everything the
+same group commit has already added, so 64 concurrent `create_account`
+requests against a cap of 10 create exactly 10 (tested). A batch that
+would open one transfer too many is refused whole, with `item` naming that
+transfer, like any other refused batch item. Single-phase transfers, and
+posting, voiding, increasing or extending a transfer that is already open,
+are never refused by the open-transfer cap. A key already kept still
+replays at the key cap, and requests without a key still run. Before
+refusing a key, `Do` drops keys past their retention, so a full key store
+frees up as keys age out.
+
+A refusal is not the command's result. The writer treats it as it treats a
+request whose caller left before it ran: nothing is written to the log, and
+the result is not kept under the request's idempotency key. Two things
+follow from that:
+
+- **Recovery never looks at the caps.** The log only holds commands that
+  fit when they ran, and replay executes them with no caps at all. Lowering
+  a cap below what a ledger already holds is allowed: the ledger starts as
+  before and refuses new work until it is back under the cap.
+- **A retry runs fresh.** Once an operator raises a cap, or a pending
+  transfer is posted or expires, or older keys age out, the same request
+  with the same `Idempotency-Key` executes instead of getting the refusal
+  back.
+
+`ledgerd_capacity_refusals_total{cap="accounts"|"open_transfers"|"idempotency_keys"}`
+counts refusals.
+
+### What a large ledger costs
+
+`BenchmarkScale` builds a ledger of N journal entries on disk (batches of
+1,000 single-phase transfers between 10,000 accounts, two lines each),
+closes it, which writes a snapshot, reopens it, and reports the live heap
+per entry before and after the reopen, the peak resident memory of the
+process, the snapshot size and the startup time:
+
+```console
+$ go test -run=^$ -bench=Scale -benchtime=5000000x -timeout=60m ./internal/ledger/
+```
+
+Medians of 3 on a 4 vCPU 2.1 GHz Xeon VM with 16 GB of memory:
+
+| Entries | Live heap per entry, built / reopened | Peak RSS | Snapshot per entry | Startup from the snapshot | Of which the invariant check |
+|--:|--:|--:|--:|--:|--:|
+| 1,000,000 | 870 B / 814 B | 1.26 GB | 217 B | 5.3 s | 1.8 s |
+| 5,000,000 | 841 B / 789 B | 5.8 GB | 217 B | 28.7 s | 10.4 s |
+
+Peak RSS covers the whole run: the built ledger and, after it is closed,
+the reopened one, plus the collector's headroom. A heap profile of the
+reopened 1,000,000-entry ledger (`-scale.heapprofile`) attributes the
+814 bytes an entry costs like this:
+
+| What | Bytes per entry |
+|---|--:|
+| The `Transfer` struct (208 bytes in a 224-byte size class, plus slack) | 213 |
+| Its two postings | 138 |
+| The `Entry` in the journal slice (128 bytes plus slice growth) | 130 |
+| The entry's two lines | 122 |
+| The transfers map | 53 |
+| The transfer ID string | 30 |
+| Secondary indexes (by state, currency and account) | 43 |
+| The transfer's entry references | 23 |
+| Account history (two rows, delta-encoded) | 17 |
+
+Three quarters of it is the transfer and its entry each holding the same
+two legs in their own shape: a transfer's postings and its first entry's
+lines carry the same accounts, directions and amounts. At this rate a 50
+million entry ledger needs about 40 GB of heap and, at the measured 5.7 µs
+per entry, about 5 minutes to start, so it does not fit the 16 GB machine
+these figures come from; cutting the per-entry cost is the next step. The
+caps above already bound accounts, open transfers and keys; the journal
+itself grows with every entry.
 
 ## API keys and scopes
 

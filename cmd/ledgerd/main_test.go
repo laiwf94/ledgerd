@@ -29,21 +29,23 @@ func TestLoadConfig(t *testing.T) {
 	if c.addr != ":8080" || len(c.apiKeys) != 2 || c.idemTTL != ledger.DefaultIdempotencyTTL || c.maxBatch != ledger.DefaultMaxBatch || c.adminToken != "" ||
 		c.snapEvery != ledger.DefaultSnapshotEvery || c.segBytes != ledger.DefaultSegmentBytes ||
 		c.hookTimeout != webhook.DefaultTimeout || c.hookBackoff != webhook.DefaultBackoffBase || c.hookBackoffMax != webhook.DefaultBackoffMax ||
-		c.hookAttempts != webhook.DefaultMaxAttempts || !c.rateLimit.Unlimited() {
+		c.hookAttempts != webhook.DefaultMaxAttempts || !c.rateLimit.Unlimited() || c.maxAccounts != 0 || c.maxOpen != 0 || c.maxKeys != 0 {
 		t.Fatalf("defaults wrong: %+v", c)
 	}
 	c, err = loadConfig(env(map[string]string{"LEDGERD_API_KEYS": "k", "LEDGERD_ADDR": ":9", "LEDGERD_DATA_DIR": "/d",
 		"LEDGERD_ADMIN_TOKEN": "t", "LEDGERD_IDEMPOTENCY_TTL": "1h", "LEDGERD_MAX_BATCH": "1", "LEDGERD_LOG_LEVEL": "debug",
 		"LEDGERD_SNAPSHOT_EVERY": "500", "LEDGERD_SEGMENT_BYTES": "1048576", "LEDGERD_CURSOR_SECRET": "cursor-secret-0123",
 		"LEDGERD_WEBHOOK_TIMEOUT": "3s", "LEDGERD_WEBHOOK_BACKOFF": "250ms", "LEDGERD_WEBHOOK_BACKOFF_MAX": "10m", "LEDGERD_WEBHOOK_MAX_ATTEMPTS": "7",
-		"LEDGERD_RATE_LIMIT": "2.5", "LEDGERD_RATE_BURST": "10"}))
+		"LEDGERD_RATE_LIMIT": "2.5", "LEDGERD_RATE_BURST": "10",
+		"LEDGERD_MAX_ACCOUNTS": "1000000", "LEDGERD_MAX_OPEN_TRANSFERS": "0", "LEDGERD_MAX_IDEMPOTENCY_KEYS": "1099511627776"}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if c.addr != ":9" || c.dataDir != "/d" || c.adminToken != "t" || c.idemTTL != time.Hour || c.maxBatch != 1 || c.logLevel.String() != "DEBUG" ||
 		c.snapEvery != 500 || c.segBytes != 1<<20 || c.cursorKey != "cursor-secret-0123" ||
 		c.hookTimeout != 3*time.Second || c.hookBackoff != 250*time.Millisecond || c.hookBackoffMax != 10*time.Minute || c.hookAttempts != 7 ||
-		c.rateLimit != (api.RateLimit{PerSecond: 2.5, Burst: 10}) {
+		c.rateLimit != (api.RateLimit{PerSecond: 2.5, Burst: 10}) ||
+		c.maxAccounts != 1_000_000 || c.maxOpen != 0 || c.maxKeys != 1<<40 {
 		t.Fatalf("overrides wrong: %+v", c)
 	}
 }
@@ -71,6 +73,9 @@ func TestLoadConfigErrors(t *testing.T) {
 		"LEDGERD_RATE_LIMIT must be  ":                     {"LEDGERD_API_KEYS": "k", "LEDGERD_RATE_LIMIT": "NaN"},
 		"LEDGERD_RATE_BURST must be":                       {"LEDGERD_API_KEYS": "k", "LEDGERD_RATE_LIMIT": "5", "LEDGERD_RATE_BURST": "0"},
 		"LEDGERD_RATE_BURST needs":                         {"LEDGERD_API_KEYS": "k", "LEDGERD_RATE_BURST": "5"},
+		"LEDGERD_MAX_ACCOUNTS must be":                     {"LEDGERD_API_KEYS": "k", "LEDGERD_MAX_ACCOUNTS": "-1"},
+		"LEDGERD_MAX_OPEN_TRANSFERS must be":               {"LEDGERD_API_KEYS": "k", "LEDGERD_MAX_OPEN_TRANSFERS": "lots"},
+		"LEDGERD_MAX_IDEMPOTENCY_KEYS must be":             {"LEDGERD_API_KEYS": "k", "LEDGERD_MAX_IDEMPOTENCY_KEYS": "1099511627777"},
 	}
 	for want, e := range cases {
 		if _, err := loadConfig(env(e)); err == nil || !strings.Contains(err.Error(), strings.TrimSpace(want)) {

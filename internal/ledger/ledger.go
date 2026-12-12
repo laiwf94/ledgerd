@@ -79,9 +79,21 @@ type Options struct {
 	WrapFile func(wal.File) wal.File
 	// FS is the file system Dir is on. Default wal.OSFS; the power-loss
 	// tests use faultfs.
-	FS      wal.FS
-	Logger  *slog.Logger
-	Metrics *metrics.Registry
+	FS wal.FS
+	// MaxAccounts, MaxOpenTransfers and MaxIdempotencyKeys bound what the
+	// ledger holds in memory: accounts, pending transfers not yet posted,
+	// voided or expired, and idempotency keys kept for retries. A command
+	// that would go past one is refused with CodeResourceExhausted before
+	// it runs, so it writes nothing to the log and its idempotency key, if
+	// any, is not kept: the same request succeeds once there is room. Caps
+	// apply to new commands only. Recovery replays the log whatever they
+	// are, so lowering a cap below what a ledger already holds refuses new
+	// work until it falls back under. Zero or less means no cap.
+	MaxAccounts        int
+	MaxOpenTransfers   int
+	MaxIdempotencyKeys int
+	Logger             *slog.Logger
+	Metrics            *metrics.Registry
 }
 
 // Ledger is an open ledger. It is safe for concurrent use.
@@ -130,6 +142,7 @@ type Ledger struct {
 	w writerScratch
 
 	mCommitted, mRejected, mBatches, mRecords *metrics.Counter
+	refused                                   refusals
 	mSnapOK, mSnapFailed, mSegDropped         *metrics.Counter
 	mCommit                                   *metrics.Histogram
 }
@@ -465,6 +478,7 @@ func (l *Ledger) replay(p []byte, first bool) error {
 		} else {
 			t.reset(l.st, r.Time)
 		}
+		t.caps = caps{} // the log holds only commands that fit when they ran
 		var out Outcome
 		var aerr *Error
 		if r.Type == recExpire {
@@ -512,6 +526,10 @@ func (l *Ledger) registerMetrics() {
 	m := l.opts.Metrics
 	l.mCommitted = m.Counter("ledgerd_commands_total", `result="committed"`, "Commands executed by the writer.")
 	l.mRejected = m.Counter("ledgerd_commands_total", `result="rejected"`, "Commands executed by the writer.")
+	const refusedHelp = "Commands refused because the ledger held its configured maximum of something."
+	l.refused = refusals{accounts: m.Counter("ledgerd_capacity_refusals_total", `cap="accounts"`, refusedHelp),
+		open: m.Counter("ledgerd_capacity_refusals_total", `cap="open_transfers"`, refusedHelp),
+		keys: m.Counter("ledgerd_capacity_refusals_total", `cap="idempotency_keys"`, refusedHelp)}
 	l.mBatches = m.Counter("ledgerd_log_batches_total", "", "Group commits: batches written with one fsync.")
 	l.mRecords = m.Counter("ledgerd_log_records_total", "", "Records written to the log.")
 	l.mSnapOK = m.Counter("ledgerd_snapshots_total", `result="written"`, "Snapshots the ledger tried to write.")
@@ -577,6 +595,15 @@ func (l *Ledger) Do(ctx context.Context, cmd Command, idem *Idem) (Outcome, erro
 				continue
 			case <-ctx.Done():
 				return Outcome{}, errf(CodeInProgress, "a request with this idempotency key is still in progress; retry later")
+			}
+		}
+		if max := l.opts.MaxIdempotencyKeys; max > 0 && len(l.idem)+len(l.inflight) >= max {
+			l.pruneIdemLocked()
+			if len(l.idem)+len(l.inflight) >= max {
+				l.idemMu.Unlock()
+				l.refused.keys.Inc()
+				return Outcome{}, errf(CodeResourceExhausted,
+					"the ledger is keeping its maximum of %d idempotency keys; retry once older keys expire, or send the request without one", max)
 			}
 		}
 		l.inflight[id] = &flight{hash: idem.Hash, done: make(chan struct{})}
@@ -690,6 +717,11 @@ func (l *Ledger) finishFlight(i *Idem, e *idemEntry) {
 func (l *Ledger) pruneIdem() {
 	l.idemMu.Lock()
 	defer l.idemMu.Unlock()
+	l.pruneIdemLocked()
+}
+
+// pruneIdemLocked is pruneIdem for a caller holding idemMu.
+func (l *Ledger) pruneIdemLocked() {
 	cutoff := l.now().Add(-l.opts.IdempotencyTTL)
 	n := 0
 	for n < len(l.idemFIFO) && !l.idemFIFO[n].at.After(cutoff) {
@@ -801,6 +833,7 @@ func (l *Ledger) process(batch []*request) {
 	} else {
 		t.reset(l.st, now)
 	}
+	t.caps = caps{accounts: l.opts.MaxAccounts, open: l.opts.MaxOpenTransfers, refused: &l.refused}
 	enc := &l.w.enc
 	enc.reset()
 	recs := l.w.recs[:0]
@@ -848,7 +881,10 @@ func (l *Ledger) process(batch []*request) {
 		if aerr != nil {
 			rejected++
 			results[i].err = aerr
-			if req.idem == nil {
+			if req.idem == nil || aerr.Code == CodeResourceExhausted {
+				// A refusal at a cap is not the command's result: it
+				// ran out of room, not into a rule, so it is neither
+				// logged nor kept for the key, and a retry runs fresh.
 				continue
 			}
 			rec.Type, rec.Err = recReject, aerr
