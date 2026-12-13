@@ -438,32 +438,30 @@ func TestCheckerFindsFXDamage(t *testing.T) {
 		f(c)
 		st.transfers[id] = c
 	}
-	entry := func(st *state, id string, k int) *Entry {
-		e := &st.entries[st.transfers[id].Entries[k].Seq-1]
-		e.Lines = append([]Line(nil), e.Lines...)
-		return e
+	entry := func(st *state, id string, k int, f func(e *Entry)) {
+		editEntry(st, st.transfers[id].Entries[k].Seq, f)
 	}
 	for _, c := range []struct {
 		name  string
 		apply func(st *state, conv, hold, plain string)
 		want  string
 	}{
-		{"rate removed from the entry", func(st *state, conv, _, _ string) { entry(st, conv, 0).FX = nil }, "is in USD and EUR but has no rate"},
+		{"rate removed from the entry", func(st *state, conv, _, _ string) { entry(st, conv, 0, func(e *Entry) { e.FX = nil }) }, "is in USD and EUR but has no rate"},
 		{"rate on a post", func(st *state, _, hold, _ string) {
-			entry(st, hold, 1).FX = st.transfers[hold].FX
+			entry(st, hold, 1, func(e *Entry) { e.FX = st.transfers[hold].FX })
 		}, "is a post_pending entry with a rate"},
 		{"rate on a single-currency entry", func(st *state, _, _, plain string) {
-			entry(st, plain, 0).FX = &FX{Base: "USD", Quote: "EUR", Rate: "1", Source: "x", QuotedAt: quoted}
+			entry(st, plain, 0, func(e *Entry) { e.FX = &FX{Base: "USD", Quote: "EUR", Rate: "1", Source: "x", QuotedAt: quoted} })
 		}, "has a rate but all its lines are in USD"},
 		{"rate changed on the entry", func(st *state, conv, _, _ string) {
 			f := *st.transfers[conv].FX
 			f.Rate = "0.5"
-			entry(st, conv, 0).FX = &f
+			entry(st, conv, 0, func(e *Entry) { e.FX = &f })
 		}, "converts to 50.0000 EUR, not 92.34 EUR"},
 		{"rate for another pair", func(st *state, conv, _, _ string) {
 			f := *st.transfers[conv].FX
 			f.Base, f.Quote = "EUR", "USD"
-			entry(st, conv, 0).FX = &f
+			entry(st, conv, 0, func(e *Entry) { e.FX = &f })
 		}, "but its rate is for EUR to USD"},
 		{"transfer rate differs", func(st *state, conv, _, _ string) {
 			setTransfer(st, conv, func(tr *Transfer) { f := *tr.FX; f.Source = "other"; tr.FX = &f })
@@ -477,12 +475,13 @@ func TestCheckerFindsFXDamage(t *testing.T) {
 		{"posting currency dropped", func(st *state, conv, _, _ string) {
 			setTransfer(st, conv, func(tr *Transfer) { tr.Postings[3].Currency = "" })
 		}, `posting to alice_eur is in USD, but the account holds "EUR"`},
-		{"line in a third currency", func(st *state, conv, _, _ string) { entry(st, conv, 0).Lines[2].Currency = "GBP" }, "has lines in more than two currencies"},
-		{"line spelling out its entry's currency", func(st *state, conv, _, _ string) { entry(st, conv, 0).Lines[0].Currency = "USD" }, "spells out its own currency"},
+		{"line in a third currency", func(st *state, conv, _, _ string) { entry(st, conv, 0, func(e *Entry) { e.Lines[2].Currency = "GBP" }) }, "has lines in more than two currencies"},
+		{"line spelling out its entry's currency", func(st *state, conv, _, _ string) { entry(st, conv, 0, func(e *Entry) { e.Lines[0].Currency = "USD" }) }, "spells out its own currency"},
 		{"balanced only across currencies", func(st *state, conv, _, _ string) {
-			e := entry(st, conv, 0)
-			e.Lines[1].Posted++
-			e.Lines[2].Posted++
+			entry(st, conv, 0, func(e *Entry) {
+				e.Lines[1].Posted++
+				e.Lines[2].Posted++
+			})
 		}, "does not balance"},
 		{"exchange flag lost", func(st *state, conv, _, _ string) { st.accounts["fx_usd"].Exchange = false }, "through exchange accounts in both"},
 	} {

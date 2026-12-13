@@ -47,7 +47,7 @@ func (f *reconFixture) posting(name string) ReconPosting {
 	f.t.Helper()
 	seq := f.seqs[name]
 	f.l.mu.RLock()
-	e := f.l.st.entries[seq-1]
+	e := committedEntry(f.l.st, seq)
 	f.l.mu.RUnlock()
 	for _, ln := range e.Lines {
 		if ln.Account == "settle" {

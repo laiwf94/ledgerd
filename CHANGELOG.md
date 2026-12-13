@@ -92,6 +92,17 @@ current formats.
 
 #### Changed
 
+- The journal is held compactly in memory: 64 bytes per entry and 24 per
+  line instead of 128 and 64, with accounts and currencies numbered and
+  rare fields (timeouts, rates, lines in a second currency) behind one
+  pointer. A single-phase transfer's entry costs 112 bytes instead of 252,
+  so at 5 million entries the heap falls from 789 to 637 bytes per entry
+  and peak RSS from 5.8 GB to 4.47 GB, with startup at 26.3 s. The API,
+  the feed, the export and the snapshot format are unchanged, and the
+  write path is no slower. A ledger holds at most 4,294,967,295
+  accounts and refuses more with `resource_exhausted` (DESIGN.md, "The
+  compact journal").
+
 - The write path allocates only what it hands on. The writer reuses one
   transaction from batch to batch, including the account copies whose
   fields commit copied back into the state, along with its batch, result

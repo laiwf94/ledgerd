@@ -501,9 +501,9 @@ allocations in the ledger, down from 26, all of them for what the ledger
 or the caller keeps
 ([docs/DESIGN.md](docs/DESIGN.md#what-the-write-path-allocates)).
 
-The whole ledger lives in memory: about 790 bytes of heap per journal
-entry for single-phase transfers, so 5 million entries run in 5.8 GB of
-resident memory and start from their snapshot in 29 s
+The whole ledger lives in memory: about 640 bytes of heap per journal
+entry for single-phase transfers, so 5 million entries run in 4.5 GB of
+resident memory and start from their snapshot in 26 s
 ([docs/DESIGN.md](docs/DESIGN.md#what-a-large-ledger-costs)).
 `LEDGERD_MAX_ACCOUNTS`, `LEDGERD_MAX_OPEN_TRANSFERS` and
 `LEDGERD_MAX_IDEMPOTENCY_KEYS` cap what it holds; a request past a cap

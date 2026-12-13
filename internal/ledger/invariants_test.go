@@ -154,7 +154,8 @@ func TestAuditReportsJournalTransferMismatch(t *testing.T) {
 			st.transfers["tr_ghost"] = &Transfer{ID: "tr_ghost", State: StatePosted, Entries: []EntryRef{{Seq: 1}}}
 		}, "but the journal creates"},
 		"twice": {func(st *state) {
-			st.entries[len(st.entries)-1].TransferID = st.entries[len(st.entries)-2].TransferID
+			prev := committedEntry(st, st.head()-1).TransferID
+			editEntry(st, st.head(), func(e *Entry) { e.TransferID = prev })
 		}, "more than one journal entry"},
 		"orphan reversal": {func(st *state) {
 			for id, tr := range st.transfers {

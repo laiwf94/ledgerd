@@ -1,6 +1,10 @@
 package ledger
 
-import "github.com/laiwf94/ledgerd/internal/metrics"
+import (
+	"math"
+
+	"github.com/laiwf94/ledgerd/internal/metrics"
+)
 
 // Caps bound what the ledger holds in memory (see Options.MaxAccounts).
 // Accounts and open pending transfers are checked by the writer as a command
@@ -16,6 +20,10 @@ import "github.com/laiwf94/ledgerd/internal/metrics"
 // or after room frees up, runs the command fresh instead of getting the old
 // refusal back.
 
+// maxAccounts is the most accounts a ledger holds whatever its cap: journal
+// lines number accounts in 32 bits (see journal.go).
+const maxAccounts = math.MaxUint32
+
 // caps are the limits a live txn checks. The zero value, which replay uses,
 // checks nothing.
 type caps struct {
@@ -26,6 +34,9 @@ type caps struct {
 // roomForAccount refuses a new account when the ledger already holds the
 // most it may.
 func (t *txn) roomForAccount() *Error {
+	if len(t.st.accounts)+t.newAccounts >= maxAccounts {
+		return errf(CodeResourceExhausted, "the ledger holds the most accounts it can number, %d", maxAccounts)
+	}
 	if max := t.caps.accounts; max > 0 && len(t.st.accounts)+t.newAccounts >= max {
 		t.caps.refused.accounts.Inc()
 		return errf(CodeResourceExhausted, "the ledger holds its maximum of %d accounts", max)

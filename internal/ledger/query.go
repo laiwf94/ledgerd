@@ -68,16 +68,17 @@ func (l *Ledger) Statement(id string, afterSeq uint64, limit int) (lines []State
 	start, _ := a.hist.search(afterSeq)
 	end := min(start+limit, a.hist.len())
 	lines = make([]StatementLine, 0, end-start)
+	j := l.st.journal()
 	c := a.hist.from(start)
 	for range end - start {
 		r, _ := c.next()
-		e := &l.st.entries[r.seq-1]
-		ln := e.Lines[r.line]
+		e := j.at(r.seq)
+		ln := j.lineOf(e, r.line)
 		sign := int64(1)
 		if ln.Direction != a.NormalBalance {
 			sign = -1
 		}
-		lines = append(lines, StatementLine{Seq: e.Seq, Time: e.Time, Kind: e.Kind, TransferID: e.TransferID,
+		lines = append(lines, StatementLine{Seq: r.seq, Time: e.time(), Kind: entryKinds[e.kind&kindMask], TransferID: e.tid,
 			Direction: ln.Direction, PostedChange: sign * ln.Posted, PendingChange: sign * ln.Pending,
 			Balance: r.balance.View(a.NormalBalance)})
 	}
@@ -99,11 +100,15 @@ func (l *Ledger) Movements(id string, from, to time.Time) (Account, []Movement, 
 		return Account{}, nil, 0, errf(CodeNotFound, "account %s does not exist", id)
 	}
 	var out []Movement
+	j := l.st.journal()
 	c := a.hist.from(0)
 	for r, ok := c.next(); ok; r, ok = c.next() {
-		e := &l.st.entries[r.seq-1]
-		ln := e.Lines[r.line]
-		if ln.Posted == 0 || e.Time.Before(from) || !e.Time.Before(to) {
+		e := j.at(r.seq)
+		ln := j.lineOf(e, r.line)
+		if ln.Posted == 0 {
+			continue
+		}
+		if t := e.time(); t.Before(from) || !t.Before(to) {
 			continue
 		}
 		if len(out) == MaxMovements {
@@ -113,8 +118,8 @@ func (l *Ledger) Movements(id string, from, to time.Time) (Account, []Movement, 
 		if ln.Direction != a.NormalBalance {
 			amt = -amt
 		}
-		out = append(out, Movement{Seq: e.Seq, Time: e.Time, TransferID: e.TransferID,
-			Reference: l.st.transfers[e.TransferID].Reference, Amount: amt})
+		out = append(out, Movement{Seq: r.seq, Time: e.time(), TransferID: e.tid,
+			Reference: l.st.transfers[e.tid].Reference, Amount: amt})
 	}
 	return a.Account, out, l.st.head(), nil
 }

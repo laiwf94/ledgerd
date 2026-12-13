@@ -148,13 +148,13 @@ func sameState(t testing.TB, what string, a, b *Ledger) {
 	defer a.mu.RUnlock()
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	if !reflect.DeepEqual(a.st.accounts, b.st.accounts) {
+	if len(a.st.accounts) != len(b.st.accounts) || differentAccount(a.st.accounts, b.st.accounts) != "" {
 		t.Fatalf("%s: accounts differ", what)
 	}
 	if !reflect.DeepEqual(a.st.transfers, b.st.transfers) {
 		t.Fatalf("%s: transfers differ", what)
 	}
-	if !reflect.DeepEqual(a.st.entries, b.st.entries) {
+	if journalDiff(a.st.journal(), b.st.journal()) != 0 {
 		t.Fatalf("%s: journals differ (heads %d and %d)", what, a.st.head(), b.st.head())
 	}
 	if a.st.open != b.st.open {

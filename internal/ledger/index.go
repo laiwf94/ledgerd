@@ -397,7 +397,7 @@ func (st *state) transferAt(seq uint64) (*Transfer, bool) {
 	if seq == 0 || seq > st.head() {
 		return nil, false
 	}
-	tr, ok := st.transfers[st.entries[seq-1].TransferID]
+	tr, ok := st.transfers[st.entries[seq-1].tid]
 	if !ok || createdAt(tr) != seq {
 		return nil, false
 	}

@@ -495,7 +495,7 @@ func (s *ReconReviewSpec) validate() *Error {
 // transfers it names. Account definitions and transfer references never
 // change, so any version will do.
 type reconJournal struct {
-	entries   []Entry
+	j         journal
 	account   func(id string) *Account
 	reference func(transferID string) (string, bool)
 }
@@ -511,8 +511,8 @@ func reconProblem(s *ReconSpec, j reconJournal) string {
 	if a == nil {
 		return fmt.Sprintf("account %s does not exist", s.Account)
 	}
-	if s.AsOfSeq > uint64(len(j.entries)) {
-		return fmt.Sprintf("the run is as of entry %d, past the head %d", s.AsOfSeq, len(j.entries))
+	if s.AsOfSeq > j.j.head() {
+		return fmt.Sprintf("the run is as of entry %d, past the head %d", s.AsOfSeq, j.j.head())
 	}
 	postings := make(map[uint64]bool)
 	lines := make(map[string]bool)
@@ -528,8 +528,9 @@ func reconProblem(s *ReconSpec, j reconJournal) string {
 			return fmt.Sprintf("%s: entry %d appears twice", where, p.Seq)
 		}
 		postings[p.Seq] = true
-		e := &j.entries[p.Seq-1]
-		for _, ln := range e.Lines {
+		e := j.j.at(p.Seq)
+		for n := range e.lines {
+			ln := j.j.lineOf(e, n)
 			if ln.Account != s.Account {
 				continue
 			}
@@ -537,7 +538,7 @@ func reconProblem(s *ReconSpec, j reconJournal) string {
 			if ln.Direction != a.NormalBalance {
 				amt = -amt
 			}
-			if ln.Posted == 0 || amt != p.Amount || e.TransferID != p.TransferID || e.Time.UTC().Format(reconDateLayout) != p.Date {
+			if ln.Posted == 0 || amt != p.Amount || e.tid != p.TransferID || e.time().UTC().Format(reconDateLayout) != p.Date {
 				break
 			}
 			return ""
@@ -703,7 +704,7 @@ func (t *txn) saveRecon(s *ReconSpec) (Outcome, *Error) {
 	// A run is computed against the committed journal, so the entries it
 	// names are committed ones; on replay each record commits before the
 	// next, which gives the same journal.
-	j := reconJournal{entries: t.st.entries, account: func(id string) *Account {
+	j := reconJournal{j: t.st.journal(), account: func(id string) *Account {
 		if a := t.peek(id); a != nil {
 			return &a.Account
 		}

@@ -133,7 +133,7 @@ type snapshot struct {
 	time      time.Time
 	accounts  []snapAccount
 	transfers []*Transfer // committed transfers are immutable, so these are shared
-	entries   []Entry     // a prefix of the journal, which is append-only
+	entries   journal     // a prefix of the journal, which is append-only
 	idem      []snapIdem  // in the order they were stored
 	hooks     []*Webhook  // committed endpoints are immutable, so these are shared
 	hookGen   uint64
@@ -157,7 +157,7 @@ func (l *Ledger) capture(num uint64, now time.Time) *snapshot {
 	s := &snapshot{num: num, head: st.head(), time: now,
 		accounts:  make([]snapAccount, 0, len(st.accounts)),
 		transfers: make([]*Transfer, 0, len(st.transfers)),
-		entries:   st.entries[:len(st.entries):len(st.entries)]}
+		entries:   st.journal()}
 	for _, a := range st.accounts {
 		s.accounts = append(s.accounts, snapAccount{Account: a.Account, bal: a.bal, version: a.version, life: a.life, limits: a.limits})
 	}
@@ -624,7 +624,7 @@ func (w *snapWriter) encode(s *snapshot) error {
 	w.when(s.time)
 	w.u(uint64(len(s.accounts)))
 	w.u(uint64(len(s.transfers)))
-	w.u(uint64(len(s.entries)))
+	w.u(s.entries.head())
 	w.u(uint64(len(s.idem)))
 	if w.ver >= 8 {
 		w.u(uint64(len(s.hooks)))
@@ -680,8 +680,11 @@ func (w *snapWriter) encode(s *snapshot) error {
 		w.transfer(t)
 		w.item()
 	}
-	for i := range s.entries {
-		e := &s.entries[i]
+	var ent Entry
+	var lineBuf []Line
+	for seq := uint64(1); seq <= s.entries.head(); seq++ {
+		lineBuf = s.entries.read(seq, &ent, lineBuf)
+		e := &ent
 		w.tag(snapItemEntry)
 		w.u(e.Seq)
 		w.when(e.Time)
@@ -846,10 +849,10 @@ type snapReader struct {
 	ids    map[string]string // interned account IDs
 	syms   map[string]string // interned currency codes
 
-	// Slabs the journal's lines and the transfers' postings and entry
-	// references are carved from: a million entries cost a few hundred
-	// allocations instead of a million.
-	lines    []Line
+	// Slabs the transfers' postings and entry references are carved from:
+	// a million transfers cost a few hundred allocations instead of a
+	// million. The journal's lines go into the state's own slab.
+	lines    []Line // one entry's lines, reused for the next
 	postings []Posting
 	refs     []EntryRef
 }
@@ -1594,7 +1597,7 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 	// its entries, and must come out equal to what the snapshot recorded.
 	folded := make(map[string]*Balance, len(st.accounts))
 	if nEntries > 0 {
-		st.entries = make([]Entry, 0, nEntries)
+		st.entries = make([]jentry, 0, nEntries)
 	}
 	for k := uint64(0); k < nEntries && r.err == nil; k++ {
 		r.expect(snapItemEntry)
@@ -1615,7 +1618,8 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 			r.fail("entry %d (%s) has %d lines", e.Seq, e.Kind, n)
 		}
 		if n > 0 {
-			e.Lines = carve(&r.lines, n) // an extension has none, and keeps nil as replay does
+			r.lines = slices.Grow(r.lines[:0], n)[:n]
+			e.Lines = r.lines // an extension has none, and keeps nil as replay does
 		}
 		for j := range e.Lines {
 			ln := Line{Account: r.acct(), Direction: r.dir(), Posted: r.i(), Pending: r.i()}
@@ -1655,7 +1659,9 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 				e.FX = tr.FX // one copy, shared as replay shares it
 			}
 		}
-		st.entries = append(st.entries, e)
+		if r.err == nil {
+			st.appendEntry(&e)
+		}
 	}
 	if r.err == nil {
 		// The indexes, rebuilt in order: the accounts went in as they were
@@ -1812,6 +1818,7 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 		used[i] = true
 		st.addMonitor(m)
 	}
+	jn := st.journal()
 	if nAlerts > 0 && r.err == nil {
 		st.alerts = make([]alertRec, 0, nAlerts)
 	}
@@ -1827,7 +1834,7 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 		}
 		a.def, a.line = defs[i], uint32(min(line, 1<<31))
 		if a.entry == 0 || a.entry > s.head || a.entry < prevEntry || a.entry < a.def.from ||
-			line >= uint64(len(st.entries[a.entry-1].Lines)) || st.entries[a.entry-1].Lines[line].Account != a.def.account {
+			line >= uint64(jn.lineCount(a.entry)) || jn.line(a.entry, int(line)).Account != a.def.account {
 			r.fail("balance alert %d is out of journal order or not on its monitor's account", k+1)
 			break
 		}
@@ -1835,7 +1842,7 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 		st.alerts = append(st.alerts, a)
 	}
 
-	j := reconJournal{entries: st.entries, account: func(id string) *Account {
+	j := reconJournal{j: jn, account: func(id string) *Account {
 		if a := st.accounts[id]; a != nil {
 			return &a.Account
 		}

@@ -29,7 +29,7 @@ func (e *env) entry(seq uint64) Entry {
 	e.t.Helper()
 	e.l.mu.RLock()
 	defer e.l.mu.RUnlock()
-	return e.l.st.entries[seq-1]
+	return committedEntry(e.l.st, seq)
 }
 
 // A hotel hold grows twice, is posted in full, and every step is in the
@@ -389,10 +389,11 @@ func TestCheckerFindsHoldDamage(t *testing.T) {
 		f(c)
 		st.transfers[id] = c
 	}
-	entryOf := func(st *state, id string, k EntryKind) *Entry {
+	entryOf := func(st *state, id string, k EntryKind, f func(e *Entry)) {
 		for _, r := range st.transfers[id].Entries {
 			if r.Kind == k {
-				return &st.entries[r.Seq-1]
+				editEntry(st, r.Seq, f)
+				return
 			}
 		}
 		panic("no entry")
@@ -407,20 +408,21 @@ func TestCheckerFindsHoldDamage(t *testing.T) {
 			setTransfer(st, h, func(tr *Transfer) { tr.ExpiresAt = tr.ExpiresAt.Add(time.Second) })
 		}, "but its last extension set"},
 		{"extension with a line", func(st *state, h string) {
-			e := entryOf(st, h, KindExtendPending)
-			e.Lines = []Line{{Account: "alice", Direction: Debit}, {Account: "merchant", Direction: Credit}}
+			entryOf(st, h, KindExtendPending, func(e *Entry) {
+				e.Lines = []Line{{Account: "alice", Direction: Debit}, {Account: "merchant", Direction: Credit}}
+			})
 		}, "only an extend_pending entry has a timeout"},
 		{"extension without a timeout", func(st *state, h string) {
-			entryOf(st, h, KindExtendPending).ExpiresAt = time.Time{}
+			entryOf(st, h, KindExtendPending, func(e *Entry) { e.ExpiresAt = time.Time{} })
 		}, "only an extend_pending entry has a timeout"},
 		{"timeout on another kind", func(st *state, h string) {
-			entryOf(st, h, KindIncreasePending).ExpiresAt = time.Unix(1, 0)
+			entryOf(st, h, KindIncreasePending, func(e *Entry) { e.ExpiresAt = time.Unix(1, 0) })
 		}, "only an extend_pending entry has a timeout"},
 		{"increase that posts", func(st *state, h string) {
-			e := entryOf(st, h, KindIncreasePending)
-			e.Lines = append([]Line(nil), e.Lines...)
-			e.Lines[0].Posted = 1
-			e.Lines[1].Posted = 1
+			entryOf(st, h, KindIncreasePending, func(e *Entry) {
+				e.Lines[0].Posted = 1
+				e.Lines[1].Posted = 1
+			})
 		}, "increases a hold but moves 1 posted"},
 		{"wrong kind listed", func(st *state, h string) {
 			setTransfer(st, h, func(tr *Transfer) { tr.Entries[1].Kind = KindExtendPending })
@@ -429,13 +431,13 @@ func TestCheckerFindsHoldDamage(t *testing.T) {
 			setTransfer(st, h, func(tr *Transfer) { tr.Entries = append(tr.Entries, EntryRef{Seq: 1 << 40, Kind: KindExtendPending}) })
 		}, "which is not in the journal"},
 		{"extension that moves the timeout back", func(st *state, h string) {
-			var last *Entry
+			var last time.Time
 			for _, r := range st.transfers[h].Entries {
 				if r.Kind == KindExtendPending {
-					if last != nil {
-						st.entries[r.Seq-1].ExpiresAt = last.ExpiresAt
+					if !last.IsZero() {
+						editEntry(st, r.Seq, func(e *Entry) { e.ExpiresAt = last })
 					}
-					last = &st.entries[r.Seq-1]
+					last = committedEntry(st, r.Seq).ExpiresAt
 				}
 			}
 		}, "does not move its timeout later"},
@@ -481,7 +483,7 @@ func TestCheckerFindsHoldDamage(t *testing.T) {
 			if c.k == KindExtendPending {
 				ent.ExpiresAt = time.Unix(2_000_000_000, 0)
 			}
-			st.entries = append(st.entries, ent)
+			st.appendEntry(&ent)
 			tr := st.transfers[id].clone()
 			tr.Entries = append(tr.Entries, EntryRef{Seq: seq, Kind: c.k})
 			st.transfers[id] = tr
@@ -525,9 +527,10 @@ func extendedHold(t testing.TB, l *Ledger) string {
 	t.Helper()
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	for _, e := range l.st.entries {
-		if e.Kind == KindExtendPending {
-			return e.TransferID
+	j := l.st.journal()
+	for seq := uint64(1); seq <= j.head(); seq++ {
+		if j.kind(seq) == KindExtendPending {
+			return j.transferID(seq)
 		}
 	}
 	t.Fatal("no extended hold")

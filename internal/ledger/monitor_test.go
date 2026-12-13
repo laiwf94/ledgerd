@@ -414,8 +414,8 @@ func expectedAlerts(l *Ledger, monitors []*Monitor) []BalanceAlert {
 		slices.SortFunc(ms, func(a, b *Monitor) int { return strings.Compare(a.ID, b.ID) })
 	}
 	var out []BalanceAlert
-	for i := range l.st.entries {
-		e := &l.st.entries[i]
+	for seq := uint64(1); seq <= l.st.head(); seq++ {
+		e := committedEntry(l.st, seq)
 		for _, ln := range e.Lines {
 			prev := bal[ln.Account]
 			b, _ := prev.with(ln)

@@ -18,6 +18,9 @@ type account struct {
 	bal     Balance
 	version uint64
 	hist    history
+	// num numbers the account in the journal's lines: state.acctIDs[num]
+	// is its ID.
+	num uint32
 	// life lists the account's status changes, oldest first; nil while it
 	// has never left open. A new change replaces the slice, so readers may
 	// keep the old one without a lock.
@@ -32,10 +35,15 @@ type account struct {
 type state struct {
 	accounts  map[string]*account
 	transfers map[string]*Transfer
-	entries   []Entry // entries[i].Seq == i+1
+	entries   []jentry // entry i+1 is entries[i]; see journal.go
+	curs      []string // currencies by number, as journal lines name them; append-only
+	curNum    map[string]uint32
+	lastCur   uint32  // the currency numbered last, which the next entry most likely has
+	lineSlab  []jline // where new entries' lines are carved from
 	expiries  expiryHeap
 	open      int      // pending transfers
 	order     []string // account IDs in the order they were added; append-only
+	acctIDs   []string // account IDs by number, as journal lines name them; append-only
 	ix        *indexes // secondary indexes; see index.go
 	hooks     map[string]*Webhook
 	hookGen   uint64                 // the newest webhook version handed out; see webhook.go
@@ -53,7 +61,7 @@ type state struct {
 }
 
 func newState() *state {
-	return &state{accounts: map[string]*account{}, transfers: map[string]*Transfer{}, ix: newIndexes(), hooks: map[string]*Webhook{},
+	return &state{accounts: map[string]*account{}, transfers: map[string]*Transfer{}, curNum: map[string]uint32{}, ix: newIndexes(), hooks: map[string]*Webhook{},
 		monitors: map[string]*monState{}, byAccount: map[string][]*monState{}, reconByID: map[string]uint64{}}
 }
 
@@ -61,6 +69,11 @@ func (s *state) head() uint64 { return uint64(len(s.entries)) }
 
 // addAccount adds a new account.
 func (s *state) addAccount(a *account) {
+	if len(s.acctIDs) >= maxAccounts {
+		panic("ledger: more accounts than journal lines can number")
+	}
+	a.num = uint32(len(s.acctIDs))
+	s.acctIDs = append(s.acctIDs, a.ID)
 	s.accounts[a.ID] = a
 	s.order = append(s.order, a.ID)
 	s.ix.addAccount(&a.Account)
@@ -301,7 +314,9 @@ func (t *txn) commit() {
 		t.st.transfers[id] = tr
 	}
 	t.commitMonitors()
-	t.st.entries = append(t.st.entries, t.entries...)
+	for i := range t.entries {
+		t.st.appendEntry(&t.entries[i])
+	}
 	for _, e := range t.expiries {
 		heap.Push(&t.st.expiries, e)
 	}

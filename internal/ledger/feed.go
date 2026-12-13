@@ -249,7 +249,7 @@ func (l *Ledger) Entries(f EntryFilter, after uint64, limit int) (EntryPage, err
 	// the entry that raised it, so the prefixes agree and stay valid after
 	// the lock is released.
 	l.mu.RLock()
-	journal := l.st.entries
+	journal := l.st.journal()
 	var alerts []alertRec
 	if f.Alerts != AlertsOff {
 		alerts = l.st.alerts
@@ -262,7 +262,7 @@ func (l *Ledger) Entries(f EntryFilter, after uint64, limit int) (EntryPage, err
 		}
 	}
 	l.mu.RUnlock()
-	head := uint64(len(journal))
+	head := journal.head()
 	if after > head {
 		return EntryPage{}, errf(CodeInvalid, "after_seq %d is after the newest entry %d", after, head)
 	}
@@ -295,9 +295,12 @@ func (l *Ledger) Entries(f EntryFilter, after uint64, limit int) (EntryPage, err
 
 	budget := feedScanBudget(limit)
 	scanned := 0
+	var ent Entry
+	var buf []Line
 	for seq, ok := next(); ok; seq, ok = next() {
 		l.feedStep(seq)
-		e := &journal[seq-1]
+		e := &ent
+		buf = journal.read(seq, e, buf)
 		var raised []BalanceAlert
 		if alerts != nil {
 			for ai < len(alerts) && alerts[ai].entry < seq {
@@ -325,7 +328,7 @@ func (l *Ledger) Entries(f EntryFilter, after uint64, limit int) (EntryPage, err
 				page.Next = page.Entries[limit-1].Seq
 				return page, nil
 			}
-			page.Entries = append(page.Entries, *e)
+			page.Entries = append(page.Entries, journal.entry(seq))
 			if page.Alerts != nil {
 				page.Alerts = append(page.Alerts, raised)
 			}
@@ -477,19 +480,19 @@ func ParseEntryKinds(s string) ([]EntryKind, error) {
 // never changes once committed. An export walks the whole journal through
 // one, so it never delays a commit, however long its client takes to read.
 type Journal struct {
-	entries []Entry
-	step    func(seq uint64)
+	j    journal
+	step func(seq uint64)
 }
 
 // Journal returns the journal as of now.
 func (l *Ledger) Journal() Journal {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	return Journal{entries: l.st.entries, step: l.feedStep}
+	return Journal{j: l.st.journal(), step: l.feedStep}
 }
 
 // Head is the sequence of the newest entry in the journal, 0 when empty.
-func (j Journal) Head() uint64 { return uint64(len(j.entries)) }
+func (j Journal) Head() uint64 { return j.j.head() }
 
 // Each calls fn for every entry whose time is in [from, to), oldest first,
 // and stops at the first error fn returns. A zero from or to leaves that
@@ -497,15 +500,20 @@ func (j Journal) Head() uint64 { return uint64(len(j.entries)) }
 // stamps them may step back, so every entry is examined. fn must not
 // modify the entry or keep it after it returns.
 func (j Journal) Each(from, to time.Time, fn func(e *Entry) error) error {
-	for i := range j.entries {
-		e := &j.entries[i]
+	var e Entry
+	var buf []Line
+	for seq := uint64(1); seq <= j.j.head(); seq++ {
 		if j.step != nil {
-			j.step(e.Seq)
+			j.step(seq)
 		}
-		if !from.IsZero() && e.Time.Before(from) || !to.IsZero() && !e.Time.Before(to) {
+		if t := j.j.time(seq); !from.IsZero() && t.Before(from) || !to.IsZero() && !t.Before(to) {
 			continue
 		}
-		if err := fn(e); err != nil {
+		buf = j.j.read(seq, &e, buf)
+		if len(e.Lines) == 0 {
+			e.Lines = nil // as committed: an extend_pending entry has none
+		}
+		if err := fn(&e); err != nil {
 			return err
 		}
 	}

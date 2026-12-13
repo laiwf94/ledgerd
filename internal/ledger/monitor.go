@@ -485,7 +485,7 @@ func (f *AlertFilter) matches(a *alertRec) bool {
 // under the read lock stay valid after it is released.
 type alertSource struct {
 	l       *Ledger
-	journal []Entry
+	journal journal
 	accts   map[string]alertAccount
 }
 
@@ -509,10 +509,9 @@ func (src *alertSource) account(id string) alertAccount {
 
 // expand builds the alert numbered seq.
 func (src *alertSource) expand(seq uint64, r *alertRec) BalanceAlert {
-	e := &src.journal[r.entry-1]
 	a := src.account(r.def.account)
-	al := BalanceAlert{Seq: seq, Time: e.Time, Event: AlertCleared, Monitor: r.def.id, MonitorFrom: r.def.from, Account: r.def.account,
-		Currency: a.cur, Condition: r.def.cond, EntrySeq: r.entry, TransferID: e.TransferID}
+	al := BalanceAlert{Seq: seq, Time: src.journal.time(r.entry), Event: AlertCleared, Monitor: r.def.id, MonitorFrom: r.def.from,
+		Account: r.def.account, Currency: a.cur, Condition: r.def.cond, EntrySeq: r.entry, TransferID: src.journal.transferID(r.entry)}
 	if r.up {
 		al.Event = AlertTriggered
 	}
@@ -559,7 +558,7 @@ func (l *Ledger) Alerts(f AlertFilter, after uint64, limit int) (AlertPage, erro
 		return AlertPage{}, err
 	}
 	l.mu.RLock()
-	alerts, journal := l.st.alerts, l.st.entries
+	alerts, journal := l.st.alerts, l.st.journal()
 	l.mu.RUnlock()
 	src := alertSource{l: l, journal: journal, accts: map[string]alertAccount{}}
 	head := uint64(len(alerts))
@@ -604,8 +603,8 @@ func (l *Ledger) AlertHead() uint64 {
 // monitor's account, say triggered exactly when the condition holds of the
 // balance the account's history has after that line, and alternate per
 // monitor.
-func monitorProblems(monitors map[string]monState, alerts []alertRec, entries []Entry, acct func(id string) *acctCheck, bad func(string, ...any)) {
-	head := uint64(len(entries))
+func monitorProblems(monitors map[string]monState, alerts []alertRec, j *journal, acct func(id string) *acctCheck, bad func(string, ...any)) {
+	head := j.head()
 	if len(monitors) > MaxMonitors {
 		bad("%d balance monitors, more than %d", len(monitors), MaxMonitors)
 	}
@@ -624,12 +623,11 @@ func monitorProblems(monitors map[string]monState, alerts []alertRec, entries []
 			return
 		}
 		prevEntry = al.entry
-		e := &entries[al.entry-1]
 		a := acct(al.def.account)
 		switch {
 		case al.def.cond.validate() != nil || al.entry < al.def.from:
 			bad("balance alert %d comes from an invalid monitor or one created after entry %d", seq, al.entry)
-		case int(al.line) >= len(e.Lines) || e.Lines[al.line].Account != al.def.account || a == nil:
+		case int(al.line) >= j.lineCount(al.entry) || j.line(al.entry, int(al.line)).Account != al.def.account || a == nil:
 			bad("balance alert %d names line %d of entry %d, which is not on account %s", seq, al.line, al.entry, al.def.account)
 		default:
 			b, ok := rowBalance(&a.hist, al.entry, int(al.line))

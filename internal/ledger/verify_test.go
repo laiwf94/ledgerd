@@ -390,7 +390,7 @@ func TestStateDiff(t *testing.T) {
 		"accounts, the log":           func(l *Ledger) { delete(l.st.accounts, "a"); delete(l.st.accounts, "b") },
 		"transfer":                    func(l *Ledger) { l.st.transfers[anyID(l.st.transfers, "")].Reference = "forged" },
 		"transfers, the log":          func(l *Ledger) { delete(l.st.transfers, anyID(l.st.transfers, "")) },
-		"journal entry 1":             func(l *Ledger) { l.st.entries[0].Kind = "forged" },
+		"journal entry 1":             func(l *Ledger) { editEntry(l.st, 1, func(e *Entry) { e.Kind = KindReversal }) },
 		"open pending":                func(l *Ledger) { l.st.open++ },
 		"timeouts differ":             func(l *Ledger) { l.st.expiries = nil },
 		"idempotency key":             func(l *Ledger) { clear(l.idem) },

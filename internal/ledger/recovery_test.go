@@ -328,7 +328,7 @@ func TestInvariantCheckerFindsDamage(t *testing.T) {
 	}{
 		"balance":   {func(st *state) { st.accounts["alice"].bal.CreditsPosted++ }, "does not match its journal"},
 		"version":   {func(st *state) { st.accounts["alice"].version++ }, "version"},
-		"entry":     {func(st *state) { st.entries[0].Lines[0].Posted++ }, "does not balance"},
+		"entry":     {func(st *state) { editEntry(st, 1, func(e *Entry) { e.Lines[0].Posted++ }) }, "does not balance"},
 		"limit":     {func(st *state) { st.accounts["alice"].NonPositive = true }, "may not go positive"},
 		"overdraft": {func(st *state) { st.accounts["alice"].bal.DebitsPending += 10_000 }, "may not go negative"},
 		"open":      {func(st *state) { st.open++ }, "open pending count"},

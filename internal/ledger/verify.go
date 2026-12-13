@@ -348,9 +348,9 @@ func stateDiff(l *Ledger, s *snapshot, st *state) string {
 	switch {
 	case l.st.head() != s.head:
 		return fmt.Sprintf("the log is at journal head %d, the snapshot at %d", l.st.head(), s.head)
-	case len(l.st.accounts) != len(st.accounts) || !reflect.DeepEqual(l.st.accounts, st.accounts):
+	case len(l.st.accounts) != len(st.accounts) || differentAccount(l.st.accounts, st.accounts) != "":
 		for id, a := range l.st.accounts {
-			if b, ok := st.accounts[id]; !ok || !reflect.DeepEqual(a, b) {
+			if b, ok := st.accounts[id]; !ok || !sameAccount(a, b) {
 				return fmt.Sprintf("account %s differs", id)
 			}
 		}
@@ -362,13 +362,8 @@ func stateDiff(l *Ledger, s *snapshot, st *state) string {
 			}
 		}
 		return fmt.Sprintf("the snapshot holds %d transfers, the log %d", len(st.transfers), len(l.st.transfers))
-	case !reflect.DeepEqual(l.st.entries, st.entries):
-		for i := range l.st.entries {
-			if !reflect.DeepEqual(l.st.entries[i], st.entries[i]) {
-				return fmt.Sprintf("journal entry %d differs", i+1)
-			}
-		}
-		return "the journals differ"
+	case journalDiff(l.st.journal(), st.journal()) != 0:
+		return fmt.Sprintf("journal entry %d differs", journalDiff(l.st.journal(), st.journal()))
 	case l.st.open != st.open:
 		return fmt.Sprintf("the snapshot has %d open pending transfers, the log %d", st.open, l.st.open)
 	case !reflect.DeepEqual(liveExpiries(l.st), liveExpiries(st)):
@@ -501,4 +496,42 @@ func (v *verifier) judgeSnapshots() {
 			v.repairable("%s has no record in the log; the server never reads it, delete it", sr.Name)
 		}
 	}
+}
+
+// sameAccount compares two accounts as clients see them. The number the
+// journal knows an account by is left out: it is the order accounts were
+// added in, which a snapshot does not keep.
+func sameAccount(a, b *account) bool {
+	x, y := *a, *b
+	x.num, y.num = 0, 0
+	return reflect.DeepEqual(&x, &y)
+}
+
+// differentAccount returns the ID of an account of a that b lacks or holds
+// differently, or "".
+func differentAccount(a, b map[string]*account) string {
+	for id, x := range a {
+		if y, ok := b[id]; !ok || !sameAccount(x, y) {
+			return id
+		}
+	}
+	return ""
+}
+
+// journalDiff returns the sequence of the first entry a and b hold
+// differently, counting an entry only one of them has, or 0 when they hold
+// the same entries.
+func journalDiff(a, b journal) uint64 {
+	var x, y Entry
+	var bx, by []Line
+	for seq := uint64(1); seq <= max(a.head(), b.head()); seq++ {
+		if seq > a.head() || seq > b.head() {
+			return seq
+		}
+		bx, by = a.read(seq, &x, bx), b.read(seq, &y, by)
+		if !reflect.DeepEqual(x, y) {
+			return seq
+		}
+	}
+	return 0
 }

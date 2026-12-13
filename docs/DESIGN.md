@@ -2515,7 +2515,7 @@ accounts, so all of these also cross power cuts and snapshots.
 | API keys | 1,000 keys, 64 account prefixes each, key file 1 MiB | Every request compares its token with every key in constant time; a reload of 1,000 keys takes about 3 ms. |
 | Rate limit | 0 (none) to 1,000,000 requests a second, burst 1 to 1,000,000; one bucket per limited key | Token buckets live in memory, one per key in the current set. |
 | Request deadline | 5 s | A timed-out write may still commit; retry with the key to find out. |
-| Accounts, open pending transfers, idempotency keys | No cap unless `LEDGERD_MAX_ACCOUNTS`, `LEDGERD_MAX_OPEN_TRANSFERS` or `LEDGERD_MAX_IDEMPOTENCY_KEYS` sets one (up to 2^40) | Everything the ledger holds is in memory; a cap turns running out of it into a clean refusal. See [Caps on what the ledger holds](#caps-on-what-the-ledger-holds). |
+| Accounts, open pending transfers, idempotency keys | No cap unless `LEDGERD_MAX_ACCOUNTS`, `LEDGERD_MAX_OPEN_TRANSFERS` or `LEDGERD_MAX_IDEMPOTENCY_KEYS` sets one (up to 2^40); accounts stop at 2^32 - 1 whatever the cap, since journal lines number them in 32 bits | Everything the ledger holds is in memory; a cap turns running out of it into a clean refusal. See [Caps on what the ledger holds](#caps-on-what-the-ledger-holds). |
 
 ### Caps on what the ledger holds
 
@@ -2570,38 +2570,81 @@ process, the snapshot size and the startup time:
 $ go test -run=^$ -bench=Scale -benchtime=5000000x -timeout=60m ./internal/ledger/
 ```
 
-Medians of 3 on a 4 vCPU 2.1 GHz Xeon VM with 16 GB of memory:
+Medians of 3 on a 4 vCPU Xeon VM with 16 GB of memory, before and after
+the journal went compact (next section):
 
-| Entries | Live heap per entry, built / reopened | Peak RSS | Snapshot per entry | Startup from the snapshot | Of which the invariant check |
-|--:|--:|--:|--:|--:|--:|
-| 1,000,000 | 870 B / 814 B | 1.26 GB | 217 B | 5.3 s | 1.8 s |
-| 5,000,000 | 841 B / 789 B | 5.8 GB | 217 B | 28.7 s | 10.4 s |
+| Entries | Journal | Live heap per entry, built / reopened | Peak RSS | Snapshot per entry | Startup from the snapshot | Of which the invariant check |
+|--:|---|--:|--:|--:|--:|--:|
+| 1,000,000 | `Entry` values (2.1 GHz) | 870 B / 814 B | 1.26 GB | 217 B | 5.3 s | 1.8 s |
+| 1,000,000 | compact (2.3 GHz) | 693 B / 662 B | 0.94 GB | 217 B | 4.8 s | 1.8 s |
+| 5,000,000 | `Entry` values (2.1 GHz) | 841 B / 789 B | 5.8 GB | 217 B | 28.7 s | 10.4 s |
+| 5,000,000 | compact (2.3 GHz) | 668 B / 637 B | 4.47 GB | 217 B | 26.3 s | 10.0 s |
 
 Peak RSS covers the whole run: the built ledger and, after it is closed,
 the reopened one, plus the collector's headroom. A heap profile of the
 reopened 1,000,000-entry ledger (`-scale.heapprofile`) attributes the
-814 bytes an entry costs like this:
+662 bytes an entry costs like this (the profile samples, so rows are
+within a few bytes):
 
 | What | Bytes per entry |
 |---|--:|
-| The `Transfer` struct (208 bytes in a 224-byte size class, plus slack) | 213 |
-| Its two postings | 138 |
-| The `Entry` in the journal slice (128 bytes plus slice growth) | 130 |
-| The entry's two lines | 122 |
-| The transfers map | 53 |
-| The transfer ID string | 30 |
-| Secondary indexes (by state, currency and account) | 43 |
-| The transfer's entry references | 23 |
-| Account history (two rows, delta-encoded) | 17 |
+| The `Transfer` struct (208 bytes in a 224-byte size class) | 223 |
+| Its two postings | 137 |
+| The transfers map | 58 |
+| The entry's slot in the journal (`jentry`, 64 bytes) | 64 |
+| The entry's two lines (`jline`, 24 bytes each, carved from slabs) | 48 |
+| Secondary indexes (by state, currency and account) | 46 |
+| The transfer ID string | 32 |
+| The transfer's entry references | 29 |
+| Account history (two rows, delta-encoded) | 14 |
 
-Three quarters of it is the transfer and its entry each holding the same
-two legs in their own shape: a transfer's postings and its first entry's
-lines carry the same accounts, directions and amounts. At this rate a 50
-million entry ledger needs about 40 GB of heap and, at the measured 5.7 µs
-per entry, about 5 minutes to start, so it does not fit the 16 GB machine
-these figures come from; cutting the per-entry cost is the next step. The
-caps above already bound accounts, open transfers and keys; the journal
-itself grows with every entry.
+Before the change the entry and its lines took 252 of 814 bytes; they
+now take 112. What is left is mostly the transfer: its struct, postings,
+map slot, ID and entry references come to about 480 bytes, and its
+postings still repeat the legs its first entry holds. At 637 bytes a 50
+million entry ledger needs about 32 GB of heap, so it still does not fit
+the 16 GB machine these figures come from; a compact transfer is the next
+step. The caps above already bound accounts, open transfers and keys; the
+journal itself grows with every entry.
+
+### The compact journal
+
+Committed entries are not kept as `Entry` values. An `Entry` is 128 bytes
+and each of its lines 64 more, nearly all of it string headers: every line
+carries its account ID, direction and currency, every entry its kind,
+transfer ID and currency. The journal (`internal/ledger/journal.go`)
+holds a `jentry` of 64 bytes per entry and a `jline` of 24 bytes per line:
+
+| Field | Held as |
+|---|---|
+| Sequence | the position in the journal |
+| Time | Unix nanoseconds in an `int64`; a time outside 1678 to 2262 goes in the overflow record |
+| Kind | a small integer |
+| Transfer ID | a string sharing the transfer's copy |
+| Currency | a 32-bit number in the ledger's currency table |
+| Lines | a slice of `jline`, carved from 4,096-line slabs; nil for `extend_pending` |
+| A line's account | a 32-bit number: the order accounts were added in, in a table of IDs kept beside the journal |
+| A line's direction | a bool |
+| Timeout, rate, lines in a second currency | one pointer to an overflow record, nil on every other entry, so a plain entry allocates nothing of its own |
+
+The writer still builds entries as `Entry` values in its transaction and
+converts them as it commits, after the accounts the same commit creates.
+Readers build `Entry` values back: the feed, the export, statements and
+the invariant checker read fields or fill one reused `Entry` per entry
+without allocating, and anything handed to a client is a fresh copy, so
+the API and the snapshot format are unchanged. The tables are append-only,
+like the journal, so a journal taken under the read lock is read without
+it. Account numbers are not stored anywhere on disk: a snapshot names
+accounts by ID and numbers them in the order it loads them, so `ledgerd
+verify` compares journals entry by entry as clients see them, not number
+by number. Because numbers are 32 bits, a ledger holds at most
+4,294,967,295 accounts and refuses the next with `resource_exhausted`,
+whatever `LEDGERD_MAX_ACCOUNTS` says.
+
+The write path is no slower: one client commits 88,500 transfers/s in
+memory and 15,400/s on disk against 82,900/s and 13,700/s before (medians
+of 5, `BenchmarkInMemory` and `BenchmarkWritePath`), still with 6
+allocations per transfer.
 
 ## API keys and scopes
 

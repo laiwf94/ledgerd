@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/bits"
 	"sort"
+	"time"
 )
 
 // maxViolations caps the report so a badly broken ledger can't produce an
@@ -41,7 +42,7 @@ func (w *wide) add(v int64) {
 type frozen struct {
 	st        *state
 	head      uint64
-	entries   []Entry  // st.entries[:head]
+	j         journal  // the journal as of head
 	ids       []string // st.order as of head
 	open      int
 	transfers int
@@ -153,8 +154,8 @@ func (l *Ledger) freeze() *frozen {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	st := l.st
-	n, na := len(st.entries), len(st.order)
-	v := &frozen{st: st, head: uint64(n), entries: st.entries[:n:n], ids: st.order[:na:na], open: st.open,
+	na := len(st.order)
+	v := &frozen{st: st, head: st.head(), j: st.journal(), ids: st.order[:na:na], open: st.open,
 		transfers: len(st.transfers), accounts: map[string]accountImage{}, replaced: map[string]*Transfer{},
 		hooks: make(map[string]*Webhook, len(st.hooks)), hookGen: st.hookGen}
 	for id, h := range st.hooks {
@@ -304,15 +305,36 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 		index[accts[i].id] = i
 	}
 
+	// byNum finds an account's check by the number journal lines name it
+	// by, or holds -1 for an account the view does not list.
+	byNum := make([]int, len(v.j.accts))
+	for n, id := range v.j.accts {
+		if k, ok := index[id]; ok {
+			byNum[n] = k
+		} else {
+			byNum[n] = -1
+		}
+	}
+
 	// The journal prefix never changes, so it needs no lock.
 	var tids []string
-	for i, e := range v.entries {
-		if e.Seq != uint64(i+1) {
-			bad("entry %d has sequence %d", i+1, e.Seq)
+	var ent Entry
+	var buf []Line
+	for seq := uint64(1); seq <= v.head; seq++ {
+		je := v.j.at(seq)
+		kind := entryKinds[je.kind&kindMask]
+		if kind == KindPosted || kind == KindPending || kind == KindReversal {
+			tids = append(tids, je.tid)
 		}
-		if e.Kind == KindPosted || e.Kind == KindPending || e.Kind == KindReversal {
-			tids = append(tids, e.TransferID)
+		if je.more == nil && len(je.lines) > 0 && kind != KindExtendPending && kind != KindIncreasePending {
+			// Most entries: lines in one currency, no rate, no timeout.
+			// Checked straight from the compact form, which is all
+			// entryFXProblem and the timeout rule need to know of them.
+			plainEntryProblems(&v.j, seq, je, accts, byNum, bad)
+			continue
 		}
+		buf = v.j.read(seq, &ent, buf)
+		e := &ent
 		if extend := e.Kind == KindExtendPending; extend != (len(e.Lines) == 0) || extend == e.ExpiresAt.IsZero() {
 			bad("entry %d (%s) has %d lines and timeout %v; only an extend_pending entry has a timeout, and it alone has no lines",
 				e.Seq, e.Kind, len(e.Lines), e.ExpiresAt)
@@ -371,7 +393,7 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 				break
 			}
 		}
-		if msg := entryFXProblem(&e, other, func(j int) bool {
+		if msg := entryFXProblem(e, other, func(j int) bool {
 			k, ok := index[e.Lines[j].Account]
 			return ok && accts[k].exchange
 		}); msg != "" {
@@ -403,11 +425,11 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 		var run, prev Balance
 		c := a.hist.from(0)
 		for r, ok := c.next(); ok; r, ok = c.next() {
-			if r.seq == 0 || r.seq > v.head || r.line >= len(v.entries[r.seq-1].Lines) || v.entries[r.seq-1].Lines[r.line].Account != id {
+			if r.seq == 0 || r.seq > v.head || r.line >= v.j.lineCount(r.seq) || v.j.line(r.seq, r.line).Account != id {
 				bad("account %s has a history row that points at the wrong entry", id)
 				break
 			}
-			ln := v.entries[r.seq-1].Lines[r.line]
+			ln := v.j.line(r.seq, r.line)
 			if ln.Direction == Debit {
 				run.DebitsPosted += ln.Posted
 				run.DebitsPending += ln.Pending
@@ -425,7 +447,7 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 			}
 			prev = run
 			if c := statusAt(a.life, r.seq-1); c != nil {
-				k := v.entries[r.seq-1].Kind
+				k := v.j.kind(r.seq)
 				if c.status == StatusClosed || (c.status == StatusFrozen && k != KindVoidPending && k != KindExpirePending) {
 					bad("account %s was %s when entry %d (%s) touched it", id, c.status, r.seq, k)
 					break
@@ -510,10 +532,10 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 			if tr.State == StatePending {
 				open++
 			}
-			if msg := holdProblem(tr, v.entries); msg != "" {
+			if msg := holdProblem(tr, &v.j); msg != "" {
 				bad("transfer %s %s", id, msg)
 			}
-			if msg := transferFXProblem(tr, v.entries, func(id string) string {
+			if msg := transferFXProblem(tr, &v.j, func(id string) string {
 				if k, ok := index[id]; ok {
 					return accts[k].cur
 				}
@@ -577,7 +599,7 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 		bad("open pending count is %d but %d transfers are pending", v.open, open)
 	}
 	hookProblems(v.hooks, v.hookGen, v.head, bad)
-	monitorProblems(l.frozenMonitors(v), v.alerts, v.entries, func(id string) *acctCheck {
+	monitorProblems(l.frozenMonitors(v), v.alerts, &v.j, func(id string) *acctCheck {
 		if k, ok := index[id]; ok {
 			return &accts[k]
 		}
@@ -592,7 +614,7 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 		}
 	}
 	l.mu.RUnlock()
-	reconStateProblems(runs, func(id string) (uint64, bool) { n, ok := numbers[id]; return n, ok }, reconJournal{entries: v.entries,
+	reconStateProblems(runs, func(id string) (uint64, bool) { n, ok := numbers[id]; return n, ok }, reconJournal{j: v.j,
 		account: func(id string) *Account {
 			k, ok := index[id]
 			if !ok {
@@ -650,6 +672,42 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 	return v.head, out
 }
 
+// plainEntryProblems checks an entry with no overflow record, which has
+// lines in its own currency only: they balance, and each posts to a listed
+// account in that currency, whose folded totals it adds to.
+func plainEntryProblems(j *journal, seq uint64, je *jentry, accts []acctCheck, byNum []int, bad func(string, ...any)) {
+	cur := j.curs[je.cur]
+	var dp, cp, dq, cq wide
+	for i := range je.lines {
+		jl := &je.lines[i]
+		var b *Balance
+		var scratch Balance
+		k := byNum[jl.acct]
+		if k >= 0 {
+			b = &accts[k].folded
+		} else {
+			b = &scratch
+		}
+		if jl.credit {
+			cp.add(jl.posted)
+			cq.add(jl.pending)
+			b.CreditsPosted += jl.posted
+			b.CreditsPending += jl.pending
+		} else {
+			dp.add(jl.posted)
+			dq.add(jl.pending)
+			b.DebitsPosted += jl.posted
+			b.DebitsPending += jl.pending
+		}
+		if k < 0 || accts[k].cur != cur {
+			bad("entry %d posts to %s, which does not exist or holds another currency", seq, j.accts[jl.acct])
+		}
+	}
+	if dp != cp || dq != cq {
+		bad("entry %d does not balance", seq)
+	}
+}
+
 // entryFXProblem checks an entry's rate: only an entry that creates a
 // transfer carries one, it does exactly when its lines are in two currencies,
 // its base is the entry's currency and its quote the other, and a posted or
@@ -679,7 +737,7 @@ func entryFXProblem(e *Entry, other string, exchange func(int) bool) string {
 // account's currency, only a multi-currency transfer names a currency on a
 // posting and it is the rate's quote, and the rate is the one the entry that
 // created the transfer carries. currencyOf returns an account's currency.
-func transferFXProblem(tr *Transfer, entries []Entry, currencyOf func(string) string) string {
+func transferFXProblem(tr *Transfer, j *journal, currencyOf func(string) string) string {
 	for i := range tr.Postings {
 		p := &tr.Postings[i]
 		if p.Currency != "" && (tr.FX == nil || p.Currency != tr.FX.Quote) {
@@ -692,11 +750,11 @@ func transferFXProblem(tr *Transfer, entries []Entry, currencyOf func(string) st
 	if tr.FX != nil && len(currenciesOf(tr.Postings)) != 2 {
 		return fmt.Sprintf("has a rate but all its postings are in %s", tr.Currency)
 	}
-	if len(tr.Entries) == 0 || tr.Entries[0].Seq == 0 || tr.Entries[0].Seq > uint64(len(entries)) {
+	if len(tr.Entries) == 0 || tr.Entries[0].Seq == 0 || tr.Entries[0].Seq > j.head() {
 		return "" // holdProblem reports it
 	}
-	if !sameFX(tr.FX, entries[tr.Entries[0].Seq-1].FX) {
-		return fmt.Sprintf("has rate %+v but the entry that created it has %+v", tr.FX, entries[tr.Entries[0].Seq-1].FX)
+	if fx := j.fx(tr.Entries[0].Seq); !sameFX(tr.FX, fx) {
+		return fmt.Sprintf("has rate %+v but the entry that created it has %+v", tr.FX, fx)
 	}
 	return ""
 }
@@ -730,21 +788,20 @@ func balancingProblem(tr *Transfer) bool {
 // of a hold reserves exactly what its pending and increase entries put on its
 // account, and the timeout is the one the last extension set. It returns ""
 // when all of that holds.
-func holdProblem(tr *Transfer, entries []Entry) string {
+func holdProblem(tr *Transfer, j *journal) string {
 	hold := len(tr.Entries) > 0 && tr.Entries[0].Kind == KindPending
 	var reserved []int64
 	if hold {
 		reserved = make([]int64, len(tr.Postings))
 	}
-	var extended *Entry
+	var extended time.Time // the timeout the last extension set
 	open := hold
 	for k, ref := range tr.Entries {
-		if ref.Seq == 0 || ref.Seq > uint64(len(entries)) {
+		if ref.Seq == 0 || ref.Seq > j.head() {
 			return fmt.Sprintf("lists entry %d, which is not in the journal", ref.Seq)
 		}
-		e := &entries[ref.Seq-1]
-		if e.TransferID != tr.ID || e.Kind != ref.Kind {
-			return fmt.Sprintf("lists entry %d as %s, but it is %s of %s", ref.Seq, ref.Kind, e.Kind, e.TransferID)
+		if tid, kind := j.transferID(ref.Seq), j.kind(ref.Seq); tid != tr.ID || kind != ref.Kind {
+			return fmt.Sprintf("lists entry %d as %s, but it is %s of %s", ref.Seq, ref.Kind, kind, tid)
 		}
 		switch ref.Kind {
 		case KindIncreasePending, KindExtendPending:
@@ -752,10 +809,11 @@ func holdProblem(tr *Transfer, entries []Entry) string {
 				return fmt.Sprintf("has a %s entry %d while it is not an open hold", ref.Kind, ref.Seq)
 			}
 			if ref.Kind == KindExtendPending {
-				if extended != nil && !e.ExpiresAt.After(extended.ExpiresAt) {
+				at := j.expiresAt(ref.Seq)
+				if !extended.IsZero() && !at.After(extended) {
 					return fmt.Sprintf("extension %d does not move its timeout later", ref.Seq)
 				}
-				extended = e
+				extended = at
 			}
 		case KindPostPending, KindVoidPending, KindExpirePending:
 			open = false
@@ -764,7 +822,8 @@ func holdProblem(tr *Transfer, entries []Entry) string {
 		if !hold || (ref.Kind != KindPending && ref.Kind != KindIncreasePending) {
 			continue
 		}
-		for _, ln := range e.Lines {
+		for n := range j.lineCount(ref.Seq) {
+			ln := j.line(ref.Seq, n)
 			found := false
 			for i, p := range tr.Postings {
 				if p.Account == ln.Account && p.Direction == ln.Direction {
@@ -783,8 +842,8 @@ func holdProblem(tr *Transfer, entries []Entry) string {
 			return fmt.Sprintf("posting to %s holds %d but its entries reserved %d", p.Account, p.Amount, reserved[i])
 		}
 	}
-	if extended != nil && !tr.ExpiresAt.Equal(extended.ExpiresAt) {
-		return fmt.Sprintf("expires at %v but its last extension set %v", tr.ExpiresAt, extended.ExpiresAt)
+	if !extended.IsZero() && !tr.ExpiresAt.Equal(extended) {
+		return fmt.Sprintf("expires at %v but its last extension set %v", tr.ExpiresAt, extended)
 	}
 	return ""
 }
