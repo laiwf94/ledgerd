@@ -251,25 +251,24 @@ func BenchmarkIndexes(b *testing.B) {
 	st := l.st
 	ids := slices.Clone(st.order)
 	slices.Sort(ids)
-	// readSnapshot knows each entry's transfer without a map lookup.
-	owner := make([]*Transfer, st.head())
-	for _, tr := range st.transfers {
-		for _, ref := range tr.Entries {
-			owner[ref.Seq-1] = tr
-		}
+	// readSnapshot knows which entries create a transfer without a lookup.
+	var created []uint64
+	for tr := range st.transfers() {
+		created = append(created, createdAt(tr))
 	}
+	slices.Sort(created)
 	rebuild := func() *indexes {
 		ix := newIndexes()
 		for _, id := range ids {
 			ix.addAccount(&st.accounts[id].Account)
 		}
-		created := make([]*Transfer, 0, len(st.transfers))
-		for k, tr := range owner {
-			if createdAt(tr) == uint64(k+1) {
-				created = append(created, tr)
+		v := st.xview()
+		ix.addTransfers(func(fill func(*Transfer)) {
+			var box plainBox
+			for _, seq := range created {
+				fill(v.at(seq, &box))
 			}
-		}
-		ix.addTransfers(created)
+		})
 		return ix
 	}
 	var keep *indexes
@@ -289,6 +288,6 @@ func BenchmarkIndexes(b *testing.B) {
 	if d := indexDiff(keep, st.ix); d != "" {
 		b.Fatal(d)
 	}
-	b.ReportMetric(float64(after.HeapAlloc-before.HeapAlloc)/float64(len(st.transfers)), "heap-B/transfer")
-	b.ReportMetric(float64(len(st.transfers)), "transfers")
+	b.ReportMetric(float64(after.HeapAlloc-before.HeapAlloc)/float64(st.transferCount()), "heap-B/transfer")
+	b.ReportMetric(float64(st.transferCount()), "transfers")
 }

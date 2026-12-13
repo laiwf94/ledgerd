@@ -151,7 +151,7 @@ func sameState(t testing.TB, what string, a, b *Ledger) {
 	if len(a.st.accounts) != len(b.st.accounts) || differentAccount(a.st.accounts, b.st.accounts) != "" {
 		t.Fatalf("%s: accounts differ", what)
 	}
-	if !reflect.DeepEqual(a.st.transfers, b.st.transfers) {
+	if a.st.transferCount() != b.st.transferCount() || differentTransfer(a.st, b.st) != "" {
 		t.Fatalf("%s: transfers differ", what)
 	}
 	if journalDiff(a.st.journal(), b.st.journal()) != 0 {

@@ -385,12 +385,12 @@ func TestCheckerFindsHoldDamage(t *testing.T) {
 		want  string
 	}
 	setTransfer := func(st *state, id string, f func(*Transfer)) {
-		c := st.transfers[id].clone()
+		c := mustTransfer(st, id).clone()
 		f(c)
-		st.transfers[id] = c
+		st.putTransfer(c)
 	}
 	entryOf := func(st *state, id string, k EntryKind, f func(e *Entry)) {
-		for _, r := range st.transfers[id].Entries {
+		for _, r := range mustTransfer(st, id).Entries {
 			if r.Kind == k {
 				editEntry(st, r.Seq, f)
 				return
@@ -432,7 +432,7 @@ func TestCheckerFindsHoldDamage(t *testing.T) {
 		}, "which is not in the journal"},
 		{"extension that moves the timeout back", func(st *state, h string) {
 			var last time.Time
-			for _, r := range st.transfers[h].Entries {
+			for _, r := range mustTransfer(st, h).Entries {
 				if r.Kind == KindExtendPending {
 					if !last.IsZero() {
 						editEntry(st, r.Seq, func(e *Entry) { e.ExpiresAt = last })
@@ -484,9 +484,9 @@ func TestCheckerFindsHoldDamage(t *testing.T) {
 				ent.ExpiresAt = time.Unix(2_000_000_000, 0)
 			}
 			st.appendEntry(&ent)
-			tr := st.transfers[id].clone()
+			tr := mustTransfer(st, id).clone()
 			tr.Entries = append(tr.Entries, EntryRef{Seq: seq, Kind: c.k})
-			st.transfers[id] = tr
+			st.putTransfer(tr)
 			e.l.mu.Unlock()
 			if v := strings.Join(e.l.CheckInvariants(), "; "); !strings.Contains(v, "while it is not an open hold") {
 				t.Fatalf("violations %q", v)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -104,7 +105,7 @@ func bruteTransfers(l *Ledger, f TransferFilter, desc bool) []string {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	var all []*Transfer
-	for _, tr := range l.st.transfers {
+	for tr := range l.st.transfers() {
 		if refMatches(f, tr) {
 			all = append(all, tr)
 		}
@@ -181,7 +182,7 @@ func TestListTransfersMatchesAScan(t *testing.T) {
 		}
 		for _, tr := range p.Transfers {
 			one, err := e.l.Transfer(tr.ID)
-			if err != nil || one != tr {
+			if err != nil || !reflect.DeepEqual(one, tr) {
 				t.Fatalf("%s: %s listed differs from a read: %v", stage, tr.ID, err)
 			}
 		}

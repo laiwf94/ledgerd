@@ -341,11 +341,11 @@ func TestCheckerFindsBalancingDamage(t *testing.T) {
 			id := e.do(balancing(true, false, dr("alice", 250), cr("bob", 250))).Transfer.ID
 			e.invariants()
 			e.l.mu.Lock()
-			tr := e.l.st.transfers[id].clone()
+			tr := mustTransfer(e.l.st, id).clone()
 			b := *tr.Balancing
 			tr.Balancing = &b
 			c.damage(&b, tr)
-			e.l.st.transfers[id] = tr
+			e.l.st.putTransfer(tr)
 			e.l.mu.Unlock()
 			v := strings.Join(e.l.CheckInvariants(), "; ")
 			if !strings.Contains(v, "transfer "+id+" says it balanced") {

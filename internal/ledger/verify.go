@@ -355,13 +355,11 @@ func stateDiff(l *Ledger, s *snapshot, st *state) string {
 			}
 		}
 		return fmt.Sprintf("the snapshot holds %d accounts, the log %d", len(st.accounts), len(l.st.accounts))
-	case len(l.st.transfers) != len(st.transfers) || !reflect.DeepEqual(l.st.transfers, st.transfers):
-		for id, a := range l.st.transfers {
-			if b, ok := st.transfers[id]; !ok || !reflect.DeepEqual(a, b) {
-				return fmt.Sprintf("transfer %s differs", id)
-			}
+	case l.st.transferCount() != st.transferCount() || differentTransfer(l.st, st) != "":
+		if id := differentTransfer(l.st, st); id != "" {
+			return fmt.Sprintf("transfer %s differs", id)
 		}
-		return fmt.Sprintf("the snapshot holds %d transfers, the log %d", len(st.transfers), len(l.st.transfers))
+		return fmt.Sprintf("the snapshot holds %d transfers, the log %d", st.transferCount(), l.st.transferCount())
 	case journalDiff(l.st.journal(), st.journal()) != 0:
 		return fmt.Sprintf("journal entry %d differs", journalDiff(l.st.journal(), st.journal()))
 	case l.st.open != st.open:
@@ -411,11 +409,23 @@ func stateDiff(l *Ledger, s *snapshot, st *state) string {
 	return ""
 }
 
+// differentTransfer returns the ID of a transfer a holds that b does not
+// hold, or holds differently, or "".
+func differentTransfer(a, b *state) string {
+	var boxA, boxB plainBox
+	for tr := range a.transfersIn(&boxA) {
+		if o, ok := b.transferIn(tr.ID, &boxB); !ok || !reflect.DeepEqual(tr, o) {
+			return tr.ID
+		}
+	}
+	return ""
+}
+
 // liveExpiries lists the scheduled timeouts that still apply, sorted.
 func liveExpiries(st *state) []string {
 	var out []string
 	for _, e := range st.expiries {
-		if tr, ok := st.transfers[e.id]; ok && tr.State == StatePending && tr.ExpiresAt.Equal(e.at) {
+		if tr, ok := st.transfer(e.id); ok && tr.State == StatePending && tr.ExpiresAt.Equal(e.at) {
 			out = append(out, e.id+"@"+e.at.String())
 		}
 	}
@@ -467,7 +477,7 @@ func (v *verifier) finish(res *passResult) {
 		for _, b := range l.CheckIndexes() {
 			v.damage("replayed state has a bad secondary index: %s", b)
 		}
-		r.Head, r.Accounts, r.Transfers, r.OpenPending = l.st.head(), len(l.st.accounts), len(l.st.transfers), l.st.open
+		r.Head, r.Accounts, r.Transfers, r.OpenPending = l.st.head(), len(l.st.accounts), l.st.transferCount(), l.st.open
 	}
 }
 

@@ -103,6 +103,19 @@ current formats.
   accounts and refuses more with `resource_exhausted` (DESIGN.md, "The
   compact journal").
 
+- Transfers are held compactly in memory. A single-phase transfer, which
+  says nothing its journal entry does not, is now one 8-byte slot in a
+  sharded hash index of creating entries, built back from the entry when
+  read; references and metadata sit in a small side record, and every other
+  transfer is kept whole as before. At 5 million entries the heap falls from
+  637 to 214 bytes per entry and peak RSS from 4.47 GB to 2.32 GB; startup
+  is 28.5 s against 26.3 s, since the invariant check now builds each
+  transfer. 20 million entries run in 8.87 GB peak RSS and start in 132 s;
+  50 million do not fit 16 GB yet. The API, the snapshot format and the write
+  path's 6 allocations per transfer are unchanged. A snapshot whose plain
+  transfer disagrees with the entry that created it is refused on load
+  (DESIGN.md, "Compact transfers").
+
 - The write path allocates only what it hands on. The writer reuses one
   transaction from batch to batch, including the account copies whose
   fields commit copied back into the state, along with its batch, result

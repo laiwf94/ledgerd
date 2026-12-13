@@ -434,12 +434,12 @@ func TestConversionSurvivesRestart(t *testing.T) {
 // written.
 func TestCheckerFindsFXDamage(t *testing.T) {
 	setTransfer := func(st *state, id string, f func(*Transfer)) {
-		c := st.transfers[id].clone()
+		c := mustTransfer(st, id).clone()
 		f(c)
-		st.transfers[id] = c
+		st.putTransfer(c)
 	}
 	entry := func(st *state, id string, k int, f func(e *Entry)) {
-		editEntry(st, st.transfers[id].Entries[k].Seq, f)
+		editEntry(st, mustTransfer(st, id).Entries[k].Seq, f)
 	}
 	for _, c := range []struct {
 		name  string
@@ -448,18 +448,18 @@ func TestCheckerFindsFXDamage(t *testing.T) {
 	}{
 		{"rate removed from the entry", func(st *state, conv, _, _ string) { entry(st, conv, 0, func(e *Entry) { e.FX = nil }) }, "is in USD and EUR but has no rate"},
 		{"rate on a post", func(st *state, _, hold, _ string) {
-			entry(st, hold, 1, func(e *Entry) { e.FX = st.transfers[hold].FX })
+			entry(st, hold, 1, func(e *Entry) { e.FX = mustTransfer(st, hold).FX })
 		}, "is a post_pending entry with a rate"},
 		{"rate on a single-currency entry", func(st *state, _, _, plain string) {
 			entry(st, plain, 0, func(e *Entry) { e.FX = &FX{Base: "USD", Quote: "EUR", Rate: "1", Source: "x", QuotedAt: quoted} })
 		}, "has a rate but all its lines are in USD"},
 		{"rate changed on the entry", func(st *state, conv, _, _ string) {
-			f := *st.transfers[conv].FX
+			f := *mustTransfer(st, conv).FX
 			f.Rate = "0.5"
 			entry(st, conv, 0, func(e *Entry) { e.FX = &f })
 		}, "converts to 50.0000 EUR, not 92.34 EUR"},
 		{"rate for another pair", func(st *state, conv, _, _ string) {
-			f := *st.transfers[conv].FX
+			f := *mustTransfer(st, conv).FX
 			f.Base, f.Quote = "EUR", "USD"
 			entry(st, conv, 0, func(e *Entry) { e.FX = &f })
 		}, "but its rate is for EUR to USD"},

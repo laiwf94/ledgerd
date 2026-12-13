@@ -110,9 +110,9 @@ func TestAuditFindsDamageBehindSavedCopies(t *testing.T) {
 
 	e.l.mu.Lock()
 	e.l.st.accounts["alice"].bal.CreditsPosted++
-	c := e.l.st.transfers[paid].clone()
+	c := mustTransfer(e.l.st, paid).clone()
 	c.Postings[0].Reversed = 7
-	e.l.st.transfers[paid] = c
+	e.l.st.putTransfer(c)
 	e.l.mu.Unlock()
 
 	once := false
@@ -145,24 +145,24 @@ func TestAuditReportsJournalTransferMismatch(t *testing.T) {
 		want   string
 	}{
 		"missing": {func(st *state) {
-			for id := range st.transfers {
-				delete(st.transfers, id)
+			for tr := range st.transfers() {
+				st.deleteTransfer(tr.ID)
 				return
 			}
 		}, "which does not exist"},
 		"extra": {func(st *state) {
-			st.transfers["tr_ghost"] = &Transfer{ID: "tr_ghost", State: StatePosted, Entries: []EntryRef{{Seq: 1}}}
+			st.putTransfer(&Transfer{ID: "tr_ghost", State: StatePosted, Entries: []EntryRef{{Seq: 1}}})
 		}, "but the journal creates"},
 		"twice": {func(st *state) {
 			prev := committedEntry(st, st.head()-1).TransferID
 			editEntry(st, st.head(), func(e *Entry) { e.TransferID = prev })
 		}, "more than one journal entry"},
 		"orphan reversal": {func(st *state) {
-			for id, tr := range st.transfers {
+			for _, tr := range slices.Collect(st.transfers()) {
 				if tr.Reverses != "" {
 					c := tr.clone()
 					c.Reverses = "tr_nowhere"
-					st.transfers[id] = c
+					st.putTransfer(c)
 				}
 			}
 		}, "points at missing transfer"},
@@ -362,7 +362,7 @@ func TestCommitLatencyStaysFlatDuringAudit(t *testing.T) {
 	start := time.Now()
 	bulkLoad(t, l, n)
 	runtime.GC()
-	t.Logf("loaded %d entries, %d accounts, %d transfers in %v", l.Head(), len(l.st.accounts), len(l.st.transfers), time.Since(start).Round(time.Millisecond))
+	t.Logf("loaded %d entries, %d accounts, %d transfers in %v", l.Head(), len(l.st.accounts), l.st.transferCount(), time.Since(start).Round(time.Millisecond))
 
 	ctx := context.Background()
 	transfer := func(i int) time.Duration {

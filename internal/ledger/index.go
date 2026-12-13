@@ -367,16 +367,15 @@ func (ix *indexes) addTransferLabels(tr *Transfer) {
 	}
 }
 
-// addTransfers indexes transfers given in creation order, filling the three
+// addTransfers indexes transfers in creation order, filling the three
 // groups of indexes on separate goroutines. Loading a snapshot uses it.
-func (ix *indexes) addTransfers(trs []*Transfer) {
+// each calls fill with every transfer in turn; it runs once per goroutine,
+// so it may build the transfers it passes in storage of its own, which
+// fill does not keep.
+func (ix *indexes) addTransfers(each func(fill func(*Transfer))) {
 	var wg sync.WaitGroup
 	for _, fill := range []func(*Transfer){ix.addTransferKind, ix.addTransferAccounts, ix.addTransferLabels} {
-		wg.Go(func() {
-			for _, tr := range trs {
-				fill(tr)
-			}
-		})
+		wg.Go(func() { each(fill) })
 	}
 	wg.Wait()
 }
@@ -392,18 +391,6 @@ func (ix *indexes) updateTransfer(old, tr *Transfer) {
 	}
 }
 
-// transferAt returns the transfer created by the journal entry at seq.
-func (st *state) transferAt(seq uint64) (*Transfer, bool) {
-	if seq == 0 || seq > st.head() {
-		return nil, false
-	}
-	tr, ok := st.transfers[st.entries[seq-1].tid]
-	if !ok || createdAt(tr) != seq {
-		return nil, false
-	}
-	return tr, true
-}
-
 // scanIndexes builds the indexes from scratch from the accounts and
 // transfers, in map order, so it shares nothing with the in-order paths.
 func scanIndexes(st *state) *indexes {
@@ -411,7 +398,8 @@ func scanIndexes(st *state) *indexes {
 	for _, a := range st.accounts {
 		ix.addAccount(&a.Account)
 	}
-	for _, tr := range st.transfers {
+	var box plainBox // addTransfer keeps nothing of the transfer but strings it shares
+	for tr := range st.transfersIn(&box) {
 		ix.addTransfer(tr)
 	}
 	return ix

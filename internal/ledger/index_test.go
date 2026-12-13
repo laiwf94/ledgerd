@@ -320,7 +320,8 @@ func wantIndexes(l *Ledger) map[string][]string {
 			want["account meta "+k+"="+v] = append(want["account meta "+k+"="+v], id)
 		}
 	}
-	for id, tr := range l.st.transfers {
+	for tr := range l.st.transfers() {
+		id := tr.ID
 		keys := []string{"transfer", "transfer state " + string(tr.State), "transfer currency " + tr.Currency}
 		for _, p := range tr.Postings {
 			keys = append(keys, "transfer account "+p.Account)
@@ -597,9 +598,9 @@ func TestSnapshotRefusesTransferWithoutEntries(t *testing.T) {
 	e.l.mu.RLock()
 	s := e.l.capture(99, e.clock.Now())
 	e.l.mu.RUnlock()
-	bare := s.transfers[0].clone()
+	bare := s.xfers.v.at(s.xfers.seqs[0], nil).clone()
 	bare.ID, bare.Entries = "tr_bare", nil
-	s.transfers = append(s.transfers, bare)
+	s.xfers.odd = append(s.xfers.odd, bare)
 	dir := t.TempDir()
 	if _, err := writeSnapshot(wal.OSFS{}, dir, s); err != nil {
 		t.Fatal(err)

@@ -247,14 +247,14 @@ func TestVerifyDamaged(t *testing.T) {
 		}, "differs from the log at record"},
 		"snapshot that breaks an invariant": {1 << 30, func(t *testing.T, dir string) {
 			rewriteSnapshot(t, dir, snapshotFiles(t, dir)[0], func(st *state) {
-				for id, tr := range st.transfers {
+				for tr := range st.transfers() {
 					if tr.State != StatePosted || tr.Postings[0].Posted == tr.Postings[0].Reversed {
 						continue
 					}
 					c := *tr
 					c.Postings = append([]Posting(nil), tr.Postings...)
 					c.Postings[0].Reversed++
-					st.transfers[id] = &c
+					st.putTransfer(&c)
 					return
 				}
 				t.Fatal("no posted transfer to damage")
@@ -375,21 +375,25 @@ func TestStateDiff(t *testing.T) {
 		l.install(s2, st2)
 		return l, s, st
 	}
-	anyID := func(m map[string]*Transfer, want TransferState) string {
-		for id, tr := range m {
+	anyID := func(st *state, want TransferState) string {
+		for tr := range st.transfers() {
 			if want == "" || tr.State == want {
-				return id
+				return tr.ID
 			}
 		}
 		t.Fatalf("no transfer in state %q", want)
 		return ""
 	}
 	cases := map[string]func(l *Ledger){
-		"journal head":                func(l *Ledger) { l.st.entries = l.st.entries[:len(l.st.entries)-1] },
-		"account a differs":           func(l *Ledger) { l.st.accounts["a"].Metadata = map[string]string{"forged": "yes"} },
-		"accounts, the log":           func(l *Ledger) { delete(l.st.accounts, "a"); delete(l.st.accounts, "b") },
-		"transfer":                    func(l *Ledger) { l.st.transfers[anyID(l.st.transfers, "")].Reference = "forged" },
-		"transfers, the log":          func(l *Ledger) { delete(l.st.transfers, anyID(l.st.transfers, "")) },
+		"journal head":      func(l *Ledger) { l.st.entries = l.st.entries[:len(l.st.entries)-1] },
+		"account a differs": func(l *Ledger) { l.st.accounts["a"].Metadata = map[string]string{"forged": "yes"} },
+		"accounts, the log": func(l *Ledger) { delete(l.st.accounts, "a"); delete(l.st.accounts, "b") },
+		"transfer": func(l *Ledger) {
+			c := mustTransfer(l.st, anyID(l.st, "")).clone()
+			c.Reference = "forged"
+			l.st.putTransfer(c)
+		},
+		"transfers, the log":          func(l *Ledger) { l.st.deleteTransfer(anyID(l.st, "")) },
 		"journal entry 1":             func(l *Ledger) { editEntry(l.st, 1, func(e *Entry) { e.Kind = KindReversal }) },
 		"open pending":                func(l *Ledger) { l.st.open++ },
 		"timeouts differ":             func(l *Ledger) { l.st.expiries = nil },

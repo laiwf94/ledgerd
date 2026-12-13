@@ -34,7 +34,7 @@ type account struct {
 // only through txn.commit while holding the ledger's write lock.
 type state struct {
 	accounts  map[string]*account
-	transfers map[string]*Transfer
+	xs        xstore   // the transfers; see xfers.go
 	entries   []jentry // entry i+1 is entries[i]; see journal.go
 	curs      []string // currencies by number, as journal lines name them; append-only
 	curNum    map[string]uint32
@@ -61,7 +61,7 @@ type state struct {
 }
 
 func newState() *state {
-	return &state{accounts: map[string]*account{}, transfers: map[string]*Transfer{}, curNum: map[string]uint32{}, ix: newIndexes(), hooks: map[string]*Webhook{},
+	return &state{accounts: map[string]*account{}, xs: newXstore(), curNum: map[string]uint32{}, ix: newIndexes(), hooks: map[string]*Webhook{},
 		monitors: map[string]*monState{}, byAccount: map[string][]*monState{}, reconByID: map[string]uint64{}}
 }
 
@@ -262,8 +262,7 @@ func (t *txn) transfer(id string) (*Transfer, bool) {
 	if tr, ok := t.transfers[id]; ok {
 		return tr, true
 	}
-	tr, ok := t.st.transfers[id]
-	return tr, ok
+	return t.st.transfer(id)
 }
 
 // putTransfer records a new version of a transfer. Versions handed out in
@@ -301,9 +300,14 @@ func (t *txn) commit() {
 		a := t.st.accounts[r.account]
 		a.hist.push(r.row)
 	}
+	// Entries go in first: a transfer is filed by the entry that created
+	// it, and a plain one is checked against it.
+	for i := range t.entries {
+		t.st.appendEntry(&t.entries[i])
+	}
 	for _, id := range t.order {
 		tr := t.transfers[id]
-		if old, ok := t.st.transfers[id]; ok {
+		if old, ok := t.st.transfer(id); ok {
 			if v != nil {
 				v.keepTransfer(old)
 			}
@@ -311,12 +315,9 @@ func (t *txn) commit() {
 		} else {
 			t.st.ix.addTransfer(tr)
 		}
-		t.st.transfers[id] = tr
+		t.st.putTransfer(tr)
 	}
 	t.commitMonitors()
-	for i := range t.entries {
-		t.st.appendEntry(&t.entries[i])
-	}
 	for _, e := range t.expiries {
 		heap.Push(&t.st.expiries, e)
 	}

@@ -137,11 +137,14 @@ func (v *frozen) account(id string) (*account, accountImage, bool) {
 }
 
 // transfer returns a transfer as of head. The caller holds the read lock.
-func (v *frozen) transfer(id string) (*Transfer, bool) {
+func (v *frozen) transfer(id string) (*Transfer, bool) { return v.transferIn(id, nil) }
+
+// transferIn is transfer building a plain transfer in box; see xview.at.
+func (v *frozen) transferIn(id string, box *plainBox) (*Transfer, bool) {
 	if tr, ok := v.replaced[id]; ok {
 		return tr, true
 	}
-	tr, ok := v.st.transfers[id]
+	tr, ok := v.st.transferIn(id, box)
 	if !ok || len(tr.Entries) == 0 || tr.Entries[0].Seq > v.head {
 		return nil, false // created after the view was taken
 	}
@@ -156,7 +159,7 @@ func (l *Ledger) freeze() *frozen {
 	st := l.st
 	na := len(st.order)
 	v := &frozen{st: st, head: st.head(), j: st.journal(), ids: st.order[:na:na], open: st.open,
-		transfers: len(st.transfers), accounts: map[string]accountImage{}, replaced: map[string]*Transfer{},
+		transfers: st.transferCount(), accounts: map[string]accountImage{}, replaced: map[string]*Transfer{},
 		hooks: make(map[string]*Webhook, len(st.hooks)), hookGen: st.hookGen}
 	for id, h := range st.hooks {
 		v.hooks[id] = h
@@ -508,13 +511,17 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 	withReversed := map[string]*Transfer{}   // transfers that say some amount was reversed
 	type pair struct{ tr, orig *Transfer }
 	chunk := make([]pair, 0, auditChunk)
+	// Plain transfers are built into boxes reused chunk after chunk. None
+	// outlives its chunk: only one with a reversed amount is kept, and a
+	// plain transfer has none.
+	boxes := make([]plainBox, auditChunk)
 	for start := 0; start < len(tids); start += auditChunk {
 		end := min(start+auditChunk, len(tids))
 		chunk = chunk[:0]
 		l.mu.RLock()
 		for _, id := range tids[start:end] {
 			var p pair
-			p.tr, _ = v.transfer(id)
+			p.tr, _ = v.transferIn(id, &boxes[len(chunk)])
 			if p.tr != nil && p.tr.Reverses != "" {
 				p.orig, _ = v.transfer(p.tr.Reverses)
 			}

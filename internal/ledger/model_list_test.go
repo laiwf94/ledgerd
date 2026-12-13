@@ -251,7 +251,7 @@ func createdState(tr *Transfer) TransferState {
 var brokenIndexes = map[string]func(st *state){
 	// updateTransfer forgets to move a transfer between state sets.
 	"state never moves": func(st *state) {
-		for _, tr := range st.transfers {
+		for tr := range st.transfers() {
 			if from := createdState(tr); tr.State != from {
 				drop(st.ix.xferState, tr.State, createdAt(tr))
 				add(st.ix.xferState, from, createdAt(tr))
@@ -260,7 +260,7 @@ var brokenIndexes = map[string]func(st *state){
 	},
 	// The sweep commits expiries without telling the indexes.
 	"expiry not indexed": func(st *state) {
-		for _, tr := range st.transfers {
+		for tr := range st.transfers() {
 			if tr.State == StateExpired {
 				drop(st.ix.xferState, StateExpired, createdAt(tr))
 				add(st.ix.xferState, StatePending, createdAt(tr))
@@ -269,7 +269,7 @@ var brokenIndexes = map[string]func(st *state){
 	},
 	// addTransferAccounts indexes only the first posting.
 	"only the first posting indexed": func(st *state) {
-		for _, tr := range st.transfers {
+		for tr := range st.transfers() {
 			for _, p := range tr.Postings[1:] {
 				if p.Account != tr.Postings[0].Account {
 					drop(st.ix.xferAccount, p.Account, createdAt(tr))
@@ -279,7 +279,7 @@ var brokenIndexes = map[string]func(st *state){
 	},
 	// Reversals are indexed without their reference.
 	"reversal references not indexed": func(st *state) {
-		for _, tr := range st.transfers {
+		for tr := range st.transfers() {
 			if tr.Reverses != "" && tr.Reference != "" {
 				drop(st.ix.xferRef, tr.Reference, createdAt(tr))
 			}
@@ -287,7 +287,7 @@ var brokenIndexes = map[string]func(st *state){
 	},
 	// Metadata on holds is not indexed.
 	"pending metadata not indexed": func(st *state) {
-		for _, tr := range st.transfers {
+		for tr := range st.transfers() {
 			if createdState(tr) == StatePending {
 				for k, v := range tr.Metadata {
 					drop(st.ix.xferMeta, metaPair{k, v}, createdAt(tr))

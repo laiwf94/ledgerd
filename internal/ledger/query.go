@@ -45,7 +45,7 @@ func (l *Ledger) Account(id string, asOf uint64) (AccountState, error) {
 func (l *Ledger) Transfer(id string) (*Transfer, error) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	tr, ok := l.st.transfers[id]
+	tr, ok := l.st.transfer(id)
 	if !ok {
 		return nil, errf(CodeNotFound, "transfer %s does not exist", id)
 	}
@@ -118,8 +118,8 @@ func (l *Ledger) Movements(id string, from, to time.Time) (Account, []Movement, 
 		if ln.Direction != a.NormalBalance {
 			amt = -amt
 		}
-		out = append(out, Movement{Seq: r.seq, Time: e.time(), TransferID: e.tid,
-			Reference: l.st.transfers[e.tid].Reference, Amount: amt})
+		ref, _ := l.st.transferReference(e.tid)
+		out = append(out, Movement{Seq: r.seq, Time: e.time(), TransferID: e.tid, Reference: ref, Amount: amt})
 	}
 	return a.Account, out, l.st.head(), nil
 }
@@ -139,7 +139,7 @@ type Stats struct {
 // Stats returns current counts.
 func (l *Ledger) Stats() Stats {
 	l.mu.RLock()
-	s := Stats{Head: l.st.head(), Accounts: len(l.st.accounts), Transfers: len(l.st.transfers), OpenPending: l.st.open}
+	s := Stats{Head: l.st.head(), Accounts: len(l.st.accounts), Transfers: l.st.transferCount(), OpenPending: l.st.open}
 	l.mu.RUnlock()
 	l.idemMu.Lock()
 	s.IdempotencyKeys = len(l.idem)

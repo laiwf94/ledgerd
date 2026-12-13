@@ -128,18 +128,18 @@ type snapIdem struct {
 
 // snapshot is a copy of the committed state as of one log record.
 type snapshot struct {
-	num       uint64
-	head      uint64
-	time      time.Time
-	accounts  []snapAccount
-	transfers []*Transfer // committed transfers are immutable, so these are shared
-	entries   journal     // a prefix of the journal, which is append-only
-	idem      []snapIdem  // in the order they were stored
-	hooks     []*Webhook  // committed endpoints are immutable, so these are shared
-	hookGen   uint64
-	monitors  []monState  // copies: commit changes monitors in place
-	alerts    []alertRec  // a prefix of the alert list, which is append-only
-	recons    []*reconRun // a copy: reviews replace runs in place; runs themselves never change
+	num      uint64
+	head     uint64
+	time     time.Time
+	accounts []snapAccount
+	xfers    snapXfers  // the transfers as of head; see xfers.go
+	entries  journal    // a prefix of the journal, which is append-only
+	idem     []snapIdem // in the order they were stored
+	hooks    []*Webhook // committed endpoints are immutable, so these are shared
+	hookGen  uint64
+	monitors []monState  // copies: commit changes monitors in place
+	alerts   []alertRec  // a prefix of the alert list, which is append-only
+	recons   []*reconRun // a copy: reviews replace runs in place; runs themselves never change
 	// chain is the hash of the snapshot's log record line, when chained is
 	// set: the head of the log's hash chain as of the snapshot.
 	chain   wal.Hash
@@ -155,14 +155,11 @@ func snapName(num uint64) string { return fmt.Sprintf("%s%020d%s", snapPrefix, n
 func (l *Ledger) capture(num uint64, now time.Time) *snapshot {
 	st := l.st
 	s := &snapshot{num: num, head: st.head(), time: now,
-		accounts:  make([]snapAccount, 0, len(st.accounts)),
-		transfers: make([]*Transfer, 0, len(st.transfers)),
-		entries:   st.journal()}
+		accounts: make([]snapAccount, 0, len(st.accounts)),
+		xfers:    st.captureTransfers(),
+		entries:  st.journal()}
 	for _, a := range st.accounts {
 		s.accounts = append(s.accounts, snapAccount{Account: a.Account, bal: a.bal, version: a.version, life: a.life, limits: a.limits})
-	}
-	for _, tr := range st.transfers {
-		s.transfers = append(s.transfers, tr)
 	}
 	s.hookGen = st.hookGen
 	for _, h := range st.hooks {
@@ -195,7 +192,7 @@ func (l *Ledger) capture(num uint64, now time.Time) *snapshot {
 // snapKeep. It returns the size of the file.
 func writeSnapshot(fsys wal.FS, dir string, s *snapshot) (int64, error) {
 	sort.Slice(s.accounts, func(i, j int) bool { return s.accounts[i].ID < s.accounts[j].ID })
-	sort.Slice(s.transfers, func(i, j int) bool { return s.transfers[i].ID < s.transfers[j].ID })
+	s.xfers.sort()
 	sort.Slice(s.hooks, func(i, j int) bool { return s.hooks[i].ID < s.hooks[j].ID })
 	sort.Slice(s.monitors, func(i, j int) bool { return s.monitors[i].def.id < s.monitors[j].def.id })
 	final := filepath.Join(dir, snapName(s.num))
@@ -623,7 +620,7 @@ func (w *snapWriter) encode(s *snapshot) error {
 	w.u(s.head)
 	w.when(s.time)
 	w.u(uint64(len(s.accounts)))
-	w.u(uint64(len(s.transfers)))
+	w.u(uint64(s.xfers.len()))
 	w.u(s.entries.head())
 	w.u(uint64(len(s.idem)))
 	if w.ver >= 8 {
@@ -675,9 +672,10 @@ func (w *snapWriter) encode(s *snapshot) error {
 		}
 		w.item()
 	}
-	for _, t := range s.transfers {
+	var box plainBox
+	for _, k := range s.xfers.seqs {
 		w.tag(snapItemXfer)
-		w.transfer(t)
+		w.transfer(s.xfers.at(k, &box))
 		w.item()
 	}
 	var ent Entry
@@ -855,6 +853,10 @@ type snapReader struct {
 	lines    []Line // one entry's lines, reused for the next
 	postings []Posting
 	refs     []EntryRef
+	// A transfer's postings and entry references while the loader decides
+	// whether to keep it whole; reused for the next.
+	scratchPosts []Posting
+	scratchRefs  []EntryRef
 }
 
 const snapSlab = 4096
@@ -1174,9 +1176,23 @@ func (r *snapReader) account() Account {
 }
 
 func (r *snapReader) transfer() *Transfer {
-	t := &Transfer{ID: r.str(), State: r.state(), Currency: r.sym()}
+	t := new(Transfer)
+	r.readTransfer(t, false)
+	return t
+}
+
+// readTransfer reads a transfer into t. With scratch set, its postings and
+// entry references go in buffers the next call reuses, for a caller that
+// keeps them only by copying them out.
+func (r *snapReader) readTransfer(t *Transfer, scratch bool) {
+	*t = Transfer{ID: r.str(), State: r.state(), Currency: r.sym()}
 	if n := r.count(5); n > 0 {
-		t.Postings = carve(&r.postings, n)
+		if scratch {
+			r.scratchPosts = slices.Grow(r.scratchPosts[:0], n)[:n]
+			t.Postings = r.scratchPosts
+		} else {
+			t.Postings = carve(&r.postings, n)
+		}
 		for j := range t.Postings {
 			t.Postings[j] = Posting{Account: r.acct(), Direction: r.dir(), Amount: r.i(), Posted: r.i(), Reversed: r.i()}
 			if r.ver >= 7 {
@@ -1198,7 +1214,12 @@ func (r *snapReader) transfer() *Transfer {
 		}
 	}
 	if n := r.count(2); n > 0 {
-		t.Entries = carve(&r.refs, n)
+		if scratch {
+			r.scratchRefs = slices.Grow(r.scratchRefs[:0], n)[:n]
+			t.Entries = r.scratchRefs
+		} else {
+			t.Entries = carve(&r.refs, n)
+		}
 		for j := range t.Entries {
 			t.Entries[j] = EntryRef{Seq: r.u(), Kind: r.kind()}
 		}
@@ -1212,7 +1233,21 @@ func (r *snapReader) transfer() *Transfer {
 	if r.err == nil && (t.FX != nil) != (len(currenciesOf(t.Postings)) == 2) {
 		r.fail("transfer %s has postings in other currencies without a rate, or a rate without them", t.ID)
 	}
-	return t
+}
+
+// keep copies a transfer readTransfer put in scratch buffers into the
+// slabs, for a loader that holds it whole.
+func (r *snapReader) keep(t *Transfer) *Transfer {
+	c := *t
+	if len(t.Postings) > 0 {
+		c.Postings = carve(&r.postings, len(t.Postings))
+		copy(c.Postings, t.Postings)
+	}
+	if len(t.Entries) > 0 {
+		c.Entries = carve(&r.refs, len(t.Entries))
+		copy(c.Entries, t.Entries)
+	}
+	return &c
 }
 
 // currency reads a posting's or line's currency: empty, or a known code
@@ -1464,15 +1499,6 @@ func (r *snapReader) reconPosting() ReconPosting {
 	return ReconPosting{Seq: r.u(), TransferID: r.str(), Date: r.str(), Amount: r.i()}
 }
 
-func entryIndex(t *Transfer, seq uint64) int {
-	for i, ref := range t.Entries {
-		if ref.Seq == seq {
-			return i
-		}
-	}
-	return 0 // unreachable: owner is only set from these references
-}
-
 // readSnapshot decodes and checks a snapshot file and builds the state it
 // holds, including each account's history rows. The idempotency keys are
 // returned in the order they were stored.
@@ -1544,10 +1570,16 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 	}
 
 	st := newState()
-	st.transfers = make(map[string]*Transfer, nTransfers)
-	// owner[seq-1] is the transfer an entry belongs to; each entry is listed
-	// by exactly one transfer.
-	owner := make([]*Transfer, nEntries)
+	// The journal's slots are made now, so that reading the transfers can
+	// mark each entry with the transfer that lists it (its ID and the kind
+	// it lists), which the entry must match when it is read. A plain
+	// transfer (see xfers.go) is not kept: its slot holds a fingerprint of
+	// what its creating entry must say instead, until that entry is read.
+	// created marks the entries that create a transfer.
+	st.entries = make([]jentry, nEntries)
+	created := make([]uint64, (nEntries+63)/64)
+	st.xs.ix.presize(int(nTransfers))
+	var scratch Transfer
 	for k := uint64(0); k < nAccounts && r.err == nil; k++ {
 		r.expect(snapItemAcct)
 		a := &account{Account: r.account(), bal: r.balance(), version: r.u()}
@@ -1565,13 +1597,12 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 	}
 	for k := uint64(0); k < nTransfers && r.err == nil; k++ {
 		r.expect(snapItemXfer)
-		t := r.transfer()
+		t := &scratch
+		r.readTransfer(t, true)
 		if r.err != nil {
 			break
 		}
-		n := len(st.transfers)
-		st.transfers[t.ID] = t
-		if len(st.transfers) == n || !ValidID(t.ID) {
+		if !ValidID(t.ID) || st.hasTransfer(t.ID) {
 			r.fail("transfer %q appears twice or is not a valid ID", t.ID)
 			break
 		}
@@ -1580,25 +1611,42 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 			break
 		}
 		for _, ref := range t.Entries {
-			if ref.Seq == 0 || ref.Seq > nEntries || owner[ref.Seq-1] != nil {
+			if ref.Seq == 0 || ref.Seq > nEntries || st.entries[ref.Seq-1].kind&loadOwned != 0 {
 				r.fail("transfer %s lists entry %d, which is out of range or listed twice", t.ID, ref.Seq)
 				break
 			}
-			owner[ref.Seq-1] = t
+			st.entries[ref.Seq-1] = jentry{tid: t.ID, kind: kindCode(ref.Kind) | loadOwned}
 		}
+		if r.err != nil {
+			break
+		}
+		first := t.Entries[0].Seq
+		if first > maxTransferAt {
+			r.fail("transfer %s is created by entry %d, past the most the index numbers", t.ID, first)
+			break
+		}
+		created[(first-1)/64] |= 1 << ((first - 1) % 64)
+		if plainShaped(t) {
+			je := &st.entries[first-1]
+			je.ns, je.kind = int64(st.xs.ix.transferPrint(t)), je.kind|loadPlain
+			if t.Reference != "" || t.Metadata != nil {
+				st.xs.more[first] = &xmore{ref: t.Reference, meta: t.Metadata}
+			}
+		} else {
+			st.xs.more[first] = &xmore{full: r.keep(t)}
+		}
+		st.xs.ix.insert(t.ID, first, st.tidAt)
 		if t.State == StatePending {
 			st.open++
 			st.expiries = append(st.expiries, expiry{at: t.ExpiresAt, id: t.ID})
 		}
 	}
 	heap.Init(&st.expiries)
+	isCreated := func(k uint64) bool { return created[k/64]&(1<<(k%64)) != 0 }
 
 	// The journal. Each account's history and totals are rebuilt by folding
 	// its entries, and must come out equal to what the snapshot recorded.
 	folded := make(map[string]*Balance, len(st.accounts))
-	if nEntries > 0 {
-		st.entries = make([]jentry, 0, nEntries)
-	}
 	for k := uint64(0); k < nEntries && r.err == nil; k++ {
 		r.expect(snapItemEntry)
 		e := Entry{Seq: r.u(), Time: r.when(), Kind: r.kind()}
@@ -1607,12 +1655,12 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 		if r.err != nil {
 			break
 		}
-		tr := owner[k]
-		if e.Seq != k+1 || tr == nil || string(tid) != tr.ID || tr.Entries[entryIndex(tr, e.Seq)].Kind != e.Kind {
+		mark := st.entries[k]
+		if e.Seq != k+1 || mark.kind&loadOwned == 0 || string(tid) != mark.tid || entryKinds[mark.kind&kindMask] != e.Kind {
 			r.fail("entry %d does not match the transfer that lists it", k+1)
 			break
 		}
-		e.TransferID = tr.ID
+		e.TransferID = mark.tid
 		n := r.count(4)
 		if r.err == nil && (n == 0) != (e.Kind == KindExtendPending) {
 			r.fail("entry %d (%s) has %d lines", e.Seq, e.Kind, n)
@@ -1652,27 +1700,38 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 			}
 		}
 		if r.ver >= 7 {
-			if e.FX = r.fx(); e.FX != nil && r.err == nil && (e.FX.Base != e.Currency || !sameFX(e.FX, tr.FX) || createdAt(tr) != e.Seq) {
+			// Only the entry that creates a transfer carries its rate, and
+			// only a transfer kept whole has one.
+			var fx *FX
+			if m := st.xs.more[e.Seq]; isCreated(k) && m != nil && m.full != nil {
+				fx = m.full.FX
+			}
+			if e.FX = r.fx(); e.FX != nil && r.err == nil && (e.FX.Base != e.Currency || !sameFX(e.FX, fx) || !isCreated(k)) {
 				r.fail("entry %d has a rate that is not its transfer's, or does not create it", e.Seq)
 			}
 			if e.FX != nil {
-				e.FX = tr.FX // one copy, shared as replay shares it
+				e.FX = fx // one copy, shared as replay shares it
 			}
 		}
+		if r.err == nil && mark.kind&loadPlain != 0 && !st.xs.ix.entryPrints(&e, uint64(mark.ns)) {
+			r.fail("transfer %s does not match the entry that created it", e.TransferID)
+		}
 		if r.err == nil {
-			st.appendEntry(&e)
+			st.entries[k] = st.encodeEntry(&e)
 		}
 	}
 	if r.err == nil {
 		// The indexes, rebuilt in order: the accounts went in as they were
 		// read, sorted by ID; transfers go in by the entry that created them.
-		created := make([]*Transfer, 0, len(st.transfers))
-		for k, tr := range owner {
-			if createdAt(tr) == uint64(k+1) {
-				created = append(created, tr)
+		v := st.xview()
+		st.ix.addTransfers(func(fill func(*Transfer)) {
+			var box plainBox
+			for k := uint64(0); k < nEntries; k++ {
+				if isCreated(k) {
+					fill(v.at(k+1, &box))
+				}
 			}
-		}
-		st.ix.addTransfers(created)
+		})
 		for id, a := range st.accounts {
 			var f Balance
 			if b := folded[id]; b != nil {
@@ -1847,13 +1906,7 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 			return &a.Account
 		}
 		return nil
-	}, reference: func(id string) (string, bool) {
-		tr, ok := st.transfers[id]
-		if !ok {
-			return "", false
-		}
-		return tr.Reference, true
-	}}
+	}, reference: st.transferReference}
 	for k := uint64(0); k < nRecons && r.err == nil; k++ {
 		run := r.recon(uint64(len(st.recons))+1, j)
 		if r.err != nil {

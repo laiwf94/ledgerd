@@ -13,8 +13,18 @@ import (
 func editEntry(st *state, seq uint64, f func(e *Entry)) {
 	j := st.journal()
 	e := j.entry(seq)
+	// The transfer the entry creates keeps what it said before the edit:
+	// it is filed again afterwards, whole if it no longer matches the
+	// entry, and as an odd one if the entry no longer names it.
+	tr, created := st.transferAt(seq)
+	if created {
+		st.deleteTransfer(tr.ID)
+	}
 	f(&e)
 	st.entries[seq-1] = st.encodeEntry(&e)
+	if created {
+		st.putTransfer(tr)
+	}
 }
 
 // committedEntry returns entry seq of the committed journal.
@@ -145,4 +155,13 @@ func TestAccountNumbersRunOut(t *testing.T) {
 	if err := tx.roomForAccount(); err != nil {
 		t.Fatalf("refused the last account that fits: %v", err)
 	}
+}
+
+// mustTransfer returns committed transfer id, which must exist.
+func mustTransfer(st *state, id string) *Transfer {
+	tr, ok := st.transfer(id)
+	if !ok {
+		panic("no transfer " + id)
+	}
+	return tr
 }

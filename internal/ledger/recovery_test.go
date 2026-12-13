@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -33,13 +34,14 @@ func digest(l *Ledger) string {
 		a := l.st.accounts[id]
 		fmt.Fprintf(&b, "%s %+v v%d|", id, a.bal, a.version)
 	}
-	tids := make([]string, 0, len(l.st.transfers))
-	for id := range l.st.transfers {
-		tids = append(tids, id)
+	trs := make([]string, 0, l.st.transferCount())
+	var box plainBox
+	for tr := range l.st.transfersIn(&box) {
+		trs = append(trs, transferSnapshot(tr)+"|")
 	}
-	sort.Strings(tids)
-	for _, id := range tids {
-		b.WriteString(transferSnapshot(l.st.transfers[id]) + "|")
+	sort.Strings(trs) // the same transfers give the same order
+	for _, s := range trs {
+		b.WriteString(s)
 	}
 	fmt.Fprintf(&b, "head %d open %d|", l.st.head(), l.st.open)
 	l.idemMu.Lock()
@@ -333,20 +335,20 @@ func TestInvariantCheckerFindsDamage(t *testing.T) {
 		"overdraft": {func(st *state) { st.accounts["alice"].bal.DebitsPending += 10_000 }, "may not go negative"},
 		"open":      {func(st *state) { st.open++ }, "open pending count"},
 		"reserved": {func(st *state) {
-			for id, tr := range st.transfers {
+			for _, tr := range slices.Collect(st.transfers()) {
 				if tr.State == StatePending {
 					c := tr.clone()
 					c.State = StateVoided
-					st.transfers[id] = c
+					st.putTransfer(c)
 				}
 			}
 		}, "open pending transfers hold"},
 		"reversed": {func(st *state) {
-			for id, tr := range st.transfers {
+			for tr := range st.transfers() {
 				if tr.State == StatePosted && tr.Reverses == "" {
 					c := tr.clone()
 					c.Postings[0].Reversed = 1
-					st.transfers[id] = c
+					st.putTransfer(c)
 					return
 				}
 			}

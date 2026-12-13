@@ -165,12 +165,12 @@ func (e *Entry) inCurrency(cur string, quote func(transferID string) string) boo
 // so the answer holds after the lock is released.
 func (l *Ledger) quoteCurrency(id string) string {
 	l.mu.RLock()
-	tr := l.st.transfers[id]
+	fx := l.st.transferFX(id)
 	l.mu.RUnlock()
-	if tr == nil || tr.FX == nil {
+	if fx == nil {
 		return ""
 	}
-	return tr.FX.Quote
+	return fx.Quote
 }
 
 // EntryPage is one page of the journal feed.

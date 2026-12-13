@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -39,13 +40,13 @@ func fingerprint(t testing.TB, l *Ledger) string {
 		a := l.st.accounts[id]
 		fmt.Fprintf(&b, "%s %+v v%d rows%d %v %v\n", id, a.bal, a.version, a.hist.len(), a.life, a.limits)
 	}
-	ids := make([]string, 0, len(l.st.transfers))
-	for id := range l.st.transfers {
-		ids = append(ids, id)
+	ids := make([]string, 0, l.st.transferCount())
+	for tr := range l.st.transfers() {
+		ids = append(ids, tr.ID)
 	}
 	sort.Strings(ids)
 	for _, id := range ids {
-		p, _ := json.Marshal(l.st.transfers[id])
+		p, _ := json.Marshal(mustTransfer(l.st, id))
 		b.Write(p)
 		b.WriteByte('\n')
 	}
@@ -103,7 +104,7 @@ func TestBatchCommitsAsOneRecord(t *testing.T) {
 		if len(tr.Entries) != 1 || tr.Entries[0].Seq != head+uint64(i)+1 {
 			t.Fatalf("transfer %d entries %+v, want seq %d", i, tr.Entries, head+uint64(i)+1)
 		}
-		if got, err := e.l.Transfer(tr.ID); err != nil || got != tr {
+		if got, err := e.l.Transfer(tr.ID); err != nil || !reflect.DeepEqual(got, tr) {
 			t.Fatalf("transfer %s reads back as %+v, %v", tr.ID, got, err)
 		}
 	}

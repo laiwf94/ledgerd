@@ -2571,7 +2571,8 @@ $ go test -run=^$ -bench=Scale -benchtime=5000000x -timeout=60m ./internal/ledge
 ```
 
 Medians of 3 on a 4 vCPU Xeon VM with 16 GB of memory, before and after
-the journal went compact (next section):
+the journal went compact (next section) and transfers went compact (the
+section after it):
 
 | Entries | Journal | Live heap per entry, built / reopened | Peak RSS | Snapshot per entry | Startup from the snapshot | Of which the invariant check |
 |--:|---|--:|--:|--:|--:|--:|
@@ -2579,6 +2580,9 @@ the journal went compact (next section):
 | 1,000,000 | compact (2.3 GHz) | 693 B / 662 B | 0.94 GB | 217 B | 4.8 s | 1.8 s |
 | 5,000,000 | `Entry` values (2.1 GHz) | 841 B / 789 B | 5.8 GB | 217 B | 28.7 s | 10.4 s |
 | 5,000,000 | compact (2.3 GHz) | 668 B / 637 B | 4.47 GB | 217 B | 26.3 s | 10.0 s |
+| 1,000,000 | compact, compact transfers (2.1 GHz) | 231 B / 231 B | 0.49 GB | 217 B | 4.9 s | 2.2 s |
+| 5,000,000 | compact, compact transfers (2.1 GHz) | 213 B / 214 B | 2.32 GB | 217 B | 28.5 s | 13.5 s |
+| 20,000,000 | compact, compact transfers (2.1 GHz, one run, `GOMEMLIMIT=13GiB`) | 225 B / 213 B | 8.87 GB | 218 B | 131.8 s | 60.0 s |
 
 Peak RSS covers the whole run: the built ledger and, after it is closed,
 the reopened one, plus the collector's headroom. A heap profile of the
@@ -2598,14 +2602,37 @@ within a few bytes):
 | The transfer's entry references | 29 |
 | Account history (two rows, delta-encoded) | 14 |
 
-Before the change the entry and its lines took 252 of 814 bytes; they
-now take 112. What is left is mostly the transfer: its struct, postings,
-map slot, ID and entry references come to about 480 bytes, and its
-postings still repeat the legs its first entry holds. At 637 bytes a 50
-million entry ledger needs about 32 GB of heap, so it still does not fit
-the 16 GB machine these figures come from; a compact transfer is the next
-step. The caps above already bound accounts, open transfers and keys; the
-journal itself grows with every entry.
+That was before transfers went compact (the section after next). The
+journal change took the entry and its lines from 252 of 814 bytes to 112;
+what was left was mostly the transfer, whose struct, postings, map slot, ID
+and entry references came to about 480 bytes, with postings that repeated
+the legs its first entry holds. Compact transfers took the 5,000,000-entry
+ledger from 637 to 214 bytes per entry; the profile of the reopened
+1,000,000-entry ledger now reads:
+
+| What | Bytes per entry |
+|---|--:|
+| The entry's slot in the journal (`jentry`, 64 bytes) | 64 |
+| The entry's two lines (`jline`, 24 bytes each) | 47 |
+| Secondary indexes (by state, currency and account) | 45 |
+| The transfer ID string, shared by the entry and the transfer | 32 |
+| The transfer's slot in the transfer index (8 bytes at a load between 3/8 and 3/4) | 16 |
+| Account history (two rows, delta-encoded) | 17 |
+
+50 million entries do not fit the 16 GB machine yet. At 20 million the
+peak (8.87 GB) comes while the ledger is built, at about twice the live
+heap: the collector's headroom, plus the copy each append-only slice makes
+when it grows (the journal's slots alone are 1.3 GB at 20 million and 3.2
+GB at 50 million, and growing them copies the lot). A 50 million entry run
+with `GOMEMLIMIT=13GiB` was killed for lack of memory 14 minutes in.
+Startup also grows faster than the entry count, 6.6 µs per entry at 20
+million against 5.7 µs at 5 million, most of it in the invariant check's
+random reads of transfers in ID order. Storing the journal and the indexes
+in fixed-size chunks, so nothing large is ever copied, comes next, and
+then the 50 million entry run.
+
+The caps above bound accounts, open transfers and keys; the journal
+itself grows with every entry.
 
 ### The compact journal
 
@@ -2645,6 +2672,66 @@ The write path is no slower: one client commits 88,500 transfers/s in
 memory and 15,400/s on disk against 82,900/s and 13,700/s before (medians
 of 5, `BenchmarkInMemory` and `BenchmarkWritePath`), still with 6
 allocations per transfer.
+
+### Compact transfers
+
+Most transfers say nothing their journal entry does not. A single-phase
+transfer is posted, in the entry's currency, created at the entry's time,
+lists that one entry, and its postings are the entry's lines with
+`posted` equal to `amount` and nothing reversed. Held as a `Transfer` it
+cost about 450 bytes on top of the entry: the struct, the postings, the
+entry reference, a map slot and the map's share of the ID. The transfer
+store (`internal/ledger/xfers.go`) keeps it as one 8-byte slot:
+
+- **The index.** Transfers are found by ID through a hash table of the
+  sequence numbers of the entries that created them. The ID is not stored
+  again: a probe compares with the creating entry's transfer ID, which the
+  journal holds anyway, and the slot's top 24 bits hold part of the ID's
+  hash, so a probe that misses rarely reads the journal. Slots use linear
+  probing at a load of at most 3/4. The table is split into 256 shards
+  that grow on their own, so a commit never rehashes more than 1/256 of
+  the transfers: at 50 million that is about 200,000 slots, not all of
+  them. Sequence numbers are held in 40 bits, which is a trillion entries.
+- **Plain transfers** are the slot and nothing else. Reading one builds
+  the `Transfer` from its creating entry, in one allocation for up to two
+  postings.
+- **Extras.** A plain transfer with a reference or metadata has those in a
+  small record filed by its creating entry. Any other transfer (pending,
+  two-phase, reversed, a reversal, a balancing or multi-currency one) is
+  kept whole there, as an immutable `*Transfer` as before. A change files a
+  new record, so a snapshot copies the map of records and nothing else.
+- **Odd transfers.** A transfer whose first entry is not in the journal or
+  names another ID cannot be indexed by it. Committed commands never make
+  one; a state damaged on purpose, as the invariant checker's tests do,
+  keeps them in a plain map so that they still read, count and list.
+
+Whether a transfer is plain is decided against its entry when it is filed,
+by comparing every field, so a read gives back exactly what was committed
+and `ledgerd verify` still compares transfers field by field. A transfer
+read from the store is the caller's own copy; the committed one cannot be
+changed through it. The writer appends a commit's entries before it files
+its transfers, so the entry is there to compare with.
+
+A snapshot still lists every transfer in full, sorted by ID, so the format
+is unchanged. Loading one cannot compare a transfer with its entry yet,
+since transfers come first in the file: the loader marks each entry's slot
+with the transfer that lists it, keeps a 64-bit fingerprint of a
+plain-looking transfer (ID, currency, time, and each posting's account,
+direction and amount, hashed with a per-process seed) in its creating
+entry's slot, and refuses the snapshot when the entry, read later, does
+not match it. Nothing else is held for a plain transfer while loading, so
+the load's peak is the ledger itself.
+
+The cost is on reads: a lookup hashes the ID and builds the transfer.
+The write path is unchanged at 6 allocations per transfer, and one client
+commits 89,500 transfers/s in memory and 13,000/s on disk against 90,700/s
+and 12,700/s before (64 clients: 230,000/s and 90,400/s against 221,000/s
+and 87,600/s; medians of 5, `BenchmarkWritePath`), all within noise. The
+invariant checker builds every transfer, into storage it reuses chunk by
+chunk, and takes 2.2 s per million entries instead of 1.5 s at 1 million
+and 13.5 s instead of 10.0 s at 5 million. Loading the snapshot got faster,
+so startup is the same at 1 million (4.9 s) and 8% slower at 5 million
+(28.5 s against 26.3 s).
 
 ## API keys and scopes
 
