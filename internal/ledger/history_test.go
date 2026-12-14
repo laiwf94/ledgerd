@@ -200,3 +200,76 @@ func TestHistoryBytesPerRow(t *testing.T) {
 		}
 	}
 }
+
+// TestHistoryChunks covers a history long enough to go on in chunks: its
+// bytes past the first chunk and its marks past the first chunkLen blocks.
+// Copies taken along the way, read while the original grows, keep their
+// rows, and the bytes it holds stay within a chunk's worth of what the
+// rows need.
+func TestHistoryChunks(t *testing.T) {
+	if testing.Short() {
+		t.Skip("pushes 300,000 rows")
+	}
+	rng := rand.New(rand.NewPCG(5, 5))
+	n := chunkLen*histBlock + 40_000 // past the first chunkLen marks
+	want := randomRows(rng, n)
+	var h history
+	type snap struct {
+		h history
+		n int
+	}
+	var snaps []snap
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for i, r := range want {
+		h.push(r)
+		if (i+1)%60_001 == 0 {
+			s := snap{h, i + 1}
+			snaps = append(snaps, s)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if k, bal := s.h.search(math.MaxUint64); k != s.n || bal != want[s.n-1].balance {
+					t.Errorf("a copy of %d rows finds %d", s.n, k)
+				}
+				c := s.h.from(s.n - 100)
+				for j := s.n - 100; j < s.n; j++ {
+					if r, ok := c.next(); !ok || r != want[j] {
+						t.Errorf("row %d of a copy of %d reads %+v, want %+v", j, s.n, r, want[j])
+						return
+					}
+				}
+			}()
+		}
+	}
+	if h.more == nil || len(h.more.data) < 2 || len(h.more.marks) != 1 {
+		t.Fatalf("a history of %d rows did not go on in chunks", n)
+	}
+	got := h.rows()
+	used := len(h.data)
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("row %d decoded as %+v, want %+v", i, got[i], want[i])
+		}
+	}
+	for _, i := range []int{0, histBlock*chunkLen - 1, histBlock * chunkLen, n - 1} {
+		if r := h.at(i); r != want[i] {
+			t.Fatalf("at(%d) = %+v, want %+v", i, r, want[i])
+		}
+	}
+	for _, i := range []int{1, 1000, histBlock*chunkLen + 3, n - 2} {
+		if k, bal := h.search(want[i].seq); k <= i || bal != want[k-1].balance {
+			t.Fatalf("search(%d) = %d", want[i].seq, k)
+		}
+	}
+	for _, s := range snaps {
+		if s.h.len() != s.n {
+			t.Fatalf("a copy holds %d rows, want %d", s.h.len(), s.n)
+		}
+	}
+	used += (len(h.more.data)-1)*histChunk + h.end
+	data := cap(h.data) + len(h.more.data)*histChunk
+	if data > used+2*histChunk || data > used*11/10 {
+		t.Errorf("%d bytes held for %d bytes of rows", data, used)
+	}
+}

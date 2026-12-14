@@ -710,9 +710,9 @@ order. Items, in file order:
 
 | Tag | Item | Fields |
 |---|---|---|
-| `H` | header, first | `u` format version (13), `u` snapshot number, `u` journal head, `time` taken, `u` counts of accounts, transfers, entries and keys; from format 8 `u` count of webhook endpoints and `u` newest webhook version; from format 9 `u` counts of monitor definitions, balance monitors and balance alerts; from format 11 `u` count of reconciliation runs; from format 13 `bool` chained, then if set the 32-byte SHA-256 of the snapshot's log record line |
+| `H` | header, first | `u` format version (14), `u` snapshot number, `u` journal head, `time` taken, `u` counts of accounts, transfers, entries and keys; from format 8 `u` count of webhook endpoints and `u` newest webhook version; from format 9 `u` counts of monitor definitions, balance monitors and balance alerts; from format 11 `u` count of reconciliation runs; from format 13 `bool` chained, then if set the 32-byte SHA-256 of the snapshot's log record line |
 | `A` | account, by ID | `str` ID, `str` currency, `i` exponent, `str` normal balance, `bool` non-negative, `bool` non-positive, from format 7 `bool` exchange, `meta`, `time` created; `i` debits posted, credits posted, debits pending, credits pending; `u` version; `u` count then per status change `u` journal head, `time`, `str` status, `str` reason; `u` count then per limit change `u` journal head, `time`, `str` kind, `i` amount (-1 for none), `str` reason |
-| `T` | transfer, by ID | `str` ID, state, currency; `u` posting count then per posting `str` account, `str` direction, `i` amount, posted, reversed, and from format 7 `str` currency (empty for the transfer's own); `str` reference, `meta`, `time` created, `time` expires, `str` reverses; `u` count then `str` reversal IDs; `u` count then per entry `u` sequence, `str` kind; from format 5 a balancing byte (0 none, else bit 0 `balance_debit`, bit 1 `balance_credit`) followed, when not 0, by `i` requested amount and `i` amount; from format 7 a rate: `bool` set, then if set `str` base, quote, rate and source and `time` quoted, present exactly when a posting names another currency |
+| `T` | transfer, in the order of the entries that created them from format 14 (any transfer that is not created by an entry of its own, which only deliberately damaged state holds, after those by ID), by ID before | `str` ID, state, currency; `u` posting count then per posting `str` account, `str` direction, `i` amount, posted, reversed, and from format 7 `str` currency (empty for the transfer's own); `str` reference, `meta`, `time` created, `time` expires, `str` reverses; `u` count then `str` reversal IDs; `u` count then per entry `u` sequence, `str` kind; from format 5 a balancing byte (0 none, else bit 0 `balance_debit`, bit 1 `balance_credit`) followed, when not 0, by `i` requested amount and `i` amount; from format 7 a rate: `bool` set, then if set `str` base, quote, rate and source and `time` quoted, present exactly when a posting names another currency |
 | `E` | journal entry, by sequence from 1 | `u` sequence, `time`, `str` kind, transfer ID, currency; `u` line count then per line `str` account, `str` direction, `i` posted, `i` pending, and from format 7 `str` currency (empty for the entry's own); from format 6 `time` expires, set only on an `extend_pending` entry, which alone has no lines; from format 7 a rate as in `T`, only on the entry that creates a multi-currency transfer and equal to that transfer's |
 | `I` | idempotency key, oldest first | `str` key, 32-byte request hash, `time` stored, flags byte (1 error, 2 account result, 4 transfer result, 8 batch result, 16 error names a batch item, 32 webhook result, 64 monitor result, 128 reconciliation result); then if flagged: `str` code and message, and `u` item index if flag 16; an account as in `A` with `u` version, the four totals, `u` as-of sequence, then `str` status, `str` status reason and `time` changed, then `i` overdraft and credit limits (-1 for none) and `u` effective sequence; a transfer as in `T`; `i` count of reservations expired; `u` number of batch transfers if flag 8; then an endpoint as in `W` if flag 32; then, if flag 64, a monitor: a definition as in `D` followed by the fields of `M` after its definition; finally, if flag 128, `str` run ID, `u` run number, `u` matches changed |
 | `B` | one transfer of a batch result, right after its `I` item, in batch order | a transfer as in `T` |
@@ -737,8 +737,9 @@ timeout an extension sets), format 7 multi-currency transfers (the
 exchange flag, posting and line currencies, and rates), format 8 webhook
 endpoints, format 9 balance monitors and alerts, format 10 the alert
 subscriptions of webhook endpoints (older endpoints have none), format
-11 saved reconciliation runs, format 12 their tolerances and format 13 the
-chain head (older files are not compared with the chain); format 1 and 2
+11 saved reconciliation runs, format 12 their tolerances, format 13 the
+chain head (older files are not compared with the chain) and format 14
+lists transfers in creation order rather than by ID; format 1 and 2
 files, which lack those fields, still load with every account open and at
 the limits its flags give, and format 3 to 8 files, written before
 batches, balancing transfers, hold changes, multi-currency transfers,
@@ -1204,6 +1205,20 @@ appends, as they did with a slice of rows (`TestHistoryPrefix` runs this
 under the race detector). The bytes are built from the journal on every
 start, from the log or a snapshot, and never written to disk, so the
 formats on disk are unchanged.
+
+The byte array and the marks grow by append only while they are small:
+up to 64 KiB of rows and 8,192 marks (262,144 rows). Past that, an account
+that every entry touches, such as a fee or settlement account with tens of
+millions of rows, goes on in fixed-size chunks of 64 KiB and 8,192 marks,
+so its history is never copied to grow. A block never spans two chunks: a
+block starts a new chunk when fewer than 32 rows of the largest size (61
+bytes) would fit in the current one, which wastes at most 3% of a chunk.
+The chunks hang off one pointer that is nil for every smaller history, and
+adding a chunk replaces what it points to rather than changing it, so a
+copy still reads its prefix (`TestHistoryChunks`, 302,000 rows with copies
+read under the race detector while the original grows). Small histories
+pay two words each for this: the mixed workload below went from 11.37 to
+11.77 bytes per row at 20,000 commands.
 
 `BenchmarkHistory` (`internal/ledger`) builds two ledgers of 200,000
 commands in memory: "mixed" spreads transfers and holds (a fifth, each
@@ -2371,8 +2386,15 @@ a check runs. Committed transfers are never modified, so saving one is
 saving a pointer. The checker reads accounts and transfers through the view
 in chunks of 1,024 under the shared lock and does all the folding and
 comparing outside it, so a commit waits for one chunk at most. Transfers are
-enumerated from the journal prefix (each is created by exactly one entry),
-which also checks that the transfer map and the journal agree. One check
+enumerated from the journal prefix in journal order (each is created by
+exactly one entry, so a creating entry whose transfer lists another entry
+first is a second creation or a wrong reference), which also checks that
+the transfer map and the journal agree, without collecting or sorting
+their IDs. Each account's history rows are checked in the same pass over
+the journal: every line must be the next row of its account's history,
+read by a cursor per account, with the running balance, limit and status
+checks made there, so the history is never checked by reading the journal
+at random. One check
 runs at a time; the extra memory is the saved copies of what was touched
 during the check, plus the per-account working set the check always needed.
 
@@ -2583,6 +2605,10 @@ section after it):
 | 1,000,000 | compact, compact transfers (2.1 GHz) | 231 B / 231 B | 0.49 GB | 217 B | 4.9 s | 2.2 s |
 | 5,000,000 | compact, compact transfers (2.1 GHz) | 213 B / 214 B | 2.32 GB | 217 B | 28.5 s | 13.5 s |
 | 20,000,000 | compact, compact transfers (2.1 GHz, one run, `GOMEMLIMIT=13GiB`) | 225 B / 213 B | 8.87 GB | 218 B | 131.8 s | 60.0 s |
+| 1,000,000 | chunked (2.3 GHz, one run) | 228 B / 231 B | 0.38 GB | 217 B | 2.5 s | 0.58 s |
+| 5,000,000 | chunked (2.3 GHz, one run) | 213 B / 213 B | 1.75 GB | 217 B | 13.3 s | 2.7 s |
+| 20,000,000 | chunked (2.3 GHz, one run, `GOMEMLIMIT=13GiB`) | 213 B / 213 B | 7.16 GB | 218 B | 53.4 s | 12.7 s |
+| 50,000,000 | chunked (2.3 GHz, one run, `GOMEMLIMIT=13GiB`) | 212 B / 212 B | 12.86 GB | 218 B | 146.9 s | 30.1 s |
 
 Peak RSS covers the whole run: the built ledger and, after it is closed,
 the reopened one, plus the collector's headroom. A heap profile of the
@@ -2619,17 +2645,40 @@ ledger from 637 to 214 bytes per entry; the profile of the reopened
 | The transfer's slot in the transfer index (8 bytes at a load between 3/8 and 3/4) | 16 |
 | Account history (two rows, delta-encoded) | 17 |
 
-50 million entries do not fit the 16 GB machine yet. At 20 million the
-peak (8.87 GB) comes while the ledger is built, at about twice the live
-heap: the collector's headroom, plus the copy each append-only slice makes
-when it grows (the journal's slots alone are 1.3 GB at 20 million and 3.2
-GB at 50 million, and growing them copies the lot). A 50 million entry run
-with `GOMEMLIMIT=13GiB` was killed for lack of memory 14 minutes in.
-Startup also grows faster than the entry count, 6.6 µs per entry at 20
-million against 5.7 µs at 5 million, most of it in the invariant check's
-random reads of transfers in ID order. Storing the journal and the indexes
-in fixed-size chunks, so nothing large is ever copied, comes next, and
-then the 50 million entry run.
+50 million entries did not fit the 16 GB machine at first. At 20 million
+the peak (8.87 GB) came while the ledger was built, at about twice the
+live heap: the collector's headroom, plus the copy each append-only slice
+made when it grew (the journal's slots alone are 1.3 GB at 20 million and
+3.2 GB at 50 million, and growing them copied the lot). A 50 million entry
+run with `GOMEMLIMIT=13GiB` was killed for lack of memory 14 minutes in.
+Startup also grew faster than the entry count, 6.6 µs per entry at 20
+million against 5.7 µs at 5 million. Four changes fixed both ("chunked"
+in the table):
+
+- the journal's slots live in fixed-size chunks (see the next section),
+  and so does a long account history, so nothing the size of the ledger
+  is copied to grow, or allocated as one object when a snapshot loads;
+- the invariant checker visits transfers in journal order instead of
+  collecting every transfer ID (800 MB of string headers at 50 million)
+  and sorting them, then reading each transfer at random;
+- it checks each account's history rows in its one ordered pass over the
+  journal, with a cursor per account, instead of reading the journal entry
+  of every row at random;
+- snapshots list transfers in the order of their creating entries (format
+  14), so writing one sorts nothing and loading one fills the journal and
+  the transfer index in order.
+
+Startup per entry is now 2.48 µs at 1 million, 2.66 µs at 5 million and
+2.67 µs at 20 million; at 50 million it is 2.94 µs, with the collector
+working close to `GOMEMLIMIT`. The invariant check is linear, at 0.55 to
+0.63 µs per entry from 1 to 50 million. 50 million entries run on the 16
+GB machine with a peak of 12.86 GB for the whole run (building the ledger,
+closing it and starting it again) and start from their snapshot in 147 s:
+
+```console
+$ GOMEMLIMIT=13GiB go test -run=^$ -bench=Scale -benchtime=50000000x -timeout=90m ./internal/ledger/
+BenchmarkScale-4  50000000  5548 ns/op  212.3 heap-B/entry  30.07 invariant-check-s  12856 peak-RSS-MB  212.3 reopen-heap-B/entry  218.0 snapshot-B/entry  146.9 startup-s
+```
 
 The caps above bound accounts, open transfers and keys; the journal
 itself grows with every entry.
@@ -2653,6 +2702,19 @@ holds a `jentry` of 64 bytes per entry and a `jline` of 24 bytes per line:
 | A line's account | a 32-bit number: the order accounts were added in, in a table of IDs kept beside the journal |
 | A line's direction | a bool |
 | Timeout, rate, lines in a second currency | one pointer to an overflow record, nil on every other entry, so a plain entry allocates nothing of its own |
+
+The `jentry` slots are held in chunks of 8,192 (512 KiB,
+`internal/ledger/chunked.go`), not one slice: a slice of 50 million slots
+is 3.2 GB, and append grows it by copying it into a new array a quarter
+larger, so for a moment it needs 7 GB and the collector its headroom on
+top. A chunk is allocated once and never moves; only the first, which
+starts at one slot and doubles to a full chunk so that a small ledger
+stays small, is ever copied. Every chunk in the directory is held at its
+full length and a new one is appended past every copy's length, so a
+journal taken under the read lock still reads without it while the writer
+appends (`TestChunkedPrefix`). A snapshot load knows the entry count and
+allocates every chunk at once. Reading entry *n* costs one more indexed
+load than it did.
 
 The writer still builds entries as `Entry` values in its transaction and
 converts them as it commits, after the accounts the same commit creates.
@@ -2712,8 +2774,14 @@ read from the store is the caller's own copy; the committed one cannot be
 changed through it. The writer appends a commit's entries before it files
 its transfers, so the entry is there to compare with.
 
-A snapshot still lists every transfer in full, sorted by ID, so the format
-is unchanged. Loading one cannot compare a transfer with its entry yet,
+A snapshot still lists every transfer in full. Until format 14 it listed
+them by ID, which meant sorting every ID to write one (7.6 of the 13.2
+seconds a 5 million entry snapshot took to write, with a random journal
+read for each comparison) and, to load one, marking and indexing entries
+in random order. From format 14 transfers come in the order of the entries
+that created them, which a bitmap of the journal gives in linear time; the
+reader never relied on the order, so older readers' checks and the items
+themselves are unchanged. Loading one cannot compare a transfer with its entry yet,
 since transfers come first in the file: the loader marks each entry's slot
 with the transfer that lists it, keeps a 64-bit fingerprint of a
 plain-looking transfer (ID, currency, time, and each posting's account,

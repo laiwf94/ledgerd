@@ -21,7 +21,7 @@ func editEntry(st *state, seq uint64, f func(e *Entry)) {
 		st.deleteTransfer(tr.ID)
 	}
 	f(&e)
-	st.entries[seq-1] = st.encodeEntry(&e)
+	*st.entries.at(int(seq - 1)) = st.encodeEntry(&e)
 	if created {
 		st.putTransfer(tr)
 	}
@@ -137,9 +137,9 @@ func TestJournalEntrySize(t *testing.T) {
 		st.appendEntry(&e)
 	})
 	if allocs > 0.1 {
-		t.Errorf("%.2f allocations per entry, want amortized slab and slice growth only", allocs)
+		t.Errorf("%.2f allocations per entry, want amortized slab and chunk growth only", allocs)
 	}
-	if st.entries[0].more != nil {
+	if st.entries.at(0).more != nil {
 		t.Error("a plain entry has overflow fields")
 	}
 }

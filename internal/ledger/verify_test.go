@@ -385,7 +385,7 @@ func TestStateDiff(t *testing.T) {
 		return ""
 	}
 	cases := map[string]func(l *Ledger){
-		"journal head":      func(l *Ledger) { l.st.entries = l.st.entries[:len(l.st.entries)-1] },
+		"journal head":      func(l *Ledger) { l.st.entries.n-- },
 		"account a differs": func(l *Ledger) { l.st.accounts["a"].Metadata = map[string]string{"forged": "yes"} },
 		"accounts, the log": func(l *Ledger) { delete(l.st.accounts, "a"); delete(l.st.accounts, "b") },
 		"transfer": func(l *Ledger) {

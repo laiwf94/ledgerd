@@ -248,7 +248,8 @@ func TestOddTransfers(t *testing.T) {
 }
 
 // Many plain transfers between few accounts add nothing to the extras, and
-// a snapshot lists them in ID order.
+// a snapshot lists them in the order of their creating entries (by ID
+// before format 14).
 func TestManyPlainTransfers(t *testing.T) {
 	e := newEnv(t, true)
 	e.standard()
@@ -266,11 +267,19 @@ func TestManyPlainTransfers(t *testing.T) {
 		t.Fatalf("%d extras for %d transfers", len(e.l.st.xs.more), e.l.st.transferCount())
 	}
 	s := e.l.capture(1, e.clock.Now())
+	old := e.l.capture(1, e.clock.Now())
 	e.l.mu.RUnlock()
-	s.xfers.sort()
-	for i := 1; i < len(s.xfers.seqs); i++ {
-		if s.xfers.id(s.xfers.seqs[i-1]) >= s.xfers.id(s.xfers.seqs[i]) {
-			t.Fatalf("snapshot transfers out of order at %d", i)
+	s.xfers.sort(snapVersion)
+	old.xfers.sort(13)
+	if len(s.xfers.seqs) != n || len(old.xfers.seqs) != n {
+		t.Fatalf("%d and %d transfers listed, want %d", len(s.xfers.seqs), len(old.xfers.seqs), n)
+	}
+	for i := 1; i < n; i++ {
+		if s.xfers.seqs[i-1] >= s.xfers.seqs[i] {
+			t.Fatalf("snapshot transfers out of journal order at %d", i)
+		}
+		if old.xfers.id(old.xfers.seqs[i-1]) >= old.xfers.id(old.xfers.seqs[i]) {
+			t.Fatalf("format 13 snapshot transfers out of ID order at %d", i)
 		}
 	}
 	e.restart()

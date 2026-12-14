@@ -5,6 +5,7 @@ import (
 	"hash/maphash"
 	"iter"
 	"maps"
+	"math/bits"
 	"slices"
 	"strings"
 	"time"
@@ -202,7 +203,7 @@ func (x *xferIndex) presize(n int) {
 }
 
 // tidAt returns the transfer ID of entry seq.
-func (s *state) tidAt(seq uint64) string { return s.entries[seq-1].tid }
+func (s *state) tidAt(seq uint64) string { return s.entries.at(int(seq - 1)).tid }
 
 // firstSeq returns the entry that created tr, or 0 when it lists none.
 func firstSeq(tr *Transfer) uint64 {
@@ -473,18 +474,42 @@ func (x *snapXfers) len() int {
 // than a sequence number.
 const oddItem = 1 << 63
 
-// sort puts the transfers in ID order, as a snapshot lists them, folding
-// the odd ones into seqs. After it, seqs lists every transfer.
-func (x *snapXfers) sort() {
+// sort puts the transfers in the order a snapshot lists them, folding the
+// odd ones into seqs. After it, seqs lists every transfer. From format 14
+// that is the order of their creating entries, then the odd transfers by
+// ID: the indexed ones are ordered by a bitmap of the journal, in linear
+// time, and loading them reads and writes the journal in order. Older
+// formats list every transfer by ID, which costs a sort of the IDs, with a
+// random journal read for each comparison.
+func (x *snapXfers) sort(ver uint64) {
 	if x.sorted {
 		return
 	}
+	x.sorted = true
+	if ver < 14 {
+		for i := range x.odd {
+			x.seqs = append(x.seqs, oddItem|uint64(i))
+		}
+		x.odd = x.odd[:len(x.odd):len(x.odd)]
+		slices.SortFunc(x.seqs, func(a, b uint64) int { return strings.Compare(x.id(a), x.id(b)) })
+		return
+	}
+	marks := make([]uint64, (x.v.j.head()+63)/64)
+	for _, seq := range x.seqs {
+		marks[(seq-1)/64] |= 1 << ((seq - 1) % 64)
+	}
+	x.seqs = x.seqs[:0]
+	for w, m := range marks {
+		for m != 0 {
+			x.seqs = append(x.seqs, uint64(w)*64+uint64(bits.TrailingZeros64(m))+1)
+			m &= m - 1
+		}
+	}
+	slices.SortFunc(x.odd, func(a, b *Transfer) int { return strings.Compare(a.ID, b.ID) })
 	for i := range x.odd {
 		x.seqs = append(x.seqs, oddItem|uint64(i))
 	}
 	x.odd = x.odd[:len(x.odd):len(x.odd)]
-	slices.SortFunc(x.seqs, func(a, b uint64) int { return strings.Compare(x.id(a), x.id(b)) })
-	x.sorted = true
 }
 
 func (x *snapXfers) id(k uint64) string {

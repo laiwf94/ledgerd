@@ -353,8 +353,22 @@ func TestInvariantCheckerFindsDamage(t *testing.T) {
 				}
 			}
 		}, "reversals add up"},
-		"history":  {func(st *state) { damageRow(st.accounts["alice"], func(r *row) { r.line = 9 }) }, "history row"},
-		"running":  {func(st *state) { damageRow(st.accounts["alice"], func(r *row) { r.balance.CreditsPosted = 9 }) }, "running balance"},
+		"history": {func(st *state) { damageRow(st.accounts["alice"], func(r *row) { r.line = 9 }) }, "history row"},
+		"running": {func(st *state) { damageRow(st.accounts["alice"], func(r *row) { r.balance.CreditsPosted = 9 }) }, "running balance"},
+		// The history is read in step with the journal, so a row too few
+		// or too many shows as well as a wrong one.
+		"short history": {func(st *state) {
+			a := st.accounts["alice"]
+			rs := a.hist.rows()
+			a.hist = historyOf(rs[:len(rs)-1])
+		}, "history row"},
+		"long history": {func(st *state) {
+			a := st.accounts["alice"]
+			rs := a.hist.rows()
+			last := rs[len(rs)-1]
+			last.seq++
+			a.hist = historyOf(append(rs, last))
+		}, "history row"},
 		"currency": {func(st *state) { st.accounts["alice"].Currency = "EUR" }, "holds another currency"},
 	}
 	for name, c := range cases {

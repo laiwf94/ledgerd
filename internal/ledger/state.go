@@ -34,9 +34,9 @@ type account struct {
 // only through txn.commit while holding the ledger's write lock.
 type state struct {
 	accounts  map[string]*account
-	xs        xstore   // the transfers; see xfers.go
-	entries   []jentry // entry i+1 is entries[i]; see journal.go
-	curs      []string // currencies by number, as journal lines name them; append-only
+	xs        xstore          // the transfers; see xfers.go
+	entries   chunked[jentry] // entry i+1 is entries.at(i); see journal.go and chunked.go
+	curs      []string        // currencies by number, as journal lines name them; append-only
 	curNum    map[string]uint32
 	lastCur   uint32  // the currency numbered last, which the next entry most likely has
 	lineSlab  []jline // where new entries' lines are carved from
@@ -65,7 +65,7 @@ func newState() *state {
 		monitors: map[string]*monState{}, byAccount: map[string][]*monState{}, reconByID: map[string]uint64{}}
 }
 
-func (s *state) head() uint64 { return uint64(len(s.entries)) }
+func (s *state) head() uint64 { return uint64(s.entries.len()) }
 
 // addAccount adds a new account.
 func (s *state) addAccount(a *account) {

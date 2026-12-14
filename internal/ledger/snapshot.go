@@ -78,8 +78,11 @@ const (
 	// near-matches. Version 13 adds the hash of the snapshot's log record
 	// line, the head of the log's hash chain at the snapshot, which
 	// recovery and verify compare with the log; older files carry none and
-	// are not compared.
-	snapVersion    = 13
+	// are not compared. Version 14 lists transfers in the order of the
+	// entries that created them instead of by ID, so writing one sorts
+	// nothing and loading one reads the journal in order; readers never
+	// relied on the order, so the items are the same.
+	snapVersion    = 14
 	snapPrefix     = "snapshot-"
 	snapSuffix     = ".snap"
 	snapTmpSuffix  = ".tmp"
@@ -192,7 +195,7 @@ func (l *Ledger) capture(num uint64, now time.Time) *snapshot {
 // snapKeep. It returns the size of the file.
 func writeSnapshot(fsys wal.FS, dir string, s *snapshot) (int64, error) {
 	sort.Slice(s.accounts, func(i, j int) bool { return s.accounts[i].ID < s.accounts[j].ID })
-	s.xfers.sort()
+	s.xfers.sort(snapWriteVersion)
 	sort.Slice(s.hooks, func(i, j int) bool { return s.hooks[i].ID < s.hooks[j].ID })
 	sort.Slice(s.monitors, func(i, j int) bool { return s.monitors[i].def.id < s.monitors[j].def.id })
 	final := filepath.Join(dir, snapName(s.num))
@@ -1576,7 +1579,7 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 	// transfer (see xfers.go) is not kept: its slot holds a fingerprint of
 	// what its creating entry must say instead, until that entry is read.
 	// created marks the entries that create a transfer.
-	st.entries = make([]jentry, nEntries)
+	st.entries.resize(int(nEntries))
 	created := make([]uint64, (nEntries+63)/64)
 	st.xs.ix.presize(int(nTransfers))
 	var scratch Transfer
@@ -1611,11 +1614,11 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 			break
 		}
 		for _, ref := range t.Entries {
-			if ref.Seq == 0 || ref.Seq > nEntries || st.entries[ref.Seq-1].kind&loadOwned != 0 {
+			if ref.Seq == 0 || ref.Seq > nEntries || st.entries.at(int(ref.Seq-1)).kind&loadOwned != 0 {
 				r.fail("transfer %s lists entry %d, which is out of range or listed twice", t.ID, ref.Seq)
 				break
 			}
-			st.entries[ref.Seq-1] = jentry{tid: t.ID, kind: kindCode(ref.Kind) | loadOwned}
+			*st.entries.at(int(ref.Seq - 1)) = jentry{tid: t.ID, kind: kindCode(ref.Kind) | loadOwned}
 		}
 		if r.err != nil {
 			break
@@ -1627,7 +1630,7 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 		}
 		created[(first-1)/64] |= 1 << ((first - 1) % 64)
 		if plainShaped(t) {
-			je := &st.entries[first-1]
+			je := st.entries.at(int(first - 1))
 			je.ns, je.kind = int64(st.xs.ix.transferPrint(t)), je.kind|loadPlain
 			if t.Reference != "" || t.Metadata != nil {
 				st.xs.more[first] = &xmore{ref: t.Reference, meta: t.Metadata}
@@ -1655,7 +1658,7 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 		if r.err != nil {
 			break
 		}
-		mark := st.entries[k]
+		mark := *st.entries.at(int(k))
 		if e.Seq != k+1 || mark.kind&loadOwned == 0 || string(tid) != mark.tid || entryKinds[mark.kind&kindMask] != e.Kind {
 			r.fail("entry %d does not match the transfer that lists it", k+1)
 			break
@@ -1717,7 +1720,7 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 			r.fail("transfer %s does not match the entry that created it", e.TransferID)
 		}
 		if r.err == nil {
-			st.entries[k] = st.encodeEntry(&e)
+			*st.entries.at(int(k)) = st.encodeEntry(&e)
 		}
 	}
 	if r.err == nil {

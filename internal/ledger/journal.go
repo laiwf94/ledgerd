@@ -74,11 +74,12 @@ var (
 )
 
 // journal is the committed journal as of one head, with the tables its
-// entries number accounts and currencies in. All three slices are
-// append-only prefixes of the state's, so a journal stays valid, and
-// unchanged, after the lock it was taken under is released.
+// entries number accounts and currencies in. All three are append-only
+// prefixes of the state's, so a journal stays valid, and unchanged, after
+// the lock it was taken under is released. The entries are held in chunks
+// (see chunked.go), so the journal never copies itself to grow.
 type journal struct {
-	ents  []jentry
+	ents  chunked[jentry]
 	accts []string // account IDs by number
 	curs  []string // currencies by number
 }
@@ -86,41 +87,41 @@ type journal struct {
 // journal returns the committed journal. The caller holds the lock, or is
 // the writer.
 func (s *state) journal() journal {
-	return journal{ents: s.entries[:len(s.entries):len(s.entries)], accts: s.acctIDs[:len(s.acctIDs):len(s.acctIDs)],
+	return journal{ents: s.entries.prefix(), accts: s.acctIDs[:len(s.acctIDs):len(s.acctIDs)],
 		curs: s.curs[:len(s.curs):len(s.curs)]}
 }
 
-func (j *journal) head() uint64 { return uint64(len(j.ents)) }
+func (j *journal) head() uint64 { return uint64(j.ents.len()) }
 
-func (j *journal) at(seq uint64) *jentry { return &j.ents[seq-1] }
+func (j *journal) at(seq uint64) *jentry { return j.ents.at(int(seq - 1)) }
 
 // kind, time, transferID, currency, lineCount and line read one field of
 // entry seq without building the whole entry.
-func (j *journal) kind(seq uint64) EntryKind { return entryKinds[j.ents[seq-1].kind&kindMask] }
+func (j *journal) kind(seq uint64) EntryKind { return entryKinds[j.ents.at(int(seq-1)).kind&kindMask] }
 
-func (j *journal) time(seq uint64) time.Time { return j.ents[seq-1].time() }
+func (j *journal) time(seq uint64) time.Time { return j.ents.at(int(seq - 1)).time() }
 
-func (j *journal) transferID(seq uint64) string { return j.ents[seq-1].tid }
+func (j *journal) transferID(seq uint64) string { return j.ents.at(int(seq - 1)).tid }
 
-func (j *journal) currency(seq uint64) string { return j.curs[j.ents[seq-1].cur] }
+func (j *journal) currency(seq uint64) string { return j.curs[j.ents.at(int(seq-1)).cur] }
 
 func (j *journal) expiresAt(seq uint64) time.Time {
-	if m := j.ents[seq-1].more; m != nil {
+	if m := j.ents.at(int(seq - 1)).more; m != nil {
 		return m.expiresAt
 	}
 	return time.Time{}
 }
 
 func (j *journal) fx(seq uint64) *FX {
-	if m := j.ents[seq-1].more; m != nil {
+	if m := j.ents.at(int(seq - 1)).more; m != nil {
 		return m.fx
 	}
 	return nil
 }
 
-func (j *journal) lineCount(seq uint64) int { return len(j.ents[seq-1].lines) }
+func (j *journal) lineCount(seq uint64) int { return len(j.ents.at(int(seq - 1)).lines) }
 
-func (j *journal) line(seq uint64, i int) Line { return j.lineOf(&j.ents[seq-1], i) }
+func (j *journal) line(seq uint64, i int) Line { return j.lineOf(j.ents.at(int(seq-1)), i) }
 
 func (j *journal) lineOf(e *jentry, i int) Line {
 	jl := &e.lines[i]
@@ -155,7 +156,7 @@ func (j *journal) entry(seq uint64) Entry {
 // and returns that array for the next call. e is good until then; an
 // extend_pending entry gets an empty, non-nil Lines when buf has room.
 func (j *journal) read(seq uint64, e *Entry, buf []Line) []Line {
-	je := &j.ents[seq-1]
+	je := j.ents.at(int(seq - 1))
 	*e = Entry{Seq: seq, Time: je.time(), Kind: entryKinds[je.kind&kindMask], TransferID: je.tid, Currency: j.curs[je.cur]}
 	if m := je.more; m != nil {
 		e.ExpiresAt, e.FX = m.expiresAt, m.fx
@@ -174,7 +175,7 @@ func (s *state) appendEntry(e *Entry) {
 	if e.Seq != s.head()+1 {
 		panic(fmt.Sprintf("ledger: entry %d appended at head %d", e.Seq, s.head()))
 	}
-	s.entries = append(s.entries, s.encodeEntry(e))
+	s.entries.push(s.encodeEntry(e))
 }
 
 // encodeEntry builds the jentry that holds e.

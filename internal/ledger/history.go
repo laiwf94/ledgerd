@@ -3,6 +3,7 @@ package ledger
 import (
 	"encoding/binary"
 	"sort"
+	"unsafe"
 )
 
 // histBlock is how many rows share one mark. A random read decodes at most
@@ -27,34 +28,119 @@ const histBlock = 32
 //	        new value minus the old, computed with wrapping arithmetic so
 //	        every pair of int64 values round-trips
 //
+// A history's first histChunk or so bytes, and its first chunkLen marks,
+// are slices that grow by append, as any small history needs. Past them,
+// an account that every entry touches (a fee or settlement account, with
+// tens of millions of rows) goes on in fixed-size chunks held by more, so
+// it never copies its history to grow it. A block never spans two chunks:
+// one starts a new chunk when the chunk it would start in has less than
+// histBlockMax bytes left. The many accounts with a handful of rows pay
+// for this with two words and nothing else.
+//
 // A history is append-only and a copy of one is a consistent prefix: push
-// writes only past the copy's length in data and marks (or into new arrays
-// once they grow), so readers may keep a copy taken under the read lock and
-// read it without the lock while the writer appends, as they could with a
-// slice of rows.
+// writes only past the copy's rows (into the slices' spare capacity, or
+// into chunks), and a new chunk goes into a new histMore, so readers may
+// keep a copy taken under the read lock and read it without the lock while
+// the writer appends, as they could with a slice of rows.
 type history struct {
-	data  []byte
-	marks []histMark // marks[b] is the state before row b*histBlock
+	data  []byte     // the first chunk's bytes; block marks call it chunk 0
+	marks []histMark // marks[b] is the state before row b*histBlock, for the first chunkLen blocks
+	more  *histMore  // the chunks past those; nil until one is needed, and replaced, never changed, to add one
+	end   int        // the bytes used in more's last byte chunk
 	n     int
 	last  row // the newest row; zero while n is 0
 }
 
-// histMark is the row before a block (zero for the first block) and the
-// offset of the block's first byte.
+// histMore is a history's chunks past its first slices.
+type histMore struct {
+	data  [][]byte     // byte chunks 1 and on, each histChunk long
+	marks [][]histMark // marks from block chunkLen on, chunkLen to a chunk
+}
+
+const (
+	histChunk    = 64 << 10                    // the size of a byte chunk
+	histRowMax   = 1 + 6*binary.MaxVarintLen64 // the header, then varints for the line, the seq and four totals
+	histBlockMax = histBlock * histRowMax
+)
+
+// histMark is the row before a block (zero for the first block) and where
+// the block's first byte is.
 type histMark struct {
-	off int
-	seq uint64
-	bal Balance
+	off   uint32 // in the chunk
+	chunk uint32 // 0 for data, k for more.data[k-1]
+	seq   uint64
+	bal   Balance
 }
 
 // len returns the number of rows.
 func (h *history) len() int { return h.n }
 
+// mark returns block b's mark.
+func (h *history) mark(b int) *histMark { return markOf(h.marks, h.more, b) }
+
+func markOf(first []histMark, more *histMore, b int) *histMark {
+	if b < chunkLen {
+		return &first[b]
+	}
+	b -= chunkLen
+	return &more.marks[b>>chunkShift][b&chunkMask]
+}
+
+// grown returns a copy of more (empty when nil) for push to add a chunk to.
+func (h *history) grown() *histMore {
+	if h.more == nil {
+		return &histMore{}
+	}
+	m := *h.more
+	return &m
+}
+
 // push appends a row. Rows must come in sequence order.
 func (h *history) push(r row) {
+	var buf [histRowMax]byte
+	n := h.encode(&buf, r)
 	if h.n%histBlock == 0 {
-		h.marks = append(h.marks, histMark{off: len(h.data), seq: h.last.seq, bal: h.last.balance})
+		b := h.n / histBlock
+		chunk := 0
+		switch {
+		case h.more == nil && len(h.data)+histBlockMax <= histChunk:
+			// The block starts in the first chunk.
+		case h.more != nil && len(h.more.data) > 0 && histChunk-h.end >= histBlockMax:
+			chunk = len(h.more.data)
+		default:
+			m := h.grown()
+			m.data = append(m.data, make([]byte, histChunk))
+			h.more, h.end = m, 0
+			chunk = len(m.data)
+		}
+		off := len(h.data)
+		if chunk > 0 {
+			off = h.end
+		}
+		mk := histMark{off: uint32(off), chunk: uint32(chunk), seq: h.last.seq, bal: h.last.balance}
+		if b < chunkLen {
+			h.marks = append(h.marks, mk)
+		} else {
+			if (b-chunkLen)&chunkMask == 0 {
+				m := h.grown()
+				m.marks = append(m.marks, make([]histMark, chunkLen))
+				h.more = m
+			}
+			*h.mark(b) = mk
+		}
 	}
+	if h.more == nil || len(h.more.data) == 0 {
+		h.data = append(h.data, buf[:n]...)
+	} else {
+		h.end += copy(h.more.data[len(h.more.data)-1][h.end:], buf[:n])
+	}
+	h.last = r
+	h.n++
+}
+
+// encode writes row r, as it follows the newest row, into buf and returns
+// its length.
+func (h *history) encode(buf *[histRowMax]byte, r row) int {
 	p := &h.last.balance
 	d := [4]int64{r.balance.DebitsPosted - p.DebitsPosted, r.balance.CreditsPosted - p.CreditsPosted,
 		r.balance.DebitsPending - p.DebitsPending, r.balance.CreditsPending - p.CreditsPending}
@@ -66,32 +152,38 @@ func (h *history) push(r row) {
 	}
 	line := min(r.line, 15)
 	hdr |= byte(line) << 4
-	h.data = append(h.data, hdr)
+	buf[0] = hdr
+	o := 1
 	if line == 15 {
-		h.data = binary.AppendUvarint(h.data, uint64(r.line-15))
+		o += binary.PutUvarint(buf[o:], uint64(r.line-15))
 	}
-	h.data = binary.AppendUvarint(h.data, r.seq-h.last.seq)
+	o += binary.PutUvarint(buf[o:], r.seq-h.last.seq)
 	for _, v := range d {
 		if v != 0 {
-			h.data = binary.AppendVarint(h.data, v)
+			o += binary.PutVarint(buf[o:], v)
 		}
 	}
-	h.last = r
-	h.n++
+	return o
 }
 
 // histCursor reads a history's rows in order from some position.
 type histCursor struct {
-	data []byte
-	off  int
-	i, n int
-	r    row // the row last read, or the row before the first
+	first []byte     // the history's slices and chunks, as of when the cursor was made
+	marks []histMark //
+	more  *histMore  //
+	data  []byte     // the chunk the current block is in
+	off   int
+	i, n  int
+	r     row // the row last read, or the row before the first
 }
 
 // next returns the next row, or false after the last.
 func (c *histCursor) next() (row, bool) {
 	if c.i >= c.n {
 		return row{}, false
+	}
+	if c.i%histBlock == 0 {
+		c.seek(c.i / histBlock)
 	}
 	hdr := c.data[c.off]
 	c.off++
@@ -140,9 +232,7 @@ func (h *history) from(i int) histCursor {
 	if i >= h.n {
 		return histCursor{i: h.n, n: h.n}
 	}
-	b := i / histBlock
-	m := h.marks[b]
-	c := histCursor{data: h.data, off: m.off, i: b * histBlock, n: h.n, r: row{seq: m.seq, balance: m.bal}}
+	c := h.block(i / histBlock)
 	for c.i < i {
 		c.next()
 	}
@@ -162,10 +252,9 @@ func (h *history) search(seq uint64) (int, Balance) {
 	// The last block whose previous row is not after seq; the first block's
 	// previous row has sequence 0, so there is one. Its next block's
 	// previous row is after seq, so the answer is inside this block.
-	b := sort.Search(len(h.marks), func(b int) bool { return h.marks[b].seq > seq }) - 1
-	m := h.marks[b]
-	c := histCursor{data: h.data, off: m.off, i: b * histBlock, n: h.n, r: row{seq: m.seq, balance: m.bal}}
-	bal := m.bal
+	b := sort.Search((h.n+histBlock-1)/histBlock, func(b int) bool { return h.mark(b).seq > seq }) - 1
+	c := h.block(b)
+	bal := c.r.balance
 	for {
 		i := c.i
 		r, ok := c.next()
@@ -173,6 +262,23 @@ func (h *history) search(seq uint64) (int, Balance) {
 			return i, bal
 		}
 		bal = r.balance
+	}
+}
+
+// block returns a cursor at the start of block b, which must exist.
+func (h *history) block(b int) histCursor {
+	m := h.mark(b)
+	c := histCursor{first: h.data, marks: h.marks, more: h.more, i: b * histBlock, n: h.n, r: row{seq: m.seq, balance: m.bal}}
+	c.seek(b)
+	return c
+}
+
+// seek moves the cursor to the first byte of block b.
+func (c *histCursor) seek(b int) {
+	m := markOf(c.marks, c.more, b)
+	c.data, c.off = c.first, int(m.off)
+	if m.chunk > 0 {
+		c.data = c.more.data[m.chunk-1]
 	}
 }
 
@@ -189,6 +295,10 @@ func (h *history) at(i int) row {
 // footprint returns the bytes the history's arrays take, capacity
 // included: what it costs on top of the account itself.
 func (h *history) footprint() int {
-	const markSize = 8 + 8 + 4*8
-	return cap(h.data) + cap(h.marks)*markSize
+	const markSize = 4 + 4 + 8 + 4*8
+	b := cap(h.data) + cap(h.marks)*markSize
+	if m := h.more; m != nil {
+		b += int(unsafe.Sizeof(*m)) + (cap(m.data)+cap(m.marks))*24 + len(m.data)*histChunk + len(m.marks)*chunkLen*markSize
+	}
+	return b
 }

@@ -116,6 +116,19 @@ current formats.
   transfer disagrees with the entry that created it is refused on load
   (DESIGN.md, "Compact transfers").
 
+- 50 million entries run on one 16 GB machine: 12.86 GB peak RSS for the
+  whole build, close and reopen, and 147 s to start from the snapshot. The
+  journal's slots and long account histories are stored in fixed-size
+  chunks, so nothing the size of the ledger is copied to grow; the
+  invariant checker visits transfers and history rows in one ordered pass
+  over the journal instead of sorting every transfer ID and reading at
+  random; and snapshots (format 14) list transfers in the order of their
+  creating entries, so writing one sorts nothing and loading one reads in
+  order. Startup is linear again: 2.66 µs per entry at 5 million and 2.67
+  µs at 20 million (53 s, down from 132 s, with peak RSS 7.16 GB down from
+  8.87 GB). Format 13 snapshots still load (DESIGN.md, "What a large
+  ledger costs").
+
 - The write path allocates only what it hands on. The writer reuses one
   transaction from batch to batch, including the account copies whose
   fields commit copied back into the state, along with its batch, result

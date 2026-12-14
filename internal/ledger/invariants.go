@@ -244,6 +244,41 @@ type acctCheck struct {
 	life     []statusChange
 	limits   []limitChange
 	folded   Balance
+	// rows reads the history in step with the journal: each line that
+	// posts to the account must be its next row. off is set at the first
+	// row found wrong, and the rest are not checked.
+	rows histCursor
+	off  bool
+}
+
+// row checks the account's next history row against line i of entry seq,
+// which posts to the account and has just been added to its fold; prev is
+// the fold before it.
+func (a *acctCheck) row(seq uint64, i int, kind EntryKind, prev Balance, bad func(string, ...any)) {
+	if a.off {
+		return
+	}
+	a.off = true
+	r, ok := a.rows.next()
+	if !ok || r.seq != seq || r.line != i {
+		bad("account %s has a history row that points at the wrong entry", a.id)
+		return
+	}
+	if a.folded != r.balance {
+		bad("account %s running balance after entry %d is wrong", a.id, seq)
+		return
+	}
+	if err := boundsAt(a.init, a.limits, seq-1).check(a.id, a.normal, prev, a.folded); err != nil {
+		bad("entry %d broke the limit in force on account %s: %s", seq, a.id, err.Message)
+		return
+	}
+	if c := statusAt(a.life, seq-1); c != nil {
+		if c.status == StatusClosed || (c.status == StatusFrozen && kind != KindVoidPending && kind != KindExpirePending) {
+			bad("account %s was %s when entry %d (%s) touched it", a.id, c.status, seq, kind)
+			return
+		}
+	}
+	a.off = false
 }
 
 // lifeProblem checks an account's status history: each change is allowed
@@ -298,7 +333,7 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 				continue
 			}
 			accts = append(accts, acctCheck{id: id, cur: a.Currency, exchange: a.Exchange, normal: a.NormalBalance, init: initialBounds(&a.Account),
-				bal: im.bal, version: im.version, hist: im.hist, life: im.life, limits: im.limits})
+				bal: im.bal, version: im.version, hist: im.hist, rows: im.hist.from(0), life: im.life, limits: im.limits})
 		}
 		l.mu.RUnlock()
 		l.step("accounts")
@@ -320,15 +355,11 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 	}
 
 	// The journal prefix never changes, so it needs no lock.
-	var tids []string
 	var ent Entry
 	var buf []Line
 	for seq := uint64(1); seq <= v.head; seq++ {
 		je := v.j.at(seq)
 		kind := entryKinds[je.kind&kindMask]
-		if kind == KindPosted || kind == KindPending || kind == KindReversal {
-			tids = append(tids, je.tid)
-		}
 		if je.more == nil && len(je.lines) > 0 && kind != KindExtendPending && kind != KindIncreasePending {
 			// Most entries: lines in one currency, no rate, no timeout.
 			// Checked straight from the compact form, which is all
@@ -362,6 +393,7 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 			} else {
 				b = &Balance{}
 			}
+			prev := *b
 			c := 0
 			if ln.Currency != "" {
 				c = 1
@@ -385,6 +417,9 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 				sm.cq.add(ln.Pending)
 				b.CreditsPosted += ln.Posted
 				b.CreditsPending += ln.Pending
+			}
+			if ok {
+				accts[k].row(e.Seq, j, e.Kind, prev, bad)
 			}
 			if !ok || accts[k].cur != e.currency(ln) {
 				bad("entry %d posts to %s, which does not exist or holds another currency", e.Seq, ln.Account)
@@ -425,36 +460,9 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 		if a.version != uint64(a.hist.len()) {
 			bad("account %s version %d but %d entries", id, a.version, a.hist.len())
 		}
-		var run, prev Balance
-		c := a.hist.from(0)
-		for r, ok := c.next(); ok; r, ok = c.next() {
-			if r.seq == 0 || r.seq > v.head || r.line >= v.j.lineCount(r.seq) || v.j.line(r.seq, r.line).Account != id {
+		if !a.off {
+			if _, more := a.rows.next(); more {
 				bad("account %s has a history row that points at the wrong entry", id)
-				break
-			}
-			ln := v.j.line(r.seq, r.line)
-			if ln.Direction == Debit {
-				run.DebitsPosted += ln.Posted
-				run.DebitsPending += ln.Pending
-			} else {
-				run.CreditsPosted += ln.Posted
-				run.CreditsPending += ln.Pending
-			}
-			if run != r.balance {
-				bad("account %s running balance after entry %d is wrong", id, r.seq)
-				break
-			}
-			if err := boundsAt(a.init, a.limits, r.seq-1).check(id, a.normal, prev, run); err != nil {
-				bad("entry %d broke the limit in force on account %s: %s", r.seq, id, err.Message)
-				break
-			}
-			prev = run
-			if c := statusAt(a.life, r.seq-1); c != nil {
-				k := v.j.kind(r.seq)
-				if c.status == StatusClosed || (c.status == StatusFrozen && k != KindVoidPending && k != KindExpirePending) {
-					bad("account %s was %s when entry %d (%s) touched it", id, c.status, r.seq, k)
-					break
-				}
 			}
 		}
 		lifeProblem(a, v.head, bad)
@@ -486,21 +494,16 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 	}
 
 	// Transfers: every one the view holds was created by exactly one entry
-	// in the journal prefix, so the prefix lists them without a lock.
-	sort.Strings(tids)
-	n := 0
-	for i, id := range tids {
-		if i == 0 || id != tids[i-1] {
-			tids[n] = id
-			n++
-		} else {
-			bad("transfer %s is created by more than one journal entry", id)
-		}
+	// in the journal prefix, so the prefix lists them without a lock. They
+	// are visited in the order of their creating entries, so the journal is
+	// read in order and nothing the size of the ledger is collected or
+	// sorted: an entry that creates a transfer whose first entry is another
+	// is a second creation, or a transfer that lists the wrong entry.
+	creates := func(seq uint64) bool {
+		k := entryKinds[v.j.at(seq).kind&kindMask]
+		return k == KindPosted || k == KindPending || k == KindReversal
 	}
-	tids = tids[:n]
-	if len(tids) != v.transfers {
-		bad("the ledger holds %d transfers but the journal creates %d", v.transfers, len(tids))
-	}
+	created := 0
 	type reversedSums struct {
 		orig *Transfer
 		sums []int64 // amounts sent back per posting
@@ -509,19 +512,24 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 	open := 0
 	reversedBy := map[string]*reversedSums{} // original id -> what its reversals sent back
 	withReversed := map[string]*Transfer{}   // transfers that say some amount was reversed
-	type pair struct{ tr, orig *Transfer }
+	type pair struct {
+		seq      uint64
+		tr, orig *Transfer
+	}
 	chunk := make([]pair, 0, auditChunk)
 	// Plain transfers are built into boxes reused chunk after chunk. None
 	// outlives its chunk: only one with a reversed amount is kept, and a
 	// plain transfer has none.
 	boxes := make([]plainBox, auditChunk)
-	for start := 0; start < len(tids); start += auditChunk {
-		end := min(start+auditChunk, len(tids))
+	for seq := uint64(1); seq <= v.head; {
 		chunk = chunk[:0]
 		l.mu.RLock()
-		for _, id := range tids[start:end] {
-			var p pair
-			p.tr, _ = v.transferIn(id, &boxes[len(chunk)])
+		for ; seq <= v.head && len(chunk) < auditChunk; seq++ {
+			if !creates(seq) {
+				continue
+			}
+			p := pair{seq: seq}
+			p.tr, _ = v.transferIn(v.j.transferID(seq), &boxes[len(chunk)])
 			if p.tr != nil && p.tr.Reverses != "" {
 				p.orig, _ = v.transfer(p.tr.Reverses)
 			}
@@ -529,13 +537,22 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 		}
 		l.mu.RUnlock()
 		l.step("transfers")
-		for k, p := range chunk {
+		for _, p := range chunk {
 			tr := p.tr
 			if tr == nil {
-				bad("the journal creates transfer %s, which does not exist", tids[start+k])
+				bad("the journal creates transfer %s, which does not exist", v.j.transferID(p.seq))
 				continue
 			}
 			id := tr.ID
+			if first := tr.Entries[0].Seq; first != p.seq {
+				if first <= v.head && creates(first) && v.j.transferID(first) == id {
+					bad("transfer %s is created by more than one journal entry (%d and %d)", id, first, p.seq)
+				} else {
+					bad("transfer %s is created by journal entry %d but lists entry %d first", id, p.seq, first)
+				}
+				continue
+			}
+			created++
 			if tr.State == StatePending {
 				open++
 			}
@@ -601,6 +618,9 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 				}
 			}
 		}
+	}
+	if created != v.transfers {
+		bad("the ledger holds %d transfers but the journal creates %d", v.transfers, created)
 	}
 	if open != v.open {
 		bad("open pending count is %d but %d transfers are pending", v.open, open)
@@ -684,6 +704,7 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 // account in that currency, whose folded totals it adds to.
 func plainEntryProblems(j *journal, seq uint64, je *jentry, accts []acctCheck, byNum []int, bad func(string, ...any)) {
 	cur := j.curs[je.cur]
+	kind := entryKinds[je.kind&kindMask]
 	var dp, cp, dq, cq wide
 	for i := range je.lines {
 		jl := &je.lines[i]
@@ -695,6 +716,7 @@ func plainEntryProblems(j *journal, seq uint64, je *jentry, accts []acctCheck, b
 		} else {
 			b = &scratch
 		}
+		prev := *b
 		if jl.credit {
 			cp.add(jl.posted)
 			cq.add(jl.pending)
@@ -705,6 +727,9 @@ func plainEntryProblems(j *journal, seq uint64, je *jentry, accts []acctCheck, b
 			dq.add(jl.pending)
 			b.DebitsPosted += jl.posted
 			b.DebitsPending += jl.pending
+		}
+		if k >= 0 {
+			accts[k].row(seq, i, kind, prev, bad)
 		}
 		if k < 0 || accts[k].cur != cur {
 			bad("entry %d posts to %s, which does not exist or holds another currency", seq, j.accts[jl.acct])
