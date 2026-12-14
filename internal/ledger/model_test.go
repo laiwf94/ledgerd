@@ -1482,13 +1482,26 @@ func TestMatchesReferenceModel(t *testing.T) {
 		seeds, rounds = 4, 60
 	}
 	seen := map[string]int{}
-	for seed := 1; seed <= seeds; seed++ {
-		t.Run(fmt.Sprint("seed", seed), func(t *testing.T) {
-			if err := runModel(t, modelRun{seed: int64(seed), rounds: rounds, seen: seen}); err != nil {
-				t.Fatal(err)
-			}
-		})
-	}
+	// Seeds share nothing but the tally, which each folds in when it is
+	// done, so they run in parallel.
+	var mu sync.Mutex
+	t.Run("seeds", func(t *testing.T) {
+		for seed := 1; seed <= seeds; seed++ {
+			t.Run(fmt.Sprint("seed", seed), func(t *testing.T) {
+				t.Parallel()
+				mine := map[string]int{}
+				err := runModel(t, modelRun{seed: int64(seed), rounds: rounds, seen: mine})
+				mu.Lock()
+				for k, n := range mine {
+					seen[k] += n
+				}
+				mu.Unlock()
+				if err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	})
 	t.Logf("outcomes: %v", seen)
 	// The workload must actually reach every outcome, or a passing run
 	// proves little.

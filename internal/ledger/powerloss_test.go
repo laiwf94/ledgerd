@@ -31,9 +31,25 @@ func TestReferenceModelAcrossPowerCuts(t *testing.T) {
 	}
 	seen := map[string]int{}
 	var stats faultfs.Stats
-	for seed := 1; seed <= seeds; seed++ {
-		t.Run(fmt.Sprint("seed", seed), func(t *testing.T) { runPowerModel(t, int64(seed), cuts, seen, &stats) })
-	}
+	// Seeds share nothing but the tallies, which each folds in when it is
+	// done, so they run in parallel.
+	var mu sync.Mutex
+	t.Run("seeds", func(t *testing.T) {
+		for seed := 1; seed <= seeds; seed++ {
+			t.Run(fmt.Sprint("seed", seed), func(t *testing.T) {
+				t.Parallel()
+				mine := map[string]int{}
+				var st faultfs.Stats
+				runPowerModel(t, int64(seed), cuts, mine, &st)
+				mu.Lock()
+				defer mu.Unlock()
+				for k, n := range mine {
+					seen[k] += n
+				}
+				stats.Add(st)
+			})
+		}
+	})
 	t.Logf("outcomes: %v", seen)
 	t.Logf("faults: %+v", stats)
 	if t.Failed() {
