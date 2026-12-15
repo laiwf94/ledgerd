@@ -3250,6 +3250,13 @@ With 12 µs of busy work and a 256-byte leak added to each transfer, it
 failed with throughput down 12.3% and peak RSS up 58%; p99 at 4,000/s
 did not move, because that rate leaves the server idle most of the time.
 
+Its first run on a GitHub Actions runner (4 CPUs) compared two commits
+that changed only the benchmark tooling, so ledgerd itself was the same on
+both sides: throughput 31,279/s against 31,448/s (-0.5%), p99 1.22 ms
+against 1.18 ms (-3.4%) and peak RSS 39.8 against 40.3 MiB (+1.2%). One
+base run had a p99 of 77.6 ms, a stall on the runner's disk, and the
+median of five left it out.
+
 ## Hardening
 
 - API keys (at least 16 characters) are compared as SHA-256 digests with

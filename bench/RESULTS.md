@@ -101,6 +101,12 @@ With 12 µs of busy work and a 256-byte leak added to every transfer
 (three rounds), it failed: throughput 31,787/s to 27,883/s (12.3% worse)
 and peak RSS 40.1 to 63.5 MiB (58% worse). A positive change is worse.
 
+On a GitHub Actions runner (4 CPUs), [run 49447870303](https://github.com/laiwf94/ledgerd/actions/runs/49447870303)
+compared two commits with the same ledgerd and passed: throughput -0.5%
+(31,279/s against 31,448/s), p99 -3.4% (1.22 ms against 1.18 ms) and peak
+RSS +1.2% (39.8 against 40.3 MiB). One base run's p99 was 77.6 ms, a disk
+stall on the runner, which the median of five set aside.
+
 ```console
 $ bench/gate.sh origin/main            # about 5 minutes
 $ ROUNDS=3 THRESHOLD=10 bench/gate.sh HEAD~5
