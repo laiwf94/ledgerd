@@ -1,0 +1,46 @@
+# The benchmark gate: every pull request against main is measured against
+# main on the same runner (bench/gate.sh), and fails when it is more than
+# 5% worse in closed-loop throughput, open-loop p99 latency or the
+# server's peak resident memory. workflow_dispatch runs it by hand, against
+# the commit given as base (by default the parent of the commit run).
+name: bench
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Commit, tag or branch to compare against (default the parent commit)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Benchmark against the base (5% gate)
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || inputs.base || 'HEAD~1' }}
+        run: OUT="$RUNNER_TEMP/bench" bench/gate.sh "$BASE"
+      - name: Keep the reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-reports
+          path: ${{ runner.temp }}/bench
+          if-no-files-found: ignore

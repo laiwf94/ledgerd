@@ -42,6 +42,11 @@
 // target's first ready answer (its cold start), and the resident memory
 // of the container's main process; the container is removed at the end.
 //
+// ledgerbench compare BASE_DIR HEAD_DIR judges the -json reports of two
+// builds against each other and exits 1 when the second is more than
+// -threshold percent (5) worse in throughput, p99 or peak memory; see
+// compare.go. bench/gate.sh runs it in CI.
+//
 // The exit status is 1 when setup fails or any measured arrival failed or
 // was never sent, 2 for bad flags.
 package main
@@ -200,6 +205,9 @@ func parseFlags(args []string, stderr io.Writer) (*options, error) {
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "compare" {
+		return runCompare(args[1:], stdout, stderr)
+	}
 	o, err := parseFlags(args, stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return 0

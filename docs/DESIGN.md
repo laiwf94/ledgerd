@@ -3211,6 +3211,43 @@ everything up front), and 152 MiB for Formance plus 1.2 GiB of PostgreSQL
 PSS. The full tables and the reading of them are in
 [bench/RESULTS.md](../bench/RESULTS.md).
 
+### The regression gate
+
+Every pull request against main is benchmarked against main on the same
+CI runner (`.github/workflows/bench.yml`, which runs `bench/gate.sh`), and
+the check fails when the change is more than 5% worse. Absolute figures
+from a shared runner mean little from one day to the next, so the gate
+never compares with a stored number: it builds ledgerd at the base commit
+and from the pull request, drives both with one `ledgerbench` build, and
+compares them with each other.
+
+- **What runs.** Each build serves two runs per round, each from a fresh
+  process on an empty data directory on disk, every transfer fsynced:
+  `transfers` as a closed loop of 64 workers, and `transfers` as an open
+  loop at 4,000 arrivals a second. Runs are 10 s after 2 s of warmup with
+  2,000 accounts, five rounds per build, about five minutes in all.
+- **What is judged.** The closed loop is judged on throughput. Its
+  latency only restates its throughput (64 requests are always in
+  flight), so it is not judged. The open loop offers both builds the same
+  arrivals, so it is judged on p99 latency and on the server's peak
+  resident memory, which then cover the same work. Memory sampled during
+  a closed loop would grow with throughput and penalise a faster build.
+  A pull request run with any failed or unsent arrival fails the gate
+  whatever its figures.
+- **Noise.** Rounds alternate the order (base then head, then head then
+  base), so drift in the machine during the job falls on both builds
+  alike, and each figure is the median of five runs, so one bad run
+  cannot decide it. `ledgerbench compare` reads the two sets of reports,
+  prints a Markdown table with every run's value into the job summary,
+  and exits 1 on a regression; the reports are kept as an artifact.
+
+On the 4 vCPU VM, the gate run with the same commit as base and head
+(an A/A run) showed medians within 0.3% for throughput (32,500/s, runs
+spread over 3%), 2.6% for p99 (1.6 ms) and 0.9% for peak RSS (40 MiB).
+With 12 µs of busy work and a 256-byte leak added to each transfer, it
+failed with throughput down 12.3% and peak RSS up 58%; p99 at 4,000/s
+did not move, because that rate leaves the server idle most of the time.
+
 ## Hardening
 
 - API keys (at least 16 characters) are compared as SHA-256 digests with

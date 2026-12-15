@@ -561,6 +561,17 @@ one event per request, and 481/s on Formance with PostgreSQL. A TigerBeetle
 0.18 replica takes 32 client connections, so ledgerbench opens at most
 `-tb-sessions` (32) sessions and more workers share them.
 
+Every pull request against main is benchmarked against main on the same
+CI runner (`.github/workflows/bench.yml`, running `bench/gate.sh`), and
+fails if it is more than 5% worse in closed-loop throughput, in p99
+latency of an open loop at 4,000 transfers/s, or in the server's peak
+resident memory. The median of five alternating runs of each build is
+compared, and `ledgerbench compare BASE_DIR HEAD_DIR` does the judging
+from the two sets of reports. With the same commit on both sides, the
+medians on a 4 vCPU VM agreed within 2.6%; the targets the benchmark
+tracks and where each stands are in
+[bench/RESULTS.md](bench/RESULTS.md#targets).
+
 The ledgerd image is 14.0 MiB; on the VM above an empty server answered
 ready about 170 to 290 ms after Docker started its container (37 ms as a
 plain process).

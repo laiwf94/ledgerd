@@ -61,6 +61,50 @@ compressed sizes, read from their ghcr.io manifests:
 | `ghcr.io/formancehq/ledger:v2.4.19` | 67.5 MiB | 86.1 MiB |
 | ledgerd (this repository) | | 14.0 MiB |
 
+## Targets
+
+The [roadmap](../ROADMAP.md) sets these targets for ledgerd. Where this
+run measures them:
+
+| Target | Measured here | Status |
+|---|---|---|
+| Container image under 20 MB | 14.0 MiB of layers | met |
+| Cold start under 100 ms from a snapshot | 37 ms as a plain process and 177 to 215 ms through Docker, both for an empty ledger; a 5 million entry ledger starts from its snapshot in 13 s ([DESIGN.md](../docs/DESIGN.md#what-a-large-ledger-costs)) | met for an empty ledger outside Docker only |
+| Resident memory under 1 GB for 10 million accounts | not measured: the runs here open 10,000 accounts | open (week 14 moves state to disk) |
+| p99 under 5 ms at 50,000 transfers/s on a three-node cluster | single node only: p99 2.65 ms at 2,000/s open loop, 17,000/s closed loop through Docker | open (needs the cluster) |
+| Single-node throughput within 2x of TigerBeetle | 17,000/s against TigerBeetle's 2,200/s, both one event per request | met for one event per request; TigerBeetle's batched clients are not measured yet |
+| No change regresses throughput, p99 or RSS by more than 5% | `.github/workflows/bench.yml` on every pull request (below) | in place |
+
+## The regression gate
+
+`bench/gate.sh BASE_REF` builds ledgerd at `BASE_REF` and from the working
+tree and runs both on one machine with the same `ledgerbench`: in each of
+five rounds, a closed loop of transfers (judged on throughput) and an
+open loop at 4,000/s (judged on p99 and the server's peak RSS), each from
+a fresh process on an empty data directory. The order alternates between
+rounds, and `ledgerbench compare` judges the median of each figure and
+fails beyond 5%. `.github/workflows/bench.yml` runs it on every pull
+request against main, comparing with the pull request's base, and puts
+the table in the job summary. [DESIGN.md](../docs/DESIGN.md#the-regression-gate)
+explains the choices.
+
+On the 4 vCPU VM, with the same commit on both sides (an A/A run):
+
+| Run | Metric | Base median | Head median | Change |
+|---|---|--:|--:|--:|
+| transfers, closed loop | throughput | 32,507/s | 32,393/s | +0.3% |
+| transfers, open loop at 4,000/s | p99 | 1.57 ms | 1.61 ms | +2.6% |
+| transfers, open loop at 4,000/s | peak RSS | 40.3 MiB | 39.9 MiB | -0.9% |
+
+With 12 µs of busy work and a 256-byte leak added to every transfer
+(three rounds), it failed: throughput 31,787/s to 27,883/s (12.3% worse)
+and peak RSS 40.1 to 63.5 MiB (58% worse). A positive change is worse.
+
+```console
+$ bench/gate.sh origin/main            # about 5 minutes
+$ ROUNDS=3 THRESHOLD=10 bench/gate.sh HEAD~5
+```
+
 ## Reproducing
 
 ```console

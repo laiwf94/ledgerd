@@ -89,6 +89,19 @@ current formats.
   ledgerd and TigerBeetle kept up and Formance served 10,094 of 60,000.
 - `ledgerbench -tb-sessions` (32 by default) caps the TigerBeetle
   sessions, and workers beyond it share them.
+- A benchmark gate in CI. `.github/workflows/bench.yml` runs
+  `bench/gate.sh` on every pull request against main: it builds ledgerd at
+  the base and at the pull request, runs both on the same runner from
+  fresh processes with every transfer fsynced, five rounds in alternating
+  order, and fails when the median closed-loop throughput, the median p99
+  of an open loop at 4,000 transfers/s or the median peak RSS is more
+  than 5% worse, or when any arrival fails. It can also be run by hand
+  against any commit. `ledgerbench compare BASE_DIR HEAD_DIR` judges two
+  sets of `-json` reports (`-threshold`, `-markdown`). On a 4 vCPU VM an
+  A/A run agreed within 2.6%, and 12 µs of extra work per transfer was
+  caught as a 12.3% throughput loss.
+- `bench/RESULTS.md` lists the roadmap's performance targets and where
+  each stands.
 
 #### Changed
 
