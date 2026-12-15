@@ -90,8 +90,9 @@ current formats.
 - `ledgerbench -tb-sessions` (32 by default) caps the TigerBeetle
   sessions, and workers beyond it share them.
 - A benchmark gate in CI. `.github/workflows/bench.yml` runs
-  `bench/gate.sh` on every pull request against main: it builds ledgerd at
-  the base and at the pull request, runs both on the same runner from
+  `bench/gate.sh` on every pull request against main, and on every push to
+  main against the commit before it: it builds ledgerd at the base and at
+  the change, runs both on the same runner from
   fresh processes with every transfer fsynced, five rounds in alternating
   order, and fails when the median closed-loop throughput, the median p99
   of an open loop at 4,000 transfers/s or the median peak RSS is more

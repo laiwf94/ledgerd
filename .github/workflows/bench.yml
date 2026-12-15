@@ -1,11 +1,15 @@
 # The benchmark gate: every pull request against main is measured against
 # main on the same runner (bench/gate.sh), and fails when it is more than
 # 5% worse in closed-loop throughput, open-loop p99 latency or the
-# server's peak resident memory. workflow_dispatch runs it by hand, against
-# the commit given as base (by default the parent of the commit run).
+# server's peak resident memory. Each push to main is measured the same way
+# against the main it replaced, since work also lands on main directly.
+# workflow_dispatch runs it by hand, against the commit given as base (by
+# default the parent of the commit run).
 name: bench
 
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -20,7 +24,8 @@ permissions:
 
 concurrency:
   group: bench-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push to a pull request replaces its run; every push to main is measured.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   gate:
@@ -35,8 +40,11 @@ jobs:
           go-version-file: go.mod
       - name: Benchmark against the base (5% gate)
         env:
-          BASE: ${{ github.event.pull_request.base.sha || inputs.base || 'HEAD~1' }}
-        run: OUT="$RUNNER_TEMP/bench" bench/gate.sh "$BASE"
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || inputs.base || 'HEAD~1' }}
+        run: |
+          # A push that creates the branch has no previous commit.
+          if [ "$BASE" = 0000000000000000000000000000000000000000 ]; then BASE=HEAD~1; fi
+          OUT="$RUNNER_TEMP/bench" bench/gate.sh "$BASE"
       - name: Keep the reports
         if: always()
         uses: actions/upload-artifact@v4

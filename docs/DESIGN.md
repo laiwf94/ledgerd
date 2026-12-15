@@ -3215,7 +3215,9 @@ PSS. The full tables and the reading of them are in
 
 Every pull request against main is benchmarked against main on the same
 CI runner (`.github/workflows/bench.yml`, which runs `bench/gate.sh`), and
-the check fails when the change is more than 5% worse. Absolute figures
+the check fails when the change is more than 5% worse. Each push to main
+is measured the same way against the commit it replaced, since work also
+lands on main directly. Absolute figures
 from a shared runner mean little from one day to the next, so the gate
 never compares with a stored number: it builds ledgerd at the base commit
 and from the pull request, drives both with one `ledgerbench` build, and

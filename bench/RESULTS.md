@@ -84,8 +84,9 @@ open loop at 4,000/s (judged on p99 and the server's peak RSS), each from
 a fresh process on an empty data directory. The order alternates between
 rounds, and `ledgerbench compare` judges the median of each figure and
 fails beyond 5%. `.github/workflows/bench.yml` runs it on every pull
-request against main, comparing with the pull request's base, and puts
-the table in the job summary. [DESIGN.md](../docs/DESIGN.md#the-regression-gate)
+request against main, comparing with the pull request's base, and on
+every push to main, comparing with the commit it replaced, and puts the
+table in the job summary. [DESIGN.md](../docs/DESIGN.md#the-regression-gate)
 explains the choices.
 
 On the 4 vCPU VM, with the same commit on both sides (an A/A run):

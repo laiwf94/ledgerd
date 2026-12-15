@@ -562,8 +562,8 @@ one event per request, and 481/s on Formance with PostgreSQL. A TigerBeetle
 `-tb-sessions` (32) sessions and more workers share them.
 
 Every pull request against main is benchmarked against main on the same
-CI runner (`.github/workflows/bench.yml`, running `bench/gate.sh`), and
-fails if it is more than 5% worse in closed-loop throughput, in p99
+CI runner (`.github/workflows/bench.yml`, running `bench/gate.sh`), as is
+every push to main against the commit before it, and the check fails if it is more than 5% worse in closed-loop throughput, in p99
 latency of an open loop at 4,000 transfers/s, or in the server's peak
 resident memory. The median of five alternating runs of each build is
 compared, and `ledgerbench compare BASE_DIR HEAD_DIR` does the judging
