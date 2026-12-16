@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/laiwf94/ledgerd/internal/export"
 )
@@ -173,5 +174,78 @@ func TestExportKeyConfiguration(t *testing.T) {
 	err := run(t.Context(), env(map[string]string{"LEDGERD_ADDR": "127.0.0.1:0", "LEDGERD_API_KEYS": key, "LEDGERD_DATA_DIR": bad}), io.Discard, nil)
 	if err == nil || !strings.Contains(err.Error(), "export signing key") {
 		t.Fatalf("damaged key file: %v", err)
+	}
+}
+
+func TestPrintExportReport(t *testing.T) {
+	from := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 4, 1, 12, 30, 0, 500, time.UTC)
+	created := time.Date(2026, 4, 2, 9, 0, 0, 0, time.FixedZone("east", 2*3600))
+	manifest := func(from, to time.Time) *export.Manifest {
+		return &export.Manifest{Format: export.NDJSON, From: from, To: to, HeadSeq: 90, FirstSeq: 11, LastSeq: 40,
+			KeyID: "0123456789abcdef", CreatedAt: created}
+	}
+	const rest = ", head 90, entries 11 to 40, key 0123456789abcdef, created 2026-04-02T07:00:00Z\n"
+	file := func(status export.Status) export.Report {
+		return export.Report{Status: status, Entries: 30, Rows: 30, Bytes: 4096, Signature: "valid"}
+	}
+
+	cases := []struct {
+		name   string
+		report func() export.Report
+		want   string
+	}{
+		{"all time", func() export.Report {
+			r := file(export.StatusIntact)
+			r.Manifest = manifest(time.Time{}, time.Time{})
+			return r
+		},
+			"ledgerd verify-export: intact\n" +
+				"manifest: " + "ndjson" + ", all time" + rest +
+				"file: 30 entries in 30 rows, 4096 bytes; signature valid\n"},
+		{"both ends", func() export.Report { r := file(export.StatusIntact); r.Manifest = manifest(from, to); return r },
+			"ledgerd verify-export: intact\n" +
+				"manifest: " + "ndjson" + ", [2026-03-01T00:00:00Z, 2026-04-01T12:30:00.0000005Z)" + rest +
+				"file: 30 entries in 30 rows, 4096 bytes; signature valid\n"},
+		{"open start", func() export.Report { r := file(export.StatusIntact); r.Manifest = manifest(time.Time{}, to); return r },
+			"ledgerd verify-export: intact\n" +
+				"manifest: " + "ndjson" + ", [open, 2026-04-01T12:30:00.0000005Z)" + rest +
+				"file: 30 entries in 30 rows, 4096 bytes; signature valid\n"},
+		{"open end", func() export.Report {
+			r := file(export.StatusIntact)
+			r.Manifest = manifest(from, time.Time{})
+			return r
+		},
+			"ledgerd verify-export: intact\n" +
+				"manifest: " + "ndjson" + ", [2026-03-01T00:00:00Z, open)" + rest +
+				"file: 30 entries in 30 rows, 4096 bytes; signature valid\n"},
+		{"damaged", func() export.Report {
+			r := file(export.StatusDamaged)
+			r.Signature = "invalid"
+			r.IntactEntries = 12
+			r.Problems = []string{"entry 25: hash does not follow the previous entry", "the manifest's final hash does not match"}
+			return r
+		}, "ledgerd verify-export: damaged\n" +
+			"file: 30 entries in 30 rows, 4096 bytes; signature invalid\n" +
+			"the first 12 entries are as exported\n" +
+			"problem: entry 25: hash does not follow the previous entry\n" +
+			"problem: the manifest's final hash does not match\n"},
+		{"damaged from the first entry", func() export.Report {
+			r := file(export.StatusDamaged)
+			r.Problems = []string{"entry 11: unreadable row"}
+			return r
+		}, "ledgerd verify-export: damaged\n" +
+			"file: 30 entries in 30 rows, 4096 bytes; signature valid\n" +
+			"problem: entry 11: unreadable row\n"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := c.report()
+			var out bytes.Buffer
+			printExportReport(&out, &r)
+			if out.String() != c.want {
+				t.Fatalf("report:\n%s\nwant:\n%s", out.String(), c.want)
+			}
+		})
 	}
 }
