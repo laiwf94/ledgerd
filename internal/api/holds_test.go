@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -126,5 +127,53 @@ func TestHoldChangeRequestsAreValidated(t *testing.T) {
 	}
 	if x := f.call("POST", "/v1/transfers/"+id+"/extend", `{"timeout_seconds":60}`, "Authorization", ""); x.status != 401 {
 		t.Fatalf("no key: %d %s", x.status, x.body)
+	}
+}
+
+// Every transfer action refuses a malformed id before it reads the body or
+// touches the ledger, and a refused request leaves the hold as it was.
+func TestTransferActionsRefuseMalformedIDs(t *testing.T) {
+	f := newFixture(t, nil)
+	f.accounts()
+	f.must(201, "POST", "/v1/transfers", xfer("bank", "alice", 500, ""))
+	id := f.must(201, "POST", "/v1/transfers", xfer("alice", "merchant", 10, `,"pending":true,"timeout_seconds":3600`))["id"].(string)
+	before := f.must(200, "GET", "/v1/transfers/"+id, "")
+
+	for _, bad := range []string{"-lead", "has%20space", "semi%3Bcolon", strings.Repeat("a", 129)} {
+		for _, a := range []struct{ action, body string }{
+			{"post", `{}`}, {"void", `{}`}, {"increase", `{"amount":1}`},
+			{"extend", `{"timeout_seconds":60}`}, {"reverse", `{}`},
+		} {
+			x := f.call("POST", "/v1/transfers/"+bad+"/"+a.action, a.body)
+			if x.status != 400 || x.code() != "invalid_argument" || !strings.Contains(string(x.body), "is not a valid id") {
+				t.Errorf("%s on %q: %d %s", a.action, bad, x.status, x.body)
+			}
+		}
+	}
+	after := f.must(200, "GET", "/v1/transfers/"+id, "")
+	if fmt.Sprint(before) != fmt.Sprint(after) {
+		t.Fatalf("transfer changed:\n%v\n%v", before, after)
+	}
+}
+
+// A body that is not one JSON object is refused by every action that reads
+// one, and again nothing is written.
+func TestTransferActionsRefuseBrokenBodies(t *testing.T) {
+	f := newFixture(t, nil)
+	f.accounts()
+	f.must(201, "POST", "/v1/transfers", xfer("bank", "alice", 500, ""))
+	id := f.must(201, "POST", "/v1/transfers", xfer("alice", "merchant", 10, `,"pending":true,"timeout_seconds":3600`))["id"].(string)
+	head := f.l.Head()
+
+	for _, action := range []string{"post", "void", "increase", "extend", "reverse"} {
+		for _, body := range []string{`{`, `[]`, `{} {}`, `{"nope":1}`} {
+			x := f.call("POST", "/v1/transfers/"+id+"/"+action, body)
+			if x.status != 400 || x.code() != "invalid_argument" {
+				t.Errorf("%s with %q: %d %s", action, body, x.status, x.body)
+			}
+		}
+	}
+	if got := f.l.Head(); got != head {
+		t.Fatalf("journal head moved from %d to %d", head, got)
 	}
 }
