@@ -1,8 +1,12 @@
 package api
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -63,6 +67,52 @@ func TestParseKeyFile(t *testing.T) {
 	}
 	if env := EnvKeys([]string{apiKey, otherKey}); env[1].ID != "env-2" || len(env[1].Permissions) != len(AllPermissions) || env[1].Accounts != nil {
 		t.Fatalf("env keys: %+v", env)
+	}
+}
+
+func TestKeyPrefixLimit(t *testing.T) {
+	key := func(n int) []KeySpec {
+		prefixes := make([]string, n)
+		for i := range prefixes {
+			prefixes[i] = fmt.Sprintf("tenant%d:", i)
+		}
+		return []KeySpec{{ID: "scoped", Secret: "scoped-secret-0123456789", Permissions: []Permission{PermRead}, Accounts: prefixes}}
+	}
+	if err := CheckKeys(key(MaxKeyPrefixes), ""); err != nil {
+		t.Fatalf("%d prefixes refused: %v", MaxKeyPrefixes, err)
+	}
+	err := CheckKeys(key(MaxKeyPrefixes+1), "")
+	if want := fmt.Sprintf("key scoped: at most %d account prefixes", MaxKeyPrefixes); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("%d prefixes: want %q, got %v", MaxKeyPrefixes+1, want, err)
+	}
+}
+
+func TestLoadKeyFile(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "keys.json")
+	file := `{"keys":[{"id":"ops","secret":"ops-secret-0123456789","permissions":["read","write"]}]}`
+	if err := os.WriteFile(good, []byte(file), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keys, err := LoadKeyFile(good)
+	if err != nil || len(keys) != 1 || keys[0].ID != "ops" {
+		t.Fatalf("good file: %+v %v", keys, err)
+	}
+
+	_, err = LoadKeyFile(filepath.Join(dir, "missing.json"))
+	if !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), "opening the key file") {
+		t.Errorf("missing file: %v", err)
+	}
+	// A directory opens but cannot be read.
+	if _, err = LoadKeyFile(dir); err == nil || !strings.Contains(err.Error(), "reading the key file") {
+		t.Errorf("directory: %v", err)
+	}
+	bad := filepath.Join(dir, "bad.json")
+	if err := os.WriteFile(bad, []byte(`{"keys":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = LoadKeyFile(bad); err == nil || !strings.Contains(err.Error(), "has no keys") {
+		t.Errorf("empty key list: %v", err)
 	}
 }
 
