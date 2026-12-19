@@ -186,10 +186,10 @@ keys in a JSON file named by `LEDGERD_KEY_FILE` (either or both may be set):
 ]}
 ```
 
-Each route needs one permission: `read` for every `GET` except webhooks,
+Each route needs one permission: `read` for every `GET` except webhooks and log shipping,
 `write` for accounts, limits, transfers and balance monitors, `reconcile` for
 `.../reconcile` and confirming or reopening matches, and `admin` for
-webhooks and, without `LEDGERD_ADMIN_TOKEN`, `/v1/admin` from loopback. A key
+webhooks, log shipping and, without `LEDGERD_ADMIN_TOKEN`, `/v1/admin` from loopback. A key
 without the permission gets 403 `permission_denied`. `accounts`, when given,
 are ID prefixes: every account a request reads or changes, including every
 posting and precondition of a transfer or batch, must begin with one of
@@ -303,6 +303,8 @@ buckets, by key ID.
 | `POST /v1/transfers/{id}/increase` | Reserve more on a pending transfer: `{"amount":n}` for two postings, or balanced per-posting `postings`. Checked against limits; balancing holds can't grow. |
 | `POST /v1/transfers/{id}/extend` | Move a pending transfer's timeout to `{"timeout_seconds":n}` from now; it must be later than the current one. |
 | `POST /v1/transfers/{id}/reverse` | Reverse a posted transfer, fully or partly, as a new linked transfer. |
+| `GET /v1/replication/segments` | Log shipping, for followers: the log's segments oldest first (`first`, `records`, `bytes`, `crc32c`, `sealed`) with `first_index`, `next_index` and the chain `head`. `admin` key without account prefixes, since the log holds every command. |
+| `GET /v1/replication/segments/{first}` | One segment's bytes exactly as on disk, from `?offset=` (default 0) to its length now, so a copy resumes where it stopped. Headers give `Ledgerd-Segment-End`, `-Records`, `-Sealed` and `-Crc32c` (CRC-32C of bytes 0 to End); only whole, durable batches are sent. 410 `segment_dropped` for a segment dropped after a snapshot, 416 `out_of_range` for an offset past the end; at most 8 run at once. |
 | `GET /v1/admin/invariants` | Run the invariant checker. Admin token, or loopback with an `admin` key without one. |
 | `POST /v1/admin/keys/reload` | Read `LEDGERD_KEY_FILE` again and swap the key set, as `SIGHUP` does; 409 `no_key_file` without one, 422 `invalid_key_file` for a file that fails a check. Admin token, or loopback with an `admin` key without one. |
 | `GET /healthz`, `GET /readyz`, `GET /metrics` | Liveness, readiness (fails after a storage error), Prometheus metrics. |

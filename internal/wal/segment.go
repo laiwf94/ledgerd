@@ -101,7 +101,8 @@ type segScan struct {
 	good   int64  // bytes of intact records, which is where a seal starts
 	crc    uint32 // crc32c of those bytes
 	sealed bool
-	end    int64 // good plus the seal, if any: the bytes to keep
+	end    int64  // good plus the seal, if any: the bytes to keep
+	endCRC uint32 // crc32c of the first end bytes, the seal included
 }
 
 // recordFunc receives each intact record with the hash of its line.
@@ -155,6 +156,7 @@ func scanSegment(r io.Reader, first uint64, c *chain, apply recordFunc) (segScan
 			}
 			s.sealed = true
 			s.end = s.good + int64(len(line))
+			s.endCRC = crc32.Update(s.crc, crcTable, line)
 			continue
 		}
 		payload, prev, chained, derr := decode(line[:len(line)-1])
@@ -175,6 +177,7 @@ func scanSegment(r io.Reader, first uint64, c *chain, apply recordFunc) (segScan
 		s.good += int64(len(line))
 		s.crc = crc32.Update(s.crc, crcTable, line)
 		s.end = s.good
+		s.endCRC = s.crc
 	}
 }
 
@@ -227,6 +230,8 @@ func putReader(br *bufio.Reader) {
 }
 
 func crc32Checksum(b []byte) uint32 { return crc32.Checksum(b, crcTable) }
+
+func crc32Update(crc uint32, b []byte) uint32 { return crc32.Update(crc, crcTable, b) }
 
 // DefaultPreallocate is how far ahead of the write position the newest
 // segment is reserved when Options.Preallocate is zero.

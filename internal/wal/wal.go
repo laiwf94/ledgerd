@@ -101,7 +101,8 @@ type Options struct {
 
 type segment struct {
 	first, count uint64
-	size         int64 // bytes, including the seal once sealed
+	size         int64  // bytes, including the seal once sealed
+	crc          uint32 // crc32c of those size bytes, for log shipping
 }
 
 // Log is an open log. It is safe for concurrent use.
@@ -233,7 +234,7 @@ func (l *Log) open(apply func(uint64, []byte) error) error {
 			f.Close()
 			return fmt.Errorf("segment %s: %w", segName(first), err)
 		}
-		l.segs = append(l.segs, segment{first: first, count: s.count, size: s.end})
+		l.segs = append(l.segs, segment{first: first, count: s.count, size: s.end, crc: s.endCRC})
 		l.size += s.end
 		l.head = c.head
 		next = first + s.count
@@ -598,6 +599,7 @@ func (l *Log) Append(payloads ...[]byte) error {
 	active.count += uint64(len(payloads))
 	active.size += int64(len(buf))
 	l.crc = crc32.Update(l.crc, crcTable, buf)
+	active.crc = l.crc
 	l.head = head
 	l.size += int64(len(buf))
 	l.syncs++
@@ -649,6 +651,7 @@ func (l *Log) roll() error {
 		return err
 	}
 	active.size += int64(len(seal))
+	active.crc = crc32.Update(l.crc, crcTable, seal)
 	l.size += int64(len(seal))
 	return l.startSegment(active.first + active.count)
 }

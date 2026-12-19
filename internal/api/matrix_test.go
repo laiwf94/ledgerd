@@ -159,6 +159,8 @@ func scopeCases(ids map[string]string) []scopeCase {
 		{"POST /v1/transfers/{id}/reverse", in("/v1/transfers/"+ids["x1"]+"/reverse", "", 201), hiddenTransfers("/reverse", "", false)},
 		{"GET /v1/export", nil, forbidden("/v1/export")},
 		{"GET /v1/export/key", in("/v1/export/key", "", 200), nil},
+		{"GET /v1/replication/segments", nil, forbidden("/v1/replication/segments")},
+		{"GET /v1/replication/segments/{first}", nil, forbidden("/v1/replication/segments/1")},
 		{"POST /v1/webhooks", nil, []scopeCall{{"/v1/webhooks", `{"url":"http://127.0.0.1:1/hook"}`, 403}}},
 		{"GET /v1/webhooks", nil, forbidden("/v1/webhooks")},
 		{"GET /v1/webhooks/{id}", nil, forbidden("/v1/webhooks/w1")},

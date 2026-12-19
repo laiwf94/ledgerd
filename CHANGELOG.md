@@ -8,6 +8,21 @@ current formats.
 
 ## Unreleased
 
+### Read replicas and fenced failover (#31)
+
+#### Added
+
+- Log shipping: `GET /v1/replication/segments` lists the log's segments
+  with their lengths, CRC-32C and seal state, the next index and the chain
+  head; `GET /v1/replication/segments/{first}?offset=N` streams one
+  segment's bytes exactly as on disk from offset N, so a copy resumes where
+  it stopped, with the segment's length and the CRC-32C of everything up
+  to it in `Ledgerd-Segment-*` headers. Only whole, durable batches are
+  sent, reads never wait for the writer, and a dropped segment is 410
+  `segment_dropped`. Needs an unscoped `admin` key. Counted in
+  `ledgerd_replication_shipped_bytes_total` and
+  `ledgerd_replication_segment_reads_total`.
+
 ### Performance baseline and the leader benchmark (#30)
 
 #### Added

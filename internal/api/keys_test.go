@@ -166,6 +166,8 @@ var routeCalls = []struct {
 	{"POST /v1/transfers/{id}/extend", "/v1/transfers/nope/extend", `{}`},
 	{"POST /v1/transfers/{id}/reverse", "/v1/transfers/nope/reverse", ""},
 	{"GET /v1/export", "/v1/export?format=nope", ""},
+	{"GET /v1/replication/segments", "/v1/replication/segments", ""},
+	{"GET /v1/replication/segments/{first}", "/v1/replication/segments/1", ""},
 	{"GET /v1/export/key", "/v1/export/key", ""},
 	{"POST /v1/webhooks", "/v1/webhooks", `{}`},
 	{"GET /v1/webhooks", "/v1/webhooks", ""},

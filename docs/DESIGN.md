@@ -10,8 +10,9 @@ acknowledged. Throughput should not collapse to the disk's flush rate, so
 concurrent writes share each flush. It ships as one binary, uses the
 standard library only, and has safe defaults.
 
-This version does not do replication, ledgers larger than memory, or
-multi-currency entries. They are discussed under
+This version does not do replication (its first part,
+[shipping the log](#shipping-the-log) to followers, is in), ledgers larger
+than memory, or multi-currency entries. They are discussed under
 [Past a single writer](#past-a-single-writer) and
 [Accounts, entries and transfers](#accounts-entries-and-transfers).
 
@@ -3277,6 +3278,63 @@ median of five left it out.
 - Client request IDs are kept only if they match a safe pattern.
 - The log and its directory are created with modes 0600 and 0700. The
   container runs as a non-root user on a distroless image.
+
+## Shipping the log
+
+Replication starts with copying the log. A follower copies the leader's
+segment files byte for byte over HTTP rather than a stream of decoded
+commands, because the files already carry everything a copy needs to be
+checked: every record its CRC-32C and its hash-chain link, every sealed
+segment a seal over all of it. A follower's copy is therefore a log that
+`Open` and `ledgerd verify` accept exactly as they accept the leader's,
+and it ends at the same chain head.
+
+`GET /v1/replication/segments` lists the segments, oldest first, with each
+one's first record, record count, length, CRC-32C and whether it is
+sealed, plus the next index and the chain head, all taken under the log's
+lock at one instant. `GET /v1/replication/segments/{first}?offset=N`
+returns one segment's bytes from offset N to its length at the time of
+the request, with these headers:
+
+| Header | Value |
+|---|---|
+| `Ledgerd-Segment-First` | the segment's first record |
+| `Ledgerd-Segment-Records` | records in it now |
+| `Ledgerd-Segment-Offset` | where the body starts |
+| `Ledgerd-Segment-End` | where it ends: the segment's length now (`Content-Length` is End minus Offset) |
+| `Ledgerd-Segment-Sealed` | `true` once nothing more will be written to it |
+| `Ledgerd-Segment-Crc32c` | CRC-32C of bytes 0 to End |
+
+The checksum covers the whole prefix rather than the body, so it needs no
+second pass over the file and a resumed copy checks everything it holds:
+the follower continues its own CRC over the body and compares. A copy cut
+off part way asks again from the length it has. When a segment reads
+`sealed` and the copy has all of it, the next segment starts at First plus
+Records; while it is the newest, the follower asks again from End for what
+was appended since.
+
+Reads take nothing from the writer. The newest segment only grows, by
+whole batches, after each batch's fsync, and the log records its length
+and checksum under its lock only then, so a read bounded by that length
+sees whole, durable records however many appends run meanwhile; the space
+preallocation reserves past it is never sent. The file is opened under the
+same lock, so a segment dropped after a snapshot stays readable to a read
+already under way; one dropped before is 410 `segment_dropped`, and the
+follower must then start from a snapshot instead. The log keeps each
+segment's checksum as it writes (and rebuilds it from each seal on start),
+so the listing costs no I/O. Each read streams through a 64 KiB buffer with
+a write deadline per write, like the export, so a 64 MiB segment needs no
+more memory than a small one and a follower that stops reading is
+disconnected; at most 8 reads run at once.
+
+The log holds every command, webhook secrets included, so both endpoints
+need the `admin` permission on a key without account prefixes.
+`ledgerd_replication_shipped_bytes_total` and
+`ledgerd_replication_segment_reads_total` count what was sent. The tests
+copy a log in small pieces at random offsets while the leader keeps
+writing and rolling segments, then open the copy: it must hold the
+leader's bytes exactly, end at the same head and, through the API, open as
+a ledger with the same balances and no broken invariant.
 
 ## Past a single writer
 
