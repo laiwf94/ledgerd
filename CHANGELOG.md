@@ -22,6 +22,23 @@ current formats.
   `segment_dropped`. Needs an unscoped `admin` key. Counted in
   `ledgerd_replication_shipped_bytes_total` and
   `ledgerd_replication_segment_reads_total`.
+- Follower mode: `LEDGERD_FOLLOW=<leader url>` with `LEDGERD_FOLLOW_KEY`
+  (and optionally `LEDGERD_FOLLOW_POLL`, default 100ms) runs a read-only
+  copy of a leader. It copies the leader's log byte for byte through the
+  shipping endpoints, checking every record's checksum and chain link and
+  every seal before an fsync, applies the records as recovery does while
+  serving every read endpoint and the invariant checker, writes a snapshot
+  wherever the leader's log records one and drops its own old segments,
+  and resumes from its own log after a restart or SIGKILL. Writes get 421
+  with the new code `read_only`; expiry sweeps and webhook deliveries run
+  only on the leader. A broken response is resumed after its last whole
+  line; a diverged log, a refused key or a segment the leader dropped
+  changes nothing and is logged. `/readyz` reports `role`. Counted in
+  `ledgerd_follower_fetches_total{result}`,
+  `ledgerd_follower_records_applied_total` and
+  `ledgerd_follower_bytes_applied_total`. In Go: `ledger.Options.Follower`,
+  `Ledger.ApplyShipped`, `Ledger.LogTail`, `wal.Log.Mirror` and
+  `internal/replica`.
 
 ### Performance baseline and the leader benchmark (#30)
 

@@ -166,6 +166,22 @@ with the same `Idempotency-Key`. A running server's directory is not a
 consistent copy. The file formats are documented in
 [docs/DESIGN.md](docs/DESIGN.md#on-disk-formats).
 
+To run a read-only follower, point it at the leader with an unscoped key
+that has the `admin` permission there:
+
+```console
+$ LEDGERD_DATA_DIR=./follower LEDGERD_ADDR=:8081 LEDGERD_FOLLOW=http://localhost:8080 \
+    LEDGERD_FOLLOW_KEY=local-dev-key-0123456 go run ./cmd/ledgerd
+```
+
+It copies the leader's log byte for byte, serves every read endpoint and
+the invariant checker, refuses writes with 421 `read_only`, writes its own
+snapshots where the leader does and resumes from its own log after a
+restart. `/readyz` reports `"role": "follower"`. A follower can start empty
+only while the leader still holds its first log segment; otherwise seed it
+with a copy of a stopped leader's data directory. See
+[docs/DESIGN.md](docs/DESIGN.md#following-the-leader).
+
 Configuration is environment variables, listed in
 [cmd/ledgerd/main.go](cmd/ledgerd/main.go).
 
@@ -307,7 +323,7 @@ buckets, by key ID.
 | `GET /v1/replication/segments/{first}` | One segment's bytes exactly as on disk, from `?offset=` (default 0) to its length now, so a copy resumes where it stopped. Headers give `Ledgerd-Segment-End`, `-Records`, `-Sealed` and `-Crc32c` (CRC-32C of bytes 0 to End); only whole, durable batches are sent. 410 `segment_dropped` for a segment dropped after a snapshot, 416 `out_of_range` for an offset past the end; at most 8 run at once. |
 | `GET /v1/admin/invariants` | Run the invariant checker. Admin token, or loopback with an `admin` key without one. |
 | `POST /v1/admin/keys/reload` | Read `LEDGERD_KEY_FILE` again and swap the key set, as `SIGHUP` does; 409 `no_key_file` without one, 422 `invalid_key_file` for a file that fails a check. Admin token, or loopback with an `admin` key without one. |
-| `GET /healthz`, `GET /readyz`, `GET /metrics` | Liveness, readiness (fails after a storage error), Prometheus metrics. |
+| `GET /healthz`, `GET /readyz`, `GET /metrics` | Liveness, readiness (fails after a storage error; gives the journal `head` and the `role`, `leader` or `follower`), Prometheus metrics. |
 
 Listings return one page at a time. Pass `next_cursor` back unchanged with
 the same filters to get the next page; it is signed and bound to those
@@ -431,7 +447,7 @@ with stable codes: `invalid_argument` 400, `unauthenticated` / `key_expired` 401
 `permission_denied` 403, `not_found` 404, `already_exists` / `invalid_state` /
 `transfer_expired` / `idempotency_in_progress` / `account_frozen` /
 `account_closed` 409, `failed_precondition` 412,
-`currency_mismatch` / `limit_exceeded` / `overflow` / `idempotency_key_reused` 422,
+`read_only` 421 (a write sent to a follower), `currency_mismatch` / `limit_exceeded` / `overflow` / `idempotency_key_reused` 422,
 `resource_exhausted` 429, `unavailable` 503, `deadline_exceeded` 504.
 
 ## Verification
@@ -592,9 +608,10 @@ cmd/ledgerd        server entry point and configuration
 bench              head-to-head benchmark script, pinned TigerBeetle and Formance images, results and raw reports
 cmd/ledgerbench    HTTP load generator: open-loop arrivals, latency histograms, workloads, ledgerd, Formance and TigerBeetle targets, Docker runs
 internal/money     currency table, checked arithmetic, exact decimal parsing
-internal/wal       checksummed, hash-chained append-only log in sealed segments: batched append, replay, segment drop
+internal/wal       checksummed, hash-chained append-only log in sealed segments: batched append, replay, segment drop, shipping and mirroring
 internal/ledger    accounts, transfers, journal, writer with group commit, idempotency, snapshots, queries, invariants
 internal/recon     statement CSV parser and matcher
+internal/replica   follower: copies the leader's log over HTTP and applies it
 internal/webhook   webhook dispatcher: signed deliveries, retries with backoff, dead letters
 internal/api       HTTP API, auth, errors, logging, metrics wiring
 internal/metrics   Prometheus text exposition

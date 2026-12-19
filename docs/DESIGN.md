@@ -3308,7 +3308,8 @@ the request, with these headers:
 The checksum covers the whole prefix rather than the body, so it needs no
 second pass over the file and a resumed copy checks everything it holds:
 the follower continues its own CRC over the body and compares. A copy cut
-off part way asks again from the length it has. When a segment reads
+off part way asks again from the length it has (see [Following the
+leader](#following-the-leader)). When a segment reads
 `sealed` and the copy has all of it, the next segment starts at First plus
 Records; while it is the newest, the follower asks again from End for what
 was appended since.
@@ -3335,6 +3336,93 @@ copy a log in small pieces at random offsets while the leader keeps
 writing and rolling segments, then open the copy: it must hold the
 leader's bytes exactly, end at the same head and, through the API, open as
 a ledger with the same balances and no broken invariant.
+
+## Following the leader
+
+A follower (`LEDGERD_FOLLOW=<leader url>`, `ledger.Options.Follower`) is a
+read-only copy of a leader built on log shipping. Its log is the leader's,
+byte for byte, and its state is what replaying that log gives, so it
+answers every read endpoint, statements, listings, the feed, the live
+stream, exports and the invariant checker, as of the records it has
+applied. Every write is refused with 421 `read_only` (HTTP's "send this to
+another server"), expiry sweeps do not run and webhooks are not delivered:
+a reservation expires on the follower when the leader's expiry record
+arrives, and only the leader calls endpoints.
+
+The client (`internal/replica`) asks the leader for the segment its own
+log ends in, from its own length: `GET /v1/replication/segments/{first}?offset=N`
+with an unscoped `admin` key (`LEDGERD_FOLLOW_KEY`). The body is gathered
+up to 1 MiB and cut at the last line end, and each piece goes to
+`Ledger.ApplyShipped`, which hands it to `wal.Log.Mirror` and then applies
+the records:
+
+1. Mirror accepts bytes only for the end of the newest segment, and only
+   whole lines. Each record's CRC-32C and hash-chain link to the line
+   before it are checked against the follower's own head, as `Open`
+   checks them; a seal must describe the segment exactly, records, length
+   and checksum, and be the last line. Nothing is written unless all of it
+   passes, so damaged bytes, or bytes from a log that has diverged, change
+   nothing.
+2. The bytes are written with one write and one fsync, like a leader's
+   batch. A seal closes the copy of the segment and starts the next one,
+   so the follower's segments are the leader's segments.
+3. The records are applied by the code recovery uses, under the same lock
+   the leader's writer commits under, so readers see whole records and
+   never a record that is not on the follower's disk. Waiting feed and
+   stream readers are woken as on the leader.
+
+When the body is complete, the CRC-32C the follower carried over its own
+copy must equal the leader's `Ledgerd-Segment-Crc32c` for the same length;
+with every record already linked to its predecessor this catches only
+unchained records written before the chain, but it checks the whole prefix
+at no cost on every poll. A body cut off by the network leaves every whole
+line it carried applied, and the next request starts after them. A sealed
+segment that has been copied whole moves the follower on to the next one
+at once; when the leader had nothing new the follower waits
+`LEDGERD_FOLLOW_POLL` (100 ms by default) and asks again. Failures are
+retried with a delay that doubles from the poll interval to 5 s, so a
+restarted leader is picked up again on its own. Failures that asking again
+cannot cure (a diverged log, a leader holding less than the follower, a
+refused key, a segment the leader has dropped) are retried at 5 s and
+logged at error level each time.
+
+A follower writes a snapshot wherever the leader's log records one: the
+state at that record is the leader's state at that record, the time is
+the record's, and the chain head is that record's line hash, so the file
+holds what the leader's does and recovery checks it against the log the
+same way. It then drops the segments that snapshot makes redundant from
+its own copy, like the leader. It never appends a record of its own, not
+even the snapshot record a leader writes on a clean shutdown, so after any
+restart, a SIGKILL included, it opens its log (dropping a torn tail like
+any log) and asks for the bytes after its tail. A storage failure, or a
+record its state cannot apply, stops it as a failed write stops a leader:
+`/readyz` answers 503 and a restart recovers from its disk.
+
+A follower can start from an empty directory only while the leader still
+holds its first segment; otherwise its first request is 410
+`segment_dropped`, and the same happens to a follower that falls further
+behind than the leader's two kept snapshots. Until snapshots are shipped,
+seed such a follower by copying a stopped leader's data directory (or a
+verified copy of one) and starting the follower on it: the directory is a
+leader's log and snapshots, which is exactly what a follower's directory
+is.
+
+`ledgerd_follower_fetches_total{result="ok"|"failed"}`,
+`ledgerd_follower_records_applied_total` and
+`ledgerd_follower_bytes_applied_total` count the client's work, and
+`/readyz` reports `"role": "follower"`. The tests feed a follower a
+leader's log through every kind of command, segment rolls and drops, leader
+snapshots and restarts and follower restarts, with readers and the
+invariant checker running against it, and require the same accounts,
+transfers, journal, indexes, monitors, webhooks, reconciliation runs,
+expiry schedule and idempotency keys after every round. Over HTTP they cut
+responses at random bytes and require the follower to catch up exactly;
+point it at a leader with another history, a shorter log, a dropped first
+segment or the wrong key and require it to change nothing and say why;
+and run a leader and a follower as processes, SIGKILL the follower part
+way and require it to catch up, serve the leader's reads byte for byte
+and end with the leader's segments and a directory `ledgerd verify`
+accepts.
 
 ## Past a single writer
 

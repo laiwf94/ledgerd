@@ -565,6 +565,9 @@ func statusOf(c ledger.Code) int {
 		return http.StatusServiceUnavailable
 	case ledger.CodeResourceExhausted:
 		return http.StatusTooManyRequests
+	case ledger.CodeReadOnly:
+		// A follower: the request belongs on another server, the leader.
+		return http.StatusMisdirectedRequest
 	}
 	return http.StatusInternalServerError
 }
@@ -790,9 +793,16 @@ func (s *Server) healthz(w http.ResponseWriter, r *http.Request) error {
 
 func (s *Server) readyz(w http.ResponseWriter, r *http.Request) error {
 	if s.l.Err() != nil {
+		if s.l.IsFollower() {
+			return &apiError{http.StatusServiceUnavailable, "unavailable", "the follower stopped applying the leader's log after an error; restart to recover"}
+		}
 		return &apiError{http.StatusServiceUnavailable, "unavailable", "the ledger stopped accepting writes after a storage error; restart to recover"}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "head": s.l.Head()})
+	role := "leader"
+	if s.l.IsFollower() {
+		role = "follower"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "head": s.l.Head(), "role": role})
 	return nil
 }
 

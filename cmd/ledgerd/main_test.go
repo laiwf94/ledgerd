@@ -16,6 +16,7 @@ import (
 
 	"github.com/laiwf94/ledgerd/internal/api"
 	"github.com/laiwf94/ledgerd/internal/ledger"
+	"github.com/laiwf94/ledgerd/internal/replica"
 	"github.com/laiwf94/ledgerd/internal/webhook"
 )
 
@@ -29,8 +30,14 @@ func TestLoadConfig(t *testing.T) {
 	if c.addr != ":8080" || len(c.apiKeys) != 2 || c.idemTTL != ledger.DefaultIdempotencyTTL || c.maxBatch != ledger.DefaultMaxBatch || c.adminToken != "" ||
 		c.snapEvery != ledger.DefaultSnapshotEvery || c.segBytes != ledger.DefaultSegmentBytes ||
 		c.hookTimeout != webhook.DefaultTimeout || c.hookBackoff != webhook.DefaultBackoffBase || c.hookBackoffMax != webhook.DefaultBackoffMax ||
-		c.hookAttempts != webhook.DefaultMaxAttempts || !c.rateLimit.Unlimited() || c.maxAccounts != 0 || c.maxOpen != 0 || c.maxKeys != 0 {
+		c.hookAttempts != webhook.DefaultMaxAttempts || !c.rateLimit.Unlimited() || c.maxAccounts != 0 || c.maxOpen != 0 || c.maxKeys != 0 ||
+		c.follow != "" || c.followPoll != replica.DefaultPoll {
 		t.Fatalf("defaults wrong: %+v", c)
+	}
+	c, err = loadConfig(env(map[string]string{"LEDGERD_API_KEYS": "k", "LEDGERD_DATA_DIR": "/d", "LEDGERD_FOLLOW": "https://leader:8443/",
+		"LEDGERD_FOLLOW_KEY": "follow-key-0123456789", "LEDGERD_FOLLOW_POLL": "250ms"}))
+	if err != nil || c.follow != "https://leader:8443" || c.followKey != "follow-key-0123456789" || c.followPoll != 250*time.Millisecond {
+		t.Fatalf("follower settings: %+v, %v", c, err)
 	}
 	c, err = loadConfig(env(map[string]string{"LEDGERD_API_KEYS": "k", "LEDGERD_ADDR": ":9", "LEDGERD_DATA_DIR": "/d",
 		"LEDGERD_ADMIN_TOKEN": "t", "LEDGERD_IDEMPOTENCY_TTL": "1h", "LEDGERD_MAX_BATCH": "1", "LEDGERD_LOG_LEVEL": "debug",
@@ -76,6 +83,13 @@ func TestLoadConfigErrors(t *testing.T) {
 		"LEDGERD_MAX_ACCOUNTS must be":                     {"LEDGERD_API_KEYS": "k", "LEDGERD_MAX_ACCOUNTS": "-1"},
 		"LEDGERD_MAX_OPEN_TRANSFERS must be":               {"LEDGERD_API_KEYS": "k", "LEDGERD_MAX_OPEN_TRANSFERS": "lots"},
 		"LEDGERD_MAX_IDEMPOTENCY_KEYS must be":             {"LEDGERD_API_KEYS": "k", "LEDGERD_MAX_IDEMPOTENCY_KEYS": "1099511627777"},
+		"LEDGERD_FOLLOW: the leader must be":               {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW": "leader:8080"},
+		"LEDGERD_FOLLOW needs LEDGERD_DATA_DIR":            {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW": "http://leader"},
+		"LEDGERD_FOLLOW_KEY must be":                       {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW": "http://leader", "LEDGERD_DATA_DIR": "/d"},
+		"LEDGERD_FOLLOW_KEY must be ":                      {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW": "http://leader", "LEDGERD_DATA_DIR": "/d", "LEDGERD_FOLLOW_KEY": "short"},
+		"LEDGERD_FOLLOW_KEY and LEDGERD_FOLLOW_POLL need":  {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW_KEY": "follow-key-0123456789"},
+		"LEDGERD_FOLLOW_KEY and LEDGERD_FOLLOW_POLL need ": {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW_POLL": "1s"},
+		"LEDGERD_FOLLOW_POLL must be":                      {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW": "http://leader", "LEDGERD_DATA_DIR": "/d", "LEDGERD_FOLLOW_KEY": "follow-key-0123456789", "LEDGERD_FOLLOW_POLL": "2m"},
 	}
 	for want, e := range cases {
 		if _, err := loadConfig(env(e)); err == nil || !strings.Contains(err.Error(), strings.TrimSpace(want)) {

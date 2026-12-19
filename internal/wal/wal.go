@@ -118,6 +118,8 @@ type Log struct {
 	resv   int64     // bytes of the last segment reserved by Allocate
 	crc    uint32    // crc32c of the last segment's bytes
 	head   Hash      // hash of the newest record's line, which the next record links to
+	known  bool      // head is known: false only before the first record of a log whose older segments were dropped
+	chainF uint64    // index of the first chained record, or 0; an unchained record after it is damage
 	size   int64     // bytes in all segments
 	syncs  uint64
 	allocs uint64
@@ -236,7 +238,7 @@ func (l *Log) open(apply func(uint64, []byte) error) error {
 		}
 		l.segs = append(l.segs, segment{first: first, count: s.count, size: s.end, crc: s.endCRC})
 		l.size += s.end
-		l.head = c.head
+		l.head, l.known, l.chainF = c.head, c.known, c.chained
 		next = first + s.count
 		if !last {
 			f.Close()
@@ -600,7 +602,12 @@ func (l *Log) Append(payloads ...[]byte) error {
 	active.size += int64(len(buf))
 	l.crc = crc32.Update(l.crc, crcTable, buf)
 	active.crc = l.crc
-	l.head = head
+	if len(payloads) > 0 {
+		if l.chainF == 0 {
+			l.chainF = active.first + active.count - uint64(len(payloads))
+		}
+		l.head, l.known = head, true
+	}
 	l.size += int64(len(buf))
 	l.syncs++
 	return nil

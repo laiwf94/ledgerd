@@ -255,3 +255,70 @@ func TestReplicationLimitsConcurrentReads(t *testing.T) {
 		t.Fatalf("with the slots free: %d %s", r.status, r.body)
 	}
 }
+
+// A server over a follower answers reads as the leader does, refuses
+// writes with 421 read_only, says it is a follower, and ships its own copy
+// of the log.
+func TestFollowerServesReadsAndRefusesWrites(t *testing.T) {
+	leader := newFixture(t, func(o *ledger.Options, _ *Config) { o.SegmentBytes = 2048 })
+	leader.must(201, "POST", "/v1/accounts", `{"id":"cash","currency":"USD","normal_balance":"debit"}`)
+	leader.must(201, "POST", "/v1/accounts", `{"id":"wallet","currency":"USD","normal_balance":"credit"}`)
+	leader.transferN(25)
+	fdir := t.TempDir()
+	f := newFixture(t, func(o *ledger.Options, _ *Config) { o.Dir, o.Follower = fdir, true })
+	for {
+		tail, _ := f.l.LogTail()
+		info, r, err := leader.l.ReadLogSegment(tail.First, tail.Bytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(r)
+		r.Close()
+		if len(body) == 0 && !info.Sealed {
+			break
+		}
+		if _, err := f.l.ApplyShipped(tail.First, tail.Bytes, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, path := range []string{"/v1/accounts/wallet", "/v1/accounts?limit=10", "/v1/transfers?limit=100",
+		"/v1/entries?limit=100", "/v1/accounts/wallet/statement", "/v1/replication/segments"} {
+		want, got := leader.must200(path), f.must200(path)
+		if !bytes.Equal(want, got) {
+			t.Fatalf("GET %s:\nleader   %s\nfollower %s", path, want, got)
+		}
+	}
+	if inv := f.must(200, "GET", "/v1/admin/invariants", ""); inv["ok"] != true || inv["checked_through_seq"].(float64) != 25 {
+		t.Fatalf("follower invariants: %v", inv)
+	}
+	if ready := f.must(200, "GET", "/readyz", ""); ready["role"] != "follower" || ready["head"].(float64) != 25 {
+		t.Fatalf("follower readyz: %v", ready)
+	}
+	if ready := leader.must(200, "GET", "/readyz", ""); ready["role"] != "leader" {
+		t.Fatalf("leader readyz: %v", ready)
+	}
+	for _, w := range []struct{ path, body string }{
+		{"/v1/accounts", `{"id":"x","currency":"USD","normal_balance":"debit"}`},
+		{"/v1/transfers", `{"currency":"USD","postings":[{"account":"cash","direction":"debit","amount":1},{"account":"wallet","direction":"credit","amount":1}]}`},
+		{"/v1/accounts/wallet/freeze", `{}`},
+	} {
+		r := f.call("POST", w.path, w.body, "Idempotency-Key", "k-"+w.path)
+		if r.status != http.StatusMisdirectedRequest || r.code() != "read_only" {
+			t.Fatalf("POST %s on a follower: %d %s", w.path, r.status, r.body)
+		}
+	}
+	if f.l.Head() != 25 {
+		t.Fatalf("follower head %d after refused writes", f.l.Head())
+	}
+
+	// A follower that stopped on an error says so.
+	tail, _ := f.l.LogTail()
+	bogus := wal.EncodeChained(nil, tail.Head, []byte(`{"t":"nonsense"}`))
+	if _, err := f.l.ApplyShipped(tail.First, tail.Bytes, bogus); err == nil {
+		t.Fatal("a bogus record applied")
+	}
+	if r := f.call("GET", "/readyz", ""); r.status != 503 || !bytes.Contains(r.body, []byte("follower stopped")) {
+		t.Fatalf("readyz of a stopped follower: %d %s", r.status, r.body)
+	}
+}

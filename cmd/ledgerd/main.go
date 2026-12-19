@@ -35,6 +35,13 @@
 //	LEDGERD_WEBHOOK_MAX_ATTEMPTS  attempts before a delivery becomes a dead letter (default 20, 1 to 1000)
 //	LEDGERD_EXPORT_KEY       Ed25519 seed signing export manifests, 32 bytes of base64; when unset the key is
 //	                         <data dir>/export.key, made on first start, or a key that lasts until exit without a data dir
+//	LEDGERD_FOLLOW           the leader's base URL, such as http://leader:8080: run as a read-only follower that
+//	                         copies the leader's log, serves every read and refuses writes (421 read_only);
+//	                         needs LEDGERD_DATA_DIR
+//	LEDGERD_FOLLOW_KEY       API key the leader accepts with the admin permission and no account prefixes
+//	                         (required with LEDGERD_FOLLOW)
+//	LEDGERD_FOLLOW_POLL      how long a follower waits before asking again when the leader had nothing new
+//	                         (default 100ms, 1ms to 1m)
 //	LEDGERD_LOG_LEVEL        debug, info, warn or error (default info)
 package main
 
@@ -59,6 +66,7 @@ import (
 	"github.com/laiwf94/ledgerd/internal/export"
 	"github.com/laiwf94/ledgerd/internal/ledger"
 	"github.com/laiwf94/ledgerd/internal/metrics"
+	"github.com/laiwf94/ledgerd/internal/replica"
 	"github.com/laiwf94/ledgerd/internal/webhook"
 )
 
@@ -100,6 +108,10 @@ type config struct {
 
 	hookTimeout, hookBackoff, hookBackoffMax time.Duration
 	hookAttempts                             int
+
+	// A follower's leader, the key it presents and its poll interval.
+	follow, followKey string
+	followPoll        time.Duration
 }
 
 const maxIdempotencyTTL = 30 * 24 * time.Hour
@@ -111,7 +123,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 	c := config{addr: ":8080", idemTTL: ledger.DefaultIdempotencyTTL, maxBatch: ledger.DefaultMaxBatch,
 		snapEvery: ledger.DefaultSnapshotEvery, segBytes: ledger.DefaultSegmentBytes,
 		hookTimeout: webhook.DefaultTimeout, hookBackoff: webhook.DefaultBackoffBase, hookBackoffMax: webhook.DefaultBackoffMax,
-		hookAttempts: webhook.DefaultMaxAttempts}
+		hookAttempts: webhook.DefaultMaxAttempts, followPoll: replica.DefaultPoll}
 	if v := getenv("LEDGERD_ADDR"); v != "" {
 		c.addr = v
 	}
@@ -234,6 +246,29 @@ func loadConfig(getenv func(string) string) (config, error) {
 		}
 		c.hookAttempts = n
 	}
+	if v := getenv("LEDGERD_FOLLOW"); v != "" {
+		leader, err := replica.ParseLeader(v)
+		if err != nil {
+			return c, fmt.Errorf("LEDGERD_FOLLOW: %v", err)
+		}
+		if c.dataDir == "" {
+			return c, errors.New("LEDGERD_FOLLOW needs LEDGERD_DATA_DIR: a follower keeps a copy of the leader's log")
+		}
+		c.follow = leader
+		c.followKey = getenv("LEDGERD_FOLLOW_KEY")
+		if len(c.followKey) < 16 {
+			return c, errors.New("LEDGERD_FOLLOW_KEY must be the leader's API key with the admin permission, at least 16 characters")
+		}
+	} else if getenv("LEDGERD_FOLLOW_KEY") != "" || getenv("LEDGERD_FOLLOW_POLL") != "" {
+		return c, errors.New("LEDGERD_FOLLOW_KEY and LEDGERD_FOLLOW_POLL need LEDGERD_FOLLOW")
+	}
+	if v := getenv("LEDGERD_FOLLOW_POLL"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < time.Millisecond || d > time.Minute {
+			return c, errors.New("LEDGERD_FOLLOW_POLL must be a duration between 1ms and 1m")
+		}
+		c.followPoll = d
+	}
 	if v := getenv("LEDGERD_LOG_LEVEL"); v != "" {
 		if err := c.logLevel.UnmarshalText([]byte(v)); err != nil {
 			return c, fmt.Errorf("LEDGERD_LOG_LEVEL: %v", err)
@@ -299,11 +334,19 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 	start := time.Now()
 	l, err := ledger.Open(ledger.Options{Dir: cfg.dataDir, IdempotencyTTL: cfg.idemTTL, MaxBatch: cfg.maxBatch,
 		SnapshotEvery: cfg.snapEvery, SegmentBytes: cfg.segBytes, MaxAccounts: cfg.maxAccounts, MaxOpenTransfers: cfg.maxOpen,
-		MaxIdempotencyKeys: cfg.maxKeys, Logger: log, Metrics: reg})
+		MaxIdempotencyKeys: cfg.maxKeys, Follower: cfg.follow != "", Logger: log, Metrics: reg})
 	if err != nil {
 		return fmt.Errorf("opening ledger: %w", err)
 	}
 	defer l.Close()
+	if cfg.follow != "" {
+		fol, err := replica.Start(l, replica.Config{Leader: cfg.follow, Key: cfg.followKey, Poll: cfg.followPoll,
+			Logger: log, Metrics: reg})
+		if err != nil {
+			return err
+		}
+		defer fol.Close() // before the ledger closes
+	}
 	stats := l.Stats()
 	log.Info("recovered", "head", stats.Head, "accounts", stats.Accounts, "transfers", stats.Transfers,
 		"open_pending", stats.OpenPending, "log_bytes", stats.LogBytes, "log_segments", stats.LogSegments, "duration_ms", time.Since(start).Milliseconds())
@@ -313,12 +356,16 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 		return err
 	}
 
-	hooks, err := webhook.Start(webhook.Options{Ledger: l, Timeout: cfg.hookTimeout, BackoffBase: cfg.hookBackoff,
-		BackoffMax: cfg.hookBackoffMax, MaxAttempts: cfg.hookAttempts, Logger: log, Metrics: reg})
-	if err != nil {
-		return err
+	if cfg.follow == "" {
+		// Only the leader delivers webhooks; a follower holds the endpoints
+		// and their progress as the leader's log records them.
+		hooks, err := webhook.Start(webhook.Options{Ledger: l, Timeout: cfg.hookTimeout, BackoffBase: cfg.hookBackoff,
+			BackoffMax: cfg.hookBackoffMax, MaxAttempts: cfg.hookAttempts, Logger: log, Metrics: reg})
+		if err != nil {
+			return err
+		}
+		defer hooks.Close() // before the ledger closes: a delivery in flight is sent again on the next start
 	}
-	defer hooks.Close() // before the ledger closes: a delivery in flight is sent again on the next start
 
 	var loadKeys func() ([]api.KeySpec, error)
 	if cfg.keyFile != "" {
@@ -361,7 +408,8 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 	if err != nil {
 		return err
 	}
-	log.Info("listening", "addr", ln.Addr().String(), "persistent", cfg.dataDir != "", "admin_token", cfg.adminToken != "")
+	log.Info("listening", "addr", ln.Addr().String(), "persistent", cfg.dataDir != "", "admin_token", cfg.adminToken != "",
+		"follower", cfg.follow != "")
 	if ready != nil {
 		ready(ln.Addr().String())
 	}

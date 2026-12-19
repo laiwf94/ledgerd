@@ -46,6 +46,9 @@ const (
 	// past a configured cap (Options.MaxAccounts and the like). It is not a
 	// result: the command did not run, and a retry runs it fresh.
 	CodeResourceExhausted Code = "resource_exhausted"
+	// CodeReadOnly refuses a command sent to a follower, which only
+	// applies what its leader logged. Writes go to the leader.
+	CodeReadOnly Code = "read_only"
 )
 
 // Error is a ledger error with a stable code. Errors returned while executing

@@ -92,8 +92,14 @@ type Options struct {
 	MaxAccounts        int
 	MaxOpenTransfers   int
 	MaxIdempotencyKeys int
-	Logger             *slog.Logger
-	Metrics            *metrics.Registry
+	// Follower opens the ledger as a read-only copy of a leader's: it takes
+	// no commands (they fail with CodeReadOnly), runs no expiry sweep and
+	// writes no log records of its own. Its log grows only by the leader's
+	// bytes, given to ApplyShipped, and it writes a snapshot wherever the
+	// leader's log records one. Dir is required.
+	Follower bool
+	Logger   *slog.Logger
+	Metrics  *metrics.Registry
 }
 
 // Ledger is an open ledger. It is safe for concurrent use.
@@ -137,6 +143,7 @@ type Ledger struct {
 	snapIndex map[uint64]uint64 // snapshot number to the log index of its record
 	aging     agingCache        // open reconciliation breaks; see aging.go
 	dropMu    sync.Mutex        // serializes segment drops; tests hold it to keep segments in place
+	followMu  sync.Mutex        // a follower: held while shipped records are applied
 
 	// Scratch the writer keeps between batches; see process.
 	w writerScratch
@@ -228,6 +235,9 @@ func Open(opts Options) (*Ledger, error) {
 		idem: map[string]*idemEntry{}, inflight: map[string]*flight{}, snapIdle: make(chan struct{}, 1),
 		snapIndex: map[uint64]uint64{}}
 	l.snapIdle <- struct{}{}
+	if opts.Follower && opts.Dir == "" {
+		return nil, errors.New("a follower needs a data directory to copy the leader's log into")
+	}
 
 	if opts.Dir != "" {
 		if err := l.recover(); err != nil {
@@ -246,6 +256,10 @@ func Open(opts Options) (*Ledger, error) {
 		// A crash may have come between writing a snapshot and dropping the
 		// segments it made redundant.
 		l.dropSegments()
+	}
+	if opts.Follower {
+		close(l.done) // no writer: ApplyShipped is the only thing that changes the state
+		return l, nil
 	}
 	go l.run()
 	return l, nil
@@ -339,6 +353,9 @@ func (l *Ledger) recover() error {
 	if lg.NextIndex() == 1 {
 		if nums, err := listSnapshots(l.opts.FS, l.opts.Dir); err != nil || len(nums) > 0 {
 			return fail(fmt.Errorf("%w: the log is empty but the directory holds snapshots", wal.ErrCorrupt))
+		}
+		if l.opts.Follower {
+			return nil // its first record will be the leader's header
 		}
 		p, _ := encodeRecord(record{Type: recHeader, Version: logVersion})
 		if err := lg.Append(p); err != nil {
@@ -457,7 +474,7 @@ func (l *Ledger) replay(p []byte, first bool) error {
 		if idem == nil || r.Err == nil {
 			return errors.New("reject record without key or error")
 		}
-		l.storeIdem(idem, &idemEntry{hash: idem.Hash, err: r.Err, at: r.Time})
+		l.replayIdem(idem, &idemEntry{hash: idem.Hash, err: r.Err, at: r.Time})
 		return nil
 	case recSnapshot:
 		if r.Seq != l.st.head() {
@@ -502,13 +519,30 @@ func (l *Ledger) replay(p []byte, first bool) error {
 		if seq != r.Seq {
 			return fmt.Errorf("record produced entry %d, log says %d", seq, r.Seq)
 		}
-		t.commit()
+		if l.opts.Follower {
+			// Readers are served while a follower applies the leader's records.
+			l.mu.Lock()
+			t.commit()
+			l.mu.Unlock()
+		} else {
+			t.commit()
+		}
 		if idem != nil {
-			l.storeIdem(idem, &idemEntry{hash: idem.Hash, out: out, at: r.Time})
+			l.replayIdem(idem, &idemEntry{hash: idem.Hash, out: out, at: r.Time})
 		}
 		return nil
 	}
 	return fmt.Errorf("unknown record type %q", r.Type)
+}
+
+// replayIdem keeps a key met in the log. Recovery is alone with the state;
+// a follower is not.
+func (l *Ledger) replayIdem(i *Idem, e *idemEntry) {
+	if l.opts.Follower {
+		l.idemMu.Lock()
+		defer l.idemMu.Unlock()
+	}
+	l.storeIdem(i, e)
 }
 
 func randomID() string {
@@ -654,6 +688,9 @@ func (l *Ledger) enqueue(req *request) error {
 	defer l.closeMu.RUnlock()
 	if l.closed {
 		return ErrClosed
+	}
+	if l.opts.Follower {
+		return ErrReadOnly
 	}
 	if err := l.unavailable(); err != nil {
 		return err
@@ -944,9 +981,16 @@ func (l *Ledger) Close() error {
 	l.closeMu.Unlock()
 	close(l.quit)
 	<-l.done
+	l.followMu.Lock() // wait for records being applied
+	defer l.followMu.Unlock()
 	<-l.snapIdle // wait for a snapshot still being written
 	if l.log == nil {
 		return nil
+	}
+	if l.opts.Follower {
+		// Its log must stay the leader's: it snapshots only where the
+		// leader did.
+		return l.log.Close()
 	}
 	// A clean shutdown leaves a snapshot of everything, so the next start
 	// replays nothing.
