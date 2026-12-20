@@ -272,6 +272,11 @@ var snapRecordPrefix = []byte(`{"t":"` + recSnapshot + `"`)
 // segments before a snapshot have been dropped, the log no longer starts at
 // record 1, and only a snapshot can stand in for what is gone.
 func (l *Ledger) recover() error {
+	// A follower being seeded from its leader's snapshot may have been
+	// stopped part way through installing the copy (seed.go).
+	if err := finishSeed(l.opts.FS, l.opts.Dir); err != nil {
+		return err
+	}
 	first := true
 	var skipTo uint64 // the snapshot whose log record replay is looking for
 	var base struct { // the chain head of the snapshot recovery started from

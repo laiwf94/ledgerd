@@ -161,6 +161,7 @@ func scopeCases(ids map[string]string) []scopeCase {
 		{"GET /v1/export/key", in("/v1/export/key", "", 200), nil},
 		{"GET /v1/replication/segments", nil, forbidden("/v1/replication/segments")},
 		{"GET /v1/replication/segments/{first}", nil, forbidden("/v1/replication/segments/1")},
+		{"GET /v1/replication/snapshot", nil, forbidden("/v1/replication/snapshot")},
 		{"POST /v1/webhooks", nil, []scopeCall{{"/v1/webhooks", `{"url":"http://127.0.0.1:1/hook"}`, 403}}},
 		{"GET /v1/webhooks", nil, forbidden("/v1/webhooks")},
 		{"GET /v1/webhooks/{id}", nil, forbidden("/v1/webhooks/w1")},

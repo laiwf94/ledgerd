@@ -230,9 +230,66 @@ func TestReplicationErrors(t *testing.T) {
 	}
 }
 
+// The newest snapshot is served whole, with the record and segment a
+// follower seeded from it starts its log at.
+func TestReplicationShipsTheNewestSnapshot(t *testing.T) {
+	f := newFixture(t, func(o *ledger.Options, _ *Config) { o.SegmentBytes = 1024; o.SnapshotEvery = 8 })
+	if r := f.call("GET", "/v1/replication/snapshot", ""); r.status != 404 || r.code() != "not_found" {
+		t.Fatalf("before any snapshot: %d %s", r.status, r.body)
+	}
+	f.must(201, "POST", "/v1/accounts", `{"id":"cash","currency":"USD","normal_balance":"debit"}`)
+	f.must(201, "POST", "/v1/accounts", `{"id":"wallet","currency":"USD","normal_balance":"credit"}`)
+	f.transferN(60)
+	info, body, err := f.l.OpenSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := io.ReadAll(body)
+	body.Close()
+	r := f.call("GET", "/v1/replication/snapshot", "")
+	h := r.header
+	if r.status != 200 || !bytes.Equal(r.body, want) || h.Get("Content-Type") != "application/octet-stream" ||
+		h.Get(snapHeader) != strconv.FormatUint(info.Number, 10) ||
+		h.Get(snapRecordHeader) != strconv.FormatUint(info.Record, 10) ||
+		h.Get(snapSegmentHeader) != strconv.FormatUint(info.Segment, 10) ||
+		h.Get(snapCRCHeader) != crcText(wal.CRC32C(0, r.body)) {
+		t.Fatalf("snapshot: %d, %d bytes (want %d), headers %v", r.status, len(r.body), len(want), h)
+	}
+	// The segment named holds the record, and the leader still ships it.
+	seg := f.call("GET", fmt.Sprintf("/v1/replication/segments/%d", info.Segment), "")
+	if seg.status != 200 || info.Record < info.Segment || info.Record >= info.Segment+mustUint(t, seg.header.Get(segRecordsHeader)) {
+		t.Fatalf("segment %d for record %d: %d %v", info.Segment, info.Record, seg.status, seg.header)
+	}
+	if r := f.call("GET", "/v1/replication/snapshot?x=1", ""); r.status != 400 || r.code() != "invalid_argument" {
+		t.Fatalf("with a query: %d %s", r.status, r.body)
+	}
+	for i := 0; i < MaxConcurrentShipments; i++ {
+		f.api.shipments <- struct{}{}
+	}
+	r = f.call("GET", "/v1/replication/snapshot", "")
+	for i := 0; i < MaxConcurrentShipments; i++ {
+		<-f.api.shipments
+	}
+	if r.status != 429 || r.header.Get("Retry-After") != "1" {
+		t.Fatalf("with every slot taken: %d %s", r.status, r.body)
+	}
+	if m := f.call("GET", "/metrics", ""); !bytes.Contains(m.body, []byte("\nledgerd_replication_snapshot_reads_total 1\n")) {
+		t.Fatalf("metrics do not count the one snapshot read:\n%s", m.body)
+	}
+}
+
+func mustUint(t *testing.T, s string) uint64 {
+	t.Helper()
+	n, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
 func TestReplicationWithoutALog(t *testing.T) {
 	f := newFixture(t, func(o *ledger.Options, _ *Config) { o.Dir = "" })
-	for _, p := range []string{"/v1/replication/segments", "/v1/replication/segments/1"} {
+	for _, p := range []string{"/v1/replication/segments", "/v1/replication/segments/1", "/v1/replication/snapshot"} {
 		if r := f.call("GET", p, ""); r.status != 404 || r.code() != "not_found" {
 			t.Errorf("%s in memory: %d %s", p, r.status, r.body)
 		}

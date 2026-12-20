@@ -39,6 +39,22 @@ current formats.
   `ledgerd_follower_bytes_applied_total`. In Go: `ledger.Options.Follower`,
   `Ledger.ApplyShipped`, `Ledger.LogTail`, `wal.Log.Mirror` and
   `internal/replica`.
+- Seeding a follower from the leader's snapshot: `GET
+  /v1/replication/snapshot` streams the newest snapshot with its number,
+  log record, the segment holding that record and its CRC-32C in
+  `Ledgerd-Snapshot-*` headers (`ledgerd_replication_snapshot_reads_total`).
+  A follower whose copy would continue in a segment the leader has dropped
+  (a new one, or one that fell behind) stages the snapshot and the log from
+  that segment in `<data>/seed/`, checks the copy with a full trial
+  recovery and only then swaps it in for its old log and snapshots; an
+  install interrupted by a crash is finished or discarded on the next
+  start, never left half done. At start this happens before the ledger
+  opens; a follower that falls behind while running closes, seeds itself
+  and serves again in the same process. Failed attempts are retried and
+  counted in `ledgerd_follower_seeds_total{result}`. Copying a stopped
+  leader's data directory is no longer needed. In Go: `Ledger.OpenSnapshot`,
+  `ledger.Seed`, `ledger.LogStart`, `wal.Create`, `wal.NewestSegment`,
+  `replica.Seed` and `Follower.Behind`.
 
 ### Performance baseline and the leader benchmark (#30)
 

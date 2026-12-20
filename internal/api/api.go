@@ -118,8 +118,8 @@ type Server struct {
 
 	mExports, mExportFailed, mExportEntries, mExportBytes *metrics.Counter
 
-	shipments              chan struct{}
-	mShipReads, mShipBytes *metrics.Counter
+	shipments                          chan struct{}
+	mShipReads, mShipBytes, mShipSnaps *metrics.Counter
 }
 
 // CheckSecrets reports whether the API keys, scoped keys and admin token
@@ -186,7 +186,8 @@ func New(cfg Config) (*Server, error) {
 	s.mExportBytes = s.m.Counter("ledgerd_export_bytes_total", "", "Bytes written by completed journal exports, manifests excluded.")
 
 	s.mShipReads = s.m.Counter("ledgerd_replication_segment_reads_total", "", "Log segment reads served to followers in full.")
-	s.mShipBytes = s.m.Counter("ledgerd_replication_shipped_bytes_total", "", "Log bytes sent to followers.")
+	s.mShipBytes = s.m.Counter("ledgerd_replication_shipped_bytes_total", "", "Log and snapshot bytes sent to followers.")
+	s.mShipSnaps = s.m.Counter("ledgerd_replication_snapshot_reads_total", "", "Snapshot files served to followers being seeded, in full.")
 
 	s.mux = http.NewServeMux()
 	s.route("GET /healthz", s.healthz, authNone)
@@ -232,6 +233,7 @@ func New(cfg Config) (*Server, error) {
 	s.route("POST /v1/reconciliations/{id}/reopen", s.reviewRecon(true), authReconcile)
 	s.route("GET /v1/replication/segments", wholeLedger(s.listSegments), authAdmin)
 	s.route("GET /v1/replication/segments/{first}", wholeLedger(s.shipSegment), authAdmin)
+	s.route("GET /v1/replication/snapshot", wholeLedger(s.shipSnapshot), authAdmin)
 	s.route("GET /v1/admin/invariants", s.invariants, authOperator)
 	s.route("POST /v1/admin/keys/reload", s.reloadKeys, authOperator)
 	s.route("/", func(http.ResponseWriter, *http.Request) error {

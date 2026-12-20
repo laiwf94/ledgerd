@@ -20,10 +20,13 @@
 // again. Failures are retried with a doubling delay up to
 // Config.MaxBackoff, so a leader that restarts is picked up again on its
 // own. A failure the follower cannot get past by asking again (its log
-// diverged from the leader's, or the leader dropped the segment it needs)
-// is retried at the longest delay and logged at error level each time. A
-// storage error, or a record the follower's state cannot apply, stops the
-// follower: its ledger reports the error and a restart recovers.
+// diverged from the leader's, or the leader refuses the key) is retried at
+// the longest delay and logged at error level each time. A segment the
+// leader has dropped stops the follower and closes Behind: its ledger must
+// be closed and the directory seeded again from the leader's snapshot
+// (Seed, seed.go). A storage error, or a record the follower's state cannot
+// apply, stops the follower: its ledger reports the error and a restart
+// recovers.
 package replica
 
 import (
@@ -103,33 +106,50 @@ func ParseLeader(s string) (string, error) {
 	return strings.TrimRight(u.String(), "/"), nil
 }
 
+// client asks the leader for log segments and snapshots.
+type client struct {
+	cfg Config
+	buf []byte
+
+	mRecords, mBytes *metrics.Counter
+}
+
+func newClient(cfg Config) *client {
+	m := cfg.Metrics
+	return &client{cfg: cfg,
+		mRecords: m.Counter("ledgerd_follower_records_applied_total", "", "Records of the leader's log a follower applied."),
+		mBytes:   m.Counter("ledgerd_follower_bytes_applied_total", "", "Bytes of the leader's log a follower appended to its own."),
+	}
+}
+
+// putFunc appends bytes of the leader's segment first, from offset, to a
+// copy of its log and returns the records appended.
+type putFunc func(first uint64, offset int64, b []byte) (int, error)
+
 // Follower runs the replication client of one ledger.
 type Follower struct {
+	*client
 	l      *ledger.Ledger
-	cfg    Config
 	ctx    context.Context
 	cancel context.CancelFunc
 	done   chan struct{}
-	buf    []byte
+	behind chan struct{}
 
 	mu      sync.Mutex
 	lastErr error
 
-	mOK, mFailed, mRecords, mBytes *metrics.Counter
+	mOK, mFailed *metrics.Counter
 }
 
-// Start begins following. l must be a follower (ledger.Options.Follower).
-func Start(l *ledger.Ledger, cfg Config) (*Follower, error) {
-	if !l.IsFollower() {
-		return nil, ledger.ErrNotFollower
-	}
+// normalize checks cfg and fills in its defaults.
+func normalize(cfg Config) (Config, error) {
 	leader, err := ParseLeader(cfg.Leader)
 	if err != nil {
-		return nil, err
+		return cfg, err
 	}
 	cfg.Leader = leader
 	if cfg.Key == "" {
-		return nil, errors.New("replica: the leader needs an API key")
+		return cfg, errors.New("replica: the leader needs an API key")
 	}
 	if cfg.Client == nil {
 		cfg.Client = &http.Client{}
@@ -149,13 +169,23 @@ func Start(l *ledger.Ledger, cfg Config) (*Follower, error) {
 	if cfg.Metrics == nil {
 		cfg.Metrics = metrics.New()
 	}
+	return cfg, nil
+}
+
+// Start begins following. l must be a follower (ledger.Options.Follower).
+func Start(l *ledger.Ledger, cfg Config) (*Follower, error) {
+	if !l.IsFollower() {
+		return nil, ledger.ErrNotFollower
+	}
+	cfg, err := normalize(cfg)
+	if err != nil {
+		return nil, err
+	}
 	m := cfg.Metrics
 	const fetchHelp = "Segment reads a follower made from its leader, by outcome."
-	f := &Follower{l: l, cfg: cfg, done: make(chan struct{}),
-		mOK:      m.Counter("ledgerd_follower_fetches_total", `result="ok"`, fetchHelp),
-		mFailed:  m.Counter("ledgerd_follower_fetches_total", `result="failed"`, fetchHelp),
-		mRecords: m.Counter("ledgerd_follower_records_applied_total", "", "Records of the leader's log a follower applied."),
-		mBytes:   m.Counter("ledgerd_follower_bytes_applied_total", "", "Bytes of the leader's log a follower appended to its own."),
+	f := &Follower{client: newClient(cfg), l: l, done: make(chan struct{}), behind: make(chan struct{}),
+		mOK:     m.Counter("ledgerd_follower_fetches_total", `result="ok"`, fetchHelp),
+		mFailed: m.Counter("ledgerd_follower_fetches_total", `result="failed"`, fetchHelp),
 	}
 	f.ctx, f.cancel = context.WithCancel(context.Background())
 	cfg.Logger.Info("following", "leader", cfg.Leader)
@@ -169,6 +199,12 @@ func (f *Follower) Close() {
 	f.cancel()
 	<-f.done
 }
+
+// Behind is closed when the leader no longer holds the segment the
+// follower's log continues in: it dropped it after a snapshot while the
+// follower was behind. The follower then stops; its ledger has to be closed
+// and the data directory seeded again (Seed) before it can follow again.
+func (f *Follower) Behind() <-chan struct{} { return f.behind }
 
 // Err returns the error of the most recent attempt, or nil if it succeeded.
 func (f *Follower) Err() error {
@@ -188,6 +224,12 @@ type errStuck struct{ error }
 
 func (e errStuck) Unwrap() error { return e.error }
 
+// errBehind marks a segment the leader has dropped: only seeding the
+// follower again from the leader's snapshot gets past it.
+type errBehind struct{ error }
+
+func (e errBehind) Unwrap() error { return e.error }
+
 func (f *Follower) run() {
 	defer close(f.done)
 	backoff := time.Duration(0)
@@ -197,12 +239,20 @@ func (f *Follower) run() {
 			f.cfg.Logger.Error("the follower stopped; restart it to recover", "error", err.Error())
 			return
 		}
-		more, err := f.fetch()
+		more, err := f.fetchNext()
 		if f.ctx.Err() != nil {
 			return
 		}
 		var wait time.Duration
+		var behind errBehind
 		switch {
+		case errors.As(err, &behind):
+			f.mFailed.Inc()
+			f.setErr(err)
+			f.cfg.Logger.Error("the follower fell behind the oldest segment its leader keeps; it stops and must be seeded again from the leader's snapshot",
+				"error", err.Error())
+			close(f.behind)
+			return
 		case err != nil:
 			f.mFailed.Inc()
 			f.setErr(err)
@@ -236,25 +286,31 @@ func (f *Follower) run() {
 	}
 }
 
-// fetch asks the leader for what follows the log's tail and applies it. It
-// reports whether there may be more to fetch at once: something arrived,
-// or the segment was sealed.
-func (f *Follower) fetch() (more bool, err error) {
+// fetchNext asks the leader for what follows the ledger's log tail and
+// applies it.
+func (f *Follower) fetchNext() (more bool, err error) {
 	tail, err := f.l.LogTail()
 	if err != nil {
 		return false, err
 	}
-	ctx, cancel := context.WithCancel(f.ctx)
+	return f.fetch(f.ctx, tail, f.l.ApplyShipped)
+}
+
+// fetch asks the leader for what follows tail and hands it to put. It
+// reports whether there may be more to fetch at once: something arrived,
+// or the segment was sealed.
+func (c *client) fetch(parent context.Context, tail wal.Tail, put putFunc) (more bool, err error) {
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	u := fmt.Sprintf("%s/v1/replication/segments/%d?offset=%d", f.cfg.Leader, tail.First, tail.Bytes)
+	u := fmt.Sprintf("%s/v1/replication/segments/%d?offset=%d", c.cfg.Leader, tail.First, tail.Bytes)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return false, err
 	}
-	req.Header.Set("Authorization", "Bearer "+f.cfg.Key)
-	watch := newWatchdog(f.cfg.IdleTimeout, cancel)
+	req.Header.Set("Authorization", "Bearer "+c.cfg.Key)
+	watch := newWatchdog(c.cfg.IdleTimeout, cancel)
 	defer watch.stop()
-	resp, err := f.cfg.Client.Do(req)
+	resp, err := c.cfg.Client.Do(req)
 	if err != nil {
 		return false, fmt.Errorf("asking the leader for segment %d at %d: %w", tail.First, tail.Bytes, err)
 	}
@@ -267,7 +323,7 @@ func (f *Follower) fetch() (more bool, err error) {
 		return false, errStuck{err}
 	}
 	body := &idleReader{r: io.LimitReader(resp.Body, end-tail.Bytes), w: watch}
-	got, err := f.apply(tail, body)
+	got, err := c.apply(tail, body, put)
 	if got.offset == end && err == nil && got.crc != crc {
 		// Every record linked up, so only unchained records (written
 		// before the chain) or a seal could differ; either way the copy
@@ -291,17 +347,17 @@ type position struct {
 
 // apply reads body and applies it in pieces of whole lines. It returns how
 // far the follower's copy got and its checksum through there.
-func (f *Follower) apply(tail wal.Tail, body io.Reader) (position, error) {
+func (c *client) apply(tail wal.Tail, body io.Reader, put putFunc) (position, error) {
 	pos := position{offset: tail.Bytes, crc: tail.CRC}
-	if f.buf == nil {
-		f.buf = make([]byte, 0, applyBytes)
+	if c.buf == nil {
+		c.buf = make([]byte, 0, applyBytes)
 	}
-	buf := f.buf[:0]
+	buf := c.buf[:0]
 	defer func() {
 		if cap(buf) <= 4*applyBytes {
-			f.buf = buf[:0]
+			c.buf = buf[:0]
 		} else {
-			f.buf = nil // a long record grew it; do not keep that much
+			c.buf = nil // a long record grew it; do not keep that much
 		}
 	}()
 	flush := func() error {
@@ -309,15 +365,15 @@ func (f *Follower) apply(tail wal.Tail, body io.Reader) (position, error) {
 		if cut == 0 {
 			return nil
 		}
-		n, err := f.l.ApplyShipped(tail.First, pos.offset, buf[:cut])
-		f.mRecords.Add(uint64(n))
+		n, err := put(tail.First, pos.offset, buf[:cut])
+		c.mRecords.Add(uint64(n))
 		if err != nil {
 			if errors.Is(err, wal.ErrShipped) {
 				return errStuck{err}
 			}
 			return err
 		}
-		f.mBytes.Add(uint64(cut))
+		c.mBytes.Add(uint64(cut))
 		pos.crc = wal.CRC32C(pos.crc, buf[:cut])
 		pos.offset += int64(cut)
 		buf = buf[:copy(buf, buf[cut:])]
@@ -382,7 +438,7 @@ func leaderError(resp *http.Response, tail wal.Tail) error {
 		tail.First, tail.Bytes, body.Error.Message)
 	switch resp.StatusCode {
 	case http.StatusGone:
-		return errStuck{fmt.Errorf("%w; the follower is behind the oldest segment the leader keeps and must be seeded again", err)}
+		return errBehind{fmt.Errorf("%w; the follower is behind the oldest segment the leader keeps and must be seeded again", err)}
 	case http.StatusNotFound, http.StatusRequestedRangeNotSatisfiable, http.StatusUnauthorized, http.StatusForbidden:
 		// The leader holds a different log, or does not accept the key.
 		return errStuck{err}

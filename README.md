@@ -177,9 +177,13 @@ $ LEDGERD_DATA_DIR=./follower LEDGERD_ADDR=:8081 LEDGERD_FOLLOW=http://localhost
 It copies the leader's log byte for byte, serves every read endpoint and
 the invariant checker, refuses writes with 421 `read_only`, writes its own
 snapshots where the leader does and resumes from its own log after a
-restart. `/readyz` reports `"role": "follower"`. A follower can start empty
-only while the leader still holds its first log segment; otherwise seed it
-with a copy of a stopped leader's data directory. See
+restart. `/readyz` reports `"role": "follower"`. When the leader no longer
+holds the log segment the follower's copy continues in (a new follower of a
+leader that has dropped old segments, or one that fell behind), the
+follower seeds itself from the leader's newest snapshot and the log from
+there on, checks the copy by recovering it, and only then replaces its own;
+a follower that falls behind while running closes and does this in place.
+See
 [docs/DESIGN.md](docs/DESIGN.md#following-the-leader).
 
 Configuration is environment variables, listed in
@@ -320,6 +324,7 @@ buckets, by key ID.
 | `POST /v1/transfers/{id}/extend` | Move a pending transfer's timeout to `{"timeout_seconds":n}` from now; it must be later than the current one. |
 | `POST /v1/transfers/{id}/reverse` | Reverse a posted transfer, fully or partly, as a new linked transfer. |
 | `GET /v1/replication/segments` | Log shipping, for followers: the log's segments oldest first (`first`, `records`, `bytes`, `crc32c`, `sealed`) with `first_index`, `next_index` and the chain `head`. `admin` key without account prefixes, since the log holds every command. |
+| `GET /v1/replication/snapshot` | The newest snapshot file, for seeding a follower, with `Ledgerd-Snapshot` (number), `-Record` (its log record), `-Segment` (the segment holding that record, where the follower's log starts) and `-Crc32c` headers. 404 before the first snapshot. Same key and limit as the segments. |
 | `GET /v1/replication/segments/{first}` | One segment's bytes exactly as on disk, from `?offset=` (default 0) to its length now, so a copy resumes where it stopped. Headers give `Ledgerd-Segment-End`, `-Records`, `-Sealed` and `-Crc32c` (CRC-32C of bytes 0 to End); only whole, durable batches are sent. 410 `segment_dropped` for a segment dropped after a snapshot, 416 `out_of_range` for an offset past the end; at most 8 run at once. |
 | `GET /v1/admin/invariants` | Run the invariant checker. Admin token, or loopback with an `admin` key without one. |
 | `POST /v1/admin/keys/reload` | Read `LEDGERD_KEY_FILE` again and swap the key set, as `SIGHUP` does; 409 `no_key_file` without one, 422 `invalid_key_file` for a file that fails a check. Admin token, or loopback with an `admin` key without one. |

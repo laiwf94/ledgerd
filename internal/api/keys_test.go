@@ -168,6 +168,7 @@ var routeCalls = []struct {
 	{"GET /v1/export", "/v1/export?format=nope", ""},
 	{"GET /v1/replication/segments", "/v1/replication/segments", ""},
 	{"GET /v1/replication/segments/{first}", "/v1/replication/segments/1", ""},
+	{"GET /v1/replication/snapshot", "/v1/replication/snapshot", ""},
 	{"GET /v1/export/key", "/v1/export/key", ""},
 	{"POST /v1/webhooks", "/v1/webhooks", `{}`},
 	{"GET /v1/webhooks", "/v1/webhooks", ""},

@@ -37,7 +37,9 @@
 //	                         <data dir>/export.key, made on first start, or a key that lasts until exit without a data dir
 //	LEDGERD_FOLLOW           the leader's base URL, such as http://leader:8080: run as a read-only follower that
 //	                         copies the leader's log, serves every read and refuses writes (421 read_only);
-//	                         needs LEDGERD_DATA_DIR
+//	                         needs LEDGERD_DATA_DIR. A follower whose copy continues in a segment the leader has
+//	                         dropped (a new one, or one stopped or behind for long) seeds itself from the
+//	                         leader's newest snapshot, at start or by closing and serving again
 //	LEDGERD_FOLLOW_KEY       API key the leader accepts with the admin permission and no account prefixes
 //	                         (required with LEDGERD_FOLLOW)
 //	LEDGERD_FOLLOW_POLL      how long a follower waits before asking again when the leader had nothing new
@@ -316,8 +318,24 @@ func utcTime(groups []string, a slog.Attr) slog.Attr {
 	return a
 }
 
-// run serves until ctx ends. ready, when set, receives the bound address.
+// errReseed ends one round of serving when a follower has fallen behind
+// the oldest segment its leader keeps and must be seeded again.
+var errReseed = errors.New("the follower must be seeded again from its leader's snapshot")
+
+// run serves until ctx ends. ready, when set, receives the bound address,
+// again each time a follower that fell behind its leader has been seeded
+// again and serves anew.
 func run(ctx context.Context, getenv func(string) string, logOut io.Writer, ready func(addr string)) error {
+	for {
+		if err := serve(ctx, getenv, logOut, ready); !errors.Is(err, errReseed) {
+			return err
+		}
+	}
+}
+
+// serve opens the ledger and serves it until ctx ends, or until a follower
+// falls behind its leader (errReseed).
+func serve(ctx context.Context, getenv func(string) string, logOut io.Writer, ready func(addr string)) error {
 	cfg, err := loadConfig(getenv)
 	if err != nil {
 		return err
@@ -332,20 +350,33 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 	}
 	reg := metrics.New()
 	start := time.Now()
-	l, err := ledger.Open(ledger.Options{Dir: cfg.dataDir, IdempotencyTTL: cfg.idemTTL, MaxBatch: cfg.maxBatch,
+	lopts := ledger.Options{Dir: cfg.dataDir, IdempotencyTTL: cfg.idemTTL, MaxBatch: cfg.maxBatch,
 		SnapshotEvery: cfg.snapEvery, SegmentBytes: cfg.segBytes, MaxAccounts: cfg.maxAccounts, MaxOpenTransfers: cfg.maxOpen,
-		MaxIdempotencyKeys: cfg.maxKeys, Follower: cfg.follow != "", Logger: log, Metrics: reg})
+		MaxIdempotencyKeys: cfg.maxKeys, Follower: cfg.follow != "", Logger: log, Metrics: reg}
+	rcfg := replica.Config{Leader: cfg.follow, Key: cfg.followKey, Poll: cfg.followPoll, Logger: log, Metrics: reg}
+	if cfg.follow != "" {
+		// A follower whose copy continues in a segment the leader has
+		// dropped starts from the leader's newest snapshot instead.
+		if _, err := replica.Seed(ctx, rcfg, lopts); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("seeding the follower: %w", err)
+		}
+	}
+	l, err := ledger.Open(lopts)
 	if err != nil {
 		return fmt.Errorf("opening ledger: %w", err)
 	}
 	defer l.Close()
+	var behind <-chan struct{} // closed when a follower falls behind; nil on a leader
 	if cfg.follow != "" {
-		fol, err := replica.Start(l, replica.Config{Leader: cfg.follow, Key: cfg.followKey, Poll: cfg.followPoll,
-			Logger: log, Metrics: reg})
+		fol, err := replica.Start(l, rcfg)
 		if err != nil {
 			return err
 		}
 		defer fol.Close() // before the ledger closes
+		behind = fol.Behind()
 	}
 	stats := l.Stats()
 	log.Info("recovered", "head", stats.Head, "accounts", stats.Accounts, "transfers", stats.Transfers,
@@ -415,14 +446,22 @@ func run(ctx context.Context, getenv func(string) string, logOut io.Writer, read
 	}
 	errc := make(chan error, 1)
 	go func() { errc <- hs.Serve(ln) }()
+	reseed := false
 	select {
 	case err := <-errc:
 		return err
 	case <-ctx.Done():
+		log.Info("shutting down")
+	case <-behind:
+		log.Warn("the follower fell behind the oldest segment its leader keeps; closing it to seed it again from the leader's snapshot")
+		reseed = true
 	}
-	log.Info("shutting down")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	// Stop taking requests first, then let the ledger finish queued commands.
-	return hs.Shutdown(shutdownCtx)
+	err = hs.Shutdown(shutdownCtx)
+	if reseed && err == nil {
+		return errReseed
+	}
+	return err
 }

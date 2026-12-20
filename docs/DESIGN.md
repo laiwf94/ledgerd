@@ -10,8 +10,9 @@ acknowledged. Throughput should not collapse to the disk's flush rate, so
 concurrent writes share each flush. It ships as one binary, uses the
 standard library only, and has safe defaults.
 
-This version does not do replication (its first part,
-[shipping the log](#shipping-the-log) to followers, is in), ledgers larger
+This version does not do replicated failover (its first parts,
+[shipping the log](#shipping-the-log) to read-only
+[followers](#following-the-leader), are in), ledgers larger
 than memory, or multi-currency entries. They are discussed under
 [Past a single writer](#past-a-single-writer) and
 [Accounts, entries and transfers](#accounts-entries-and-transfers).
@@ -654,6 +655,10 @@ A data directory holds:
   snapshot-00000000000000000042.snap
   snapshot-00000000000000000043.snap.tmp   only while a snapshot is being written
   export.key                               Ed25519 seed signing export manifests, base64, mode 0600
+  seed/                                    a follower only, while it is seeded from its leader's snapshot:
+    snapshot-00000000000000000057.snap     the leader's snapshot, and
+    wal/                                   the leader's log from the segment holding its record
+    READY                                  written once the copy has been checked; it then replaces snapshots and wal/
   wal/
     LOCK                                   flock target; holds no data
     MANIFEST                               which segments make up the log
@@ -3398,14 +3403,66 @@ any log) and asks for the bytes after its tail. A storage failure, or a
 record its state cannot apply, stops it as a failed write stops a leader:
 `/readyz` answers 503 and a restart recovers from its disk.
 
-A follower can start from an empty directory only while the leader still
-holds its first segment; otherwise its first request is 410
-`segment_dropped`, and the same happens to a follower that falls further
-behind than the leader's two kept snapshots. Until snapshots are shipped,
-seed such a follower by copying a stopped leader's data directory (or a
-verified copy of one) and starting the follower on it: the directory is a
-leader's log and snapshots, which is exactly what a follower's directory
-is.
+### Seeding a follower from the leader's snapshot
+
+A leader drops the segments behind its older kept snapshot, so a new
+follower of a leader that has done so, or one stopped or behind for longer
+than the leader's two kept snapshots, would continue its copy in a segment
+the leader no longer has (410 `segment_dropped`). Such a follower is seeded
+from the leader's newest snapshot instead: the snapshot plus the log from
+the segment holding its record on is exactly what the leader itself would
+recover from.
+
+`GET /v1/replication/snapshot` streams the newest snapshot file whose
+record the log still holds, byte for byte, with `Ledgerd-Snapshot` (its
+number), `-Record` (the index of its log record), `-Segment` (the first
+record of the segment holding that record) and `-Crc32c` (of the whole
+file) headers. Snapshot files never change once renamed into place, and
+one removed by a newer snapshot after it is opened stays readable through
+the open file, so the read takes no lock. The file holds every idempotency
+key and webhook secret, so it needs the same unscoped `admin` key as the
+log, shares the log reads' limit of 8 at once, and is counted in
+`ledgerd_replication_snapshot_reads_total` and
+`ledgerd_replication_shipped_bytes_total`.
+
+Before its ledger opens, a follower (`replica.Seed`) compares the segment
+its own copy continues in (1 for an empty directory) with the oldest one
+the leader lists. When the leader still has it nothing changes; when the
+leader cannot be asked, the follower starts from its own copy and finds out
+later. Otherwise it stages a copy in `<data>/seed/`, which is laid out as a
+data directory of its own (`ledger.Seed`):
+
+1. The snapshot is written to `seed/snapshot-<n>.snap` (temporary name,
+   fsync, rename), its length and CRC-32C checked as it arrives.
+2. `seed/wal/` is created as an empty log whose first segment starts at
+   the snapshot's segment (`wal.Create`). Like a log whose older segments
+   were dropped, its first record's link to the one before cannot be
+   checked; every later link can.
+3. The leader's segments are copied into it with `wal.Log.Mirror`, exactly
+   as a following follower copies them, until the log holds the
+   snapshot's record.
+4. A trial follower is opened on `seed/`. That is a full recovery: the
+   snapshot must read back, its record must be in the log with the same
+   journal head and chain hash, and the recovered state must keep every
+   invariant. Only a copy that recovers from that very snapshot goes on.
+5. `seed/READY` is written and fsynced; from here the staged copy wins.
+   The old `wal/` and snapshots are removed, `seed/wal` is renamed to
+   `wal/`, the staged snapshot is moved beside it, and `seed/` is removed,
+   with a directory fsync after each step.
+
+Opening a ledger first looks for `seed/`: with `READY` it redoes whatever
+of step 5 is left (every part of it can be redone), and without it removes
+`seed/`, leaving the old copy as it was. A crash therefore leaves the old
+copy or the new one, never a mix, and a copy that fails any check is
+discarded without touching the old one. A failed attempt (a response cut
+short, a damaged snapshot, a segment the leader dropped meanwhile) is
+retried with a delay doubling from the poll interval to 5 s, and counted
+in `ledgerd_follower_seeds_total{result="ok"|"failed"}`.
+
+A follower that falls behind while it runs gets 410 for its next segment.
+It stops following and logs it; the server then closes its listener,
+follower and ledger, seeds the directory as above and opens and serves
+again, in the same process. Reads are not served while it re-seeds.
 
 `ledgerd_follower_fetches_total{result="ok"|"failed"}`,
 `ledgerd_follower_records_applied_total` and
@@ -3422,7 +3479,14 @@ segment or the wrong key and require it to change nothing and say why;
 and run a leader and a follower as processes, SIGKILL the follower part
 way and require it to catch up, serve the leader's reads byte for byte
 and end with the leader's segments and a directory `ledgerd verify`
-accepts.
+accepts. Seeding is tested on a new follower and on one whose old copy the
+leader has outrun, through responses cut at random bytes and snapshots
+with a flipped byte, a wrong length, a wrong checksum or another leader's
+history, all of which must leave the old copy as it was; an install is
+stopped at every one of its removes and renames and the next start must
+hold exactly the seeded copy; and a server whose follower is cut off from
+its leader while the leader drops its segment must seed itself again and
+serve the leader's reads.
 
 ## Past a single writer
 
