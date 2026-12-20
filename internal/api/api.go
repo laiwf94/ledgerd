@@ -89,6 +89,10 @@ type Config struct {
 	RateLimit RateLimit
 	// Clock tells the rate limiter the time; time.Now when nil.
 	Clock func() time.Time
+	// ReadWait is the longest a read with min_seq waits for the ledger to
+	// reach that position before it answers 503 lagging; DefaultReadWait
+	// when zero, no wait at all when negative, at most MaxReadWait.
+	ReadWait time.Duration
 	// ExportSigner signs export manifests. When nil the server makes a
 	// random key that lasts until it stops, which only suits tests and
 	// in-memory ledgers: files exported before a restart can no longer be
@@ -117,6 +121,9 @@ type Server struct {
 	routes map[string]Permission
 
 	mExports, mExportFailed, mExportEntries, mExportBytes *metrics.Counter
+
+	readWait                 time.Duration
+	mReadWaits, mReadLagging *metrics.Counter
 
 	shipments                          chan struct{}
 	mShipReads, mShipBytes, mShipSnaps *metrics.Counter
@@ -168,6 +175,18 @@ func New(cfg Config) (*Server, error) {
 	if s.timeout <= 0 {
 		s.timeout = DefaultTimeout
 	}
+	switch {
+	case cfg.ReadWait > MaxReadWait:
+		return nil, fmt.Errorf("api: the read wait must be at most %s", MaxReadWait)
+	case cfg.ReadWait < 0:
+		s.readWait = 0
+	case cfg.ReadWait == 0:
+		s.readWait = DefaultReadWait
+	default:
+		s.readWait = cfg.ReadWait
+	}
+	s.mReadWaits = s.m.Counter("ledgerd_read_waits_total", "", "Reads with min_seq that waited for the ledger to reach it.")
+	s.mReadLagging = s.m.Counter("ledgerd_read_lagging_total", "", "Reads with min_seq answered 503 lagging because the ledger did not reach it in time.")
 	s.streams = newStreams(cfg, s.m)
 	s.exports = make(chan struct{}, MaxConcurrentExports)
 	s.shipments = make(chan struct{}, MaxConcurrentShipments)
@@ -326,11 +345,21 @@ type statusWriter struct {
 	code  int
 	info  reqInfo
 	idHdr [1]string
+	// l gives the Ledger-Seq header its position (consistency.go): seq
+	// when seqFixed, otherwise the ledger's position as the response starts.
+	l        positioner
+	seq      uint64
+	seqFixed bool
+	seqHdr   [1]string
 }
+
+// positioner is the part of the ledger a response's Ledger-Seq comes from.
+type positioner interface{ Position() uint64 }
 
 func (w *statusWriter) WriteHeader(code int) {
 	if w.code == 0 {
 		w.code = code
+		w.setSeq()
 	}
 	w.ResponseWriter.WriteHeader(code)
 }
@@ -342,6 +371,7 @@ func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 func (w *statusWriter) Write(b []byte) (int, error) {
 	if w.code == 0 {
 		w.code = http.StatusOK
+		w.setSeq()
 	}
 	return w.ResponseWriter.Write(b)
 }
@@ -440,6 +470,18 @@ func (s *Server) route(pattern string, h handler, mode authMode, bodyLimit ...in
 		}
 		if r.Method == http.MethodPost {
 			r.Body = http.MaxBytesReader(sw, r.Body, limit)
+		}
+		if mode != authNone {
+			// Admitted: the response tells the ledger's position.
+			sw.l = s.l
+			if r.Method == http.MethodGet || r.Method == http.MethodHead {
+				if err := s.awaitMinSeq(r); err != nil {
+					s.fail(sw, r, err)
+					return
+				}
+				// A read reflects at least the position before it starts.
+				sw.seq, sw.seqFixed = s.l.Position(), true
+			}
 		}
 		if err := h(sw, r); err != nil {
 			s.fail(sw, r, err)
@@ -578,7 +620,10 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 	var ae *apiError
 	var le *ledger.Error
 	var mbe *http.MaxBytesError
+	var lag *errLagging
 	switch {
+	case errors.As(err, &lag):
+		lag.write(w, r)
 	case errors.As(err, &ae):
 		writeError(w, r, ae.status, ae.code, ae.msg)
 	case errors.As(err, &mbe):
@@ -804,7 +849,7 @@ func (s *Server) readyz(w http.ResponseWriter, r *http.Request) error {
 	if s.l.IsFollower() {
 		role = "follower"
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "head": s.l.Head(), "role": role})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "head": s.l.Head(), "seq": s.l.Position(), "role": role})
 	return nil
 }
 

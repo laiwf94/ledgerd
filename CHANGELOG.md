@@ -55,6 +55,17 @@ current formats.
   leader's data directory is no longer needed. In Go: `Ledger.OpenSnapshot`,
   `ledger.Seed`, `ledger.LogStart`, `wal.Create`, `wal.NewestSegment`,
   `replica.Seed` and `Follower.Behind`.
+- Read-your-writes: every authenticated response carries `Ledger-Seq`,
+  the index of the newest log record the server's state reflects, and every
+  read endpoint takes `min_seq=N`. A follower behind N holds the read until
+  it has applied record N, for at most `LEDGERD_READ_WAIT` (default 2s, up
+  to 1m, 0 for no wait), and otherwise answers 503 with the new code
+  `lagging`, `Retry-After: 1` and its `seq`, the `min_seq` and
+  `lag_records`. Positions count log records, so writes that add no journal
+  entry, such as opening an account, are covered too. `/readyz` reports
+  `seq`. Counted in `ledgerd_read_waits_total` and
+  `ledgerd_read_lagging_total`. In Go: `Ledger.Position`,
+  `Ledger.WaitPosition` and `api.Config.ReadWait`.
 
 ### Performance baseline and the leader benchmark (#30)
 

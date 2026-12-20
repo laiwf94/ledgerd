@@ -44,6 +44,8 @@
 //	                         (required with LEDGERD_FOLLOW)
 //	LEDGERD_FOLLOW_POLL      how long a follower waits before asking again when the leader had nothing new
 //	                         (default 100ms, 1ms to 1m)
+//	LEDGERD_READ_WAIT        longest a read with min_seq waits for this server to reach that log position
+//	                         before it answers 503 lagging (default 2s, 0 to 1m; 0 answers at once)
 //	LEDGERD_LOG_LEVEL        debug, info, warn or error (default info)
 package main
 
@@ -114,6 +116,9 @@ type config struct {
 	// A follower's leader, the key it presents and its poll interval.
 	follow, followKey string
 	followPoll        time.Duration
+
+	// readWait bounds how long a read with min_seq waits; 0 not at all.
+	readWait time.Duration
 }
 
 const maxIdempotencyTTL = 30 * 24 * time.Hour
@@ -125,7 +130,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 	c := config{addr: ":8080", idemTTL: ledger.DefaultIdempotencyTTL, maxBatch: ledger.DefaultMaxBatch,
 		snapEvery: ledger.DefaultSnapshotEvery, segBytes: ledger.DefaultSegmentBytes,
 		hookTimeout: webhook.DefaultTimeout, hookBackoff: webhook.DefaultBackoffBase, hookBackoffMax: webhook.DefaultBackoffMax,
-		hookAttempts: webhook.DefaultMaxAttempts, followPoll: replica.DefaultPoll}
+		hookAttempts: webhook.DefaultMaxAttempts, followPoll: replica.DefaultPoll, readWait: api.DefaultReadWait}
 	if v := getenv("LEDGERD_ADDR"); v != "" {
 		c.addr = v
 	}
@@ -271,12 +276,28 @@ func loadConfig(getenv func(string) string) (config, error) {
 		}
 		c.followPoll = d
 	}
+	if v := getenv("LEDGERD_READ_WAIT"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 0 || d > api.MaxReadWait {
+			return c, fmt.Errorf("LEDGERD_READ_WAIT must be a duration between 0 and %s", api.MaxReadWait)
+		}
+		c.readWait = d
+	}
 	if v := getenv("LEDGERD_LOG_LEVEL"); v != "" {
 		if err := c.logLevel.UnmarshalText([]byte(v)); err != nil {
 			return c, fmt.Errorf("LEDGERD_LOG_LEVEL: %v", err)
 		}
 	}
 	return c, nil
+}
+
+// readWait turns LEDGERD_READ_WAIT into api.Config.ReadWait, where zero
+// means the default and a negative wait none.
+func readWait(d time.Duration) time.Duration {
+	if d == 0 {
+		return -1
+	}
+	return d
 }
 
 // exportSigner picks the key that signs export manifests: LEDGERD_EXPORT_KEY,
@@ -403,7 +424,7 @@ func serve(ctx context.Context, getenv func(string) string, logOut io.Writer, re
 		loadKeys = func() ([]api.KeySpec, error) { return api.LoadKeyFile(cfg.keyFile) }
 	}
 	srv, err := api.New(api.Config{Ledger: l, APIKeys: cfg.apiKeys, Keys: cfg.keys, LoadKeys: loadKeys, AdminToken: cfg.adminToken,
-		RateLimit: cfg.rateLimit, CursorSecret: cfg.cursorKey, ExportSigner: signer, Logger: log, Metrics: reg})
+		RateLimit: cfg.rateLimit, CursorSecret: cfg.cursorKey, ExportSigner: signer, Logger: log, Metrics: reg, ReadWait: readWait(cfg.readWait)})
 	if err != nil {
 		return err
 	}

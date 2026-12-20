@@ -31,19 +31,20 @@ func TestLoadConfig(t *testing.T) {
 		c.snapEvery != ledger.DefaultSnapshotEvery || c.segBytes != ledger.DefaultSegmentBytes ||
 		c.hookTimeout != webhook.DefaultTimeout || c.hookBackoff != webhook.DefaultBackoffBase || c.hookBackoffMax != webhook.DefaultBackoffMax ||
 		c.hookAttempts != webhook.DefaultMaxAttempts || !c.rateLimit.Unlimited() || c.maxAccounts != 0 || c.maxOpen != 0 || c.maxKeys != 0 ||
-		c.follow != "" || c.followPoll != replica.DefaultPoll {
+		c.follow != "" || c.followPoll != replica.DefaultPoll || c.readWait != api.DefaultReadWait || readWait(c.readWait) != api.DefaultReadWait {
 		t.Fatalf("defaults wrong: %+v", c)
 	}
 	c, err = loadConfig(env(map[string]string{"LEDGERD_API_KEYS": "k", "LEDGERD_DATA_DIR": "/d", "LEDGERD_FOLLOW": "https://leader:8443/",
-		"LEDGERD_FOLLOW_KEY": "follow-key-0123456789", "LEDGERD_FOLLOW_POLL": "250ms"}))
-	if err != nil || c.follow != "https://leader:8443" || c.followKey != "follow-key-0123456789" || c.followPoll != 250*time.Millisecond {
+		"LEDGERD_FOLLOW_KEY": "follow-key-0123456789", "LEDGERD_FOLLOW_POLL": "250ms", "LEDGERD_READ_WAIT": "0"}))
+	if err != nil || c.follow != "https://leader:8443" || c.followKey != "follow-key-0123456789" || c.followPoll != 250*time.Millisecond ||
+		c.readWait != 0 || readWait(c.readWait) >= 0 {
 		t.Fatalf("follower settings: %+v, %v", c, err)
 	}
 	c, err = loadConfig(env(map[string]string{"LEDGERD_API_KEYS": "k", "LEDGERD_ADDR": ":9", "LEDGERD_DATA_DIR": "/d",
 		"LEDGERD_ADMIN_TOKEN": "t", "LEDGERD_IDEMPOTENCY_TTL": "1h", "LEDGERD_MAX_BATCH": "1", "LEDGERD_LOG_LEVEL": "debug",
 		"LEDGERD_SNAPSHOT_EVERY": "500", "LEDGERD_SEGMENT_BYTES": "1048576", "LEDGERD_CURSOR_SECRET": "cursor-secret-0123",
 		"LEDGERD_WEBHOOK_TIMEOUT": "3s", "LEDGERD_WEBHOOK_BACKOFF": "250ms", "LEDGERD_WEBHOOK_BACKOFF_MAX": "10m", "LEDGERD_WEBHOOK_MAX_ATTEMPTS": "7",
-		"LEDGERD_RATE_LIMIT": "2.5", "LEDGERD_RATE_BURST": "10",
+		"LEDGERD_RATE_LIMIT": "2.5", "LEDGERD_RATE_BURST": "10", "LEDGERD_READ_WAIT": "750ms",
 		"LEDGERD_MAX_ACCOUNTS": "1000000", "LEDGERD_MAX_OPEN_TRANSFERS": "0", "LEDGERD_MAX_IDEMPOTENCY_KEYS": "1099511627776"}))
 	if err != nil {
 		t.Fatal(err)
@@ -52,7 +53,7 @@ func TestLoadConfig(t *testing.T) {
 		c.snapEvery != 500 || c.segBytes != 1<<20 || c.cursorKey != "cursor-secret-0123" ||
 		c.hookTimeout != 3*time.Second || c.hookBackoff != 250*time.Millisecond || c.hookBackoffMax != 10*time.Minute || c.hookAttempts != 7 ||
 		c.rateLimit != (api.RateLimit{PerSecond: 2.5, Burst: 10}) ||
-		c.maxAccounts != 1_000_000 || c.maxOpen != 0 || c.maxKeys != 1<<40 {
+		c.maxAccounts != 1_000_000 || c.maxOpen != 0 || c.maxKeys != 1<<40 || readWait(c.readWait) != 750*time.Millisecond {
 		t.Fatalf("overrides wrong: %+v", c)
 	}
 }
@@ -89,6 +90,9 @@ func TestLoadConfigErrors(t *testing.T) {
 		"LEDGERD_FOLLOW_KEY must be ":                      {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW": "http://leader", "LEDGERD_DATA_DIR": "/d", "LEDGERD_FOLLOW_KEY": "short"},
 		"LEDGERD_FOLLOW_KEY and LEDGERD_FOLLOW_POLL need":  {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW_KEY": "follow-key-0123456789"},
 		"LEDGERD_FOLLOW_KEY and LEDGERD_FOLLOW_POLL need ": {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW_POLL": "1s"},
+		"LEDGERD_READ_WAIT must be":                        {"LEDGERD_API_KEYS": "k", "LEDGERD_READ_WAIT": "2m"},
+		"LEDGERD_READ_WAIT must be ":                       {"LEDGERD_API_KEYS": "k", "LEDGERD_READ_WAIT": "-1s"},
+		"LEDGERD_READ_WAIT must be  ":                      {"LEDGERD_API_KEYS": "k", "LEDGERD_READ_WAIT": "a while"},
 		"LEDGERD_FOLLOW_POLL must be":                      {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW": "http://leader", "LEDGERD_DATA_DIR": "/d", "LEDGERD_FOLLOW_KEY": "follow-key-0123456789", "LEDGERD_FOLLOW_POLL": "2m"},
 	}
 	for want, e := range cases {

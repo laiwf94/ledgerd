@@ -3488,6 +3488,45 @@ hold exactly the seeded copy; and a server whose follower is cut off from
 its leader while the leader drops its segment must seed itself again and
 serve the leader's reads.
 
+### Reading your writes from a follower
+
+A follower is behind its leader by however long shipping and applying
+take, so a client that writes to the leader and then reads from a follower
+can miss its own write. Every response to an authenticated request
+therefore carries `Ledger-Seq`, the server's position: the index of the
+newest log record its state reflects (`Ledger.Position`). A read sent with
+`min_seq=N` is answered only from a state that reflects record N.
+
+- The position counts log records, not journal entries. Every write that
+  changes anything appends a record (a command, a rejection kept for its
+  idempotency key, an expiry, a snapshot marker), so opening an account or
+  setting a limit moves the position though it adds no entry; a journal
+  head would leave those writes invisible. It is therefore not the seq
+  that `as_of_seq` and `after_seq` take.
+- The follower's log is the leader's byte for byte, so a position names
+  the same state on both. The leader sets it after the batch holding a
+  write commits and before the write is answered, so a write's
+  `Ledger-Seq` is at or after its own record. A follower sets it after
+  applying each record, under the same lock readers take.
+- A read takes the position before its handler runs, so a read's
+  `Ledger-Seq` is a lower bound on what it saw. Passing the newest
+  `Ledger-Seq` a client has seen as `min_seq` gives it read-your-writes
+  and monotonic reads across any mix of followers and the leader.
+- A server behind `min_seq` holds the read until it reaches the position,
+  woken as records are applied (`Ledger.WaitPosition`; a channel closed
+  only when someone waits, so the writer pays one atomic load per
+  commit). It waits at most `LEDGERD_READ_WAIT` (2 s by default, 0 to 1
+  minute; 0 answers at once) and then answers 503 `lagging` with
+  `Retry-After: 1`, its position as `seq`, the asked `min_seq` and the
+  difference as `lag_records`, so the client can retry, try another
+  follower or read from the leader. Waits and timeouts are counted in
+  `ledgerd_read_waits_total` and `ledgerd_read_lagging_total`.
+- The router takes `min_seq` out of the query before the handler parses
+  it, so every read endpoint, strict query parsers and cursors included,
+  takes it unchanged; writes ignore it. Unauthenticated requests, the
+  health probes and refused requests carry no `Ledger-Seq`; `/readyz`
+  reports the position as `seq`.
+
 ## Past a single writer
 
 To survive the loss of a machine, the batch append goes behind Raft (or a

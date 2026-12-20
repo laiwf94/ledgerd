@@ -186,6 +186,15 @@ a follower that falls behind while running closes and does this in place.
 See
 [docs/DESIGN.md](docs/DESIGN.md#following-the-leader).
 
+Every authenticated response carries `Ledger-Seq`, the log position the
+server's state reflects. To read your own write from a follower, pass the
+write's `Ledger-Seq` as `min_seq` on any read: the follower waits until it
+has applied that record, up to `LEDGERD_READ_WAIT` (default 2s), or answers
+503 `lagging` with how many records it is short. Positions count log
+records, so they also cover writes that add no journal entry, such as
+opening an account. See
+[docs/DESIGN.md](docs/DESIGN.md#reading-your-writes-from-a-follower).
+
 Configuration is environment variables, listed in
 [cmd/ledgerd/main.go](cmd/ledgerd/main.go).
 
@@ -328,7 +337,7 @@ buckets, by key ID.
 | `GET /v1/replication/segments/{first}` | One segment's bytes exactly as on disk, from `?offset=` (default 0) to its length now, so a copy resumes where it stopped. Headers give `Ledgerd-Segment-End`, `-Records`, `-Sealed` and `-Crc32c` (CRC-32C of bytes 0 to End); only whole, durable batches are sent. 410 `segment_dropped` for a segment dropped after a snapshot, 416 `out_of_range` for an offset past the end; at most 8 run at once. |
 | `GET /v1/admin/invariants` | Run the invariant checker. Admin token, or loopback with an `admin` key without one. |
 | `POST /v1/admin/keys/reload` | Read `LEDGERD_KEY_FILE` again and swap the key set, as `SIGHUP` does; 409 `no_key_file` without one, 422 `invalid_key_file` for a file that fails a check. Admin token, or loopback with an `admin` key without one. |
-| `GET /healthz`, `GET /readyz`, `GET /metrics` | Liveness, readiness (fails after a storage error; gives the journal `head` and the `role`, `leader` or `follower`), Prometheus metrics. |
+| `GET /healthz`, `GET /readyz`, `GET /metrics` | Liveness, readiness (fails after a storage error; gives the journal `head`, the log position `seq` and the `role`, `leader` or `follower`), Prometheus metrics. |
 
 Listings return one page at a time. Pass `next_cursor` back unchanged with
 the same filters to get the next page; it is signed and bound to those
@@ -453,7 +462,9 @@ with stable codes: `invalid_argument` 400, `unauthenticated` / `key_expired` 401
 `transfer_expired` / `idempotency_in_progress` / `account_frozen` /
 `account_closed` 409, `failed_precondition` 412,
 `read_only` 421 (a write sent to a follower), `currency_mismatch` / `limit_exceeded` / `overflow` / `idempotency_key_reused` 422,
-`resource_exhausted` 429, `unavailable` 503, `deadline_exceeded` 504.
+`resource_exhausted` 429, `unavailable` / `lagging` 503, `deadline_exceeded` 504.
+A `lagging` error (a read whose `min_seq` the server did not reach in time)
+also gives `seq`, `min_seq` and `lag_records`.
 
 ## Verification
 

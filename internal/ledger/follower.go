@@ -86,6 +86,7 @@ func (l *Ledger) ApplyShipped(first uint64, offset int64, b []byte) (int, error)
 			break
 		}
 		applied++
+		l.setPosition(rec.Index)
 	}
 	if l.st.head() != head {
 		l.wakeEntryWaiters()

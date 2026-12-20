@@ -121,6 +121,12 @@ type Ledger struct {
 	// hookCh is closed when a commit changes a webhook endpoint, the same way.
 	hookMu sync.Mutex
 	hookCh chan struct{}
+	// pos is the position (position.go); posCh is closed when it moves
+	// while posWait says someone waits for it.
+	pos     atomic.Uint64
+	posWait atomic.Bool
+	posMu   sync.Mutex
+	posCh   chan struct{}
 
 	queue   chan *request
 	quit    chan struct{}
@@ -243,6 +249,9 @@ func Open(opts Options) (*Ledger, error) {
 		if err := l.recover(); err != nil {
 			return nil, err
 		}
+	}
+	if l.log != nil {
+		l.pos.Store(l.log.NextIndex() - 1)
 	}
 	l.pruneIdem()
 	if v := l.CheckInvariants(); len(v) > 0 {
@@ -964,6 +973,13 @@ func (l *Ledger) process(batch []*request) {
 	l.mu.Lock()
 	t.commit()
 	l.mu.Unlock()
+	if len(recs) > 0 {
+		if l.log != nil {
+			l.setPosition(l.log.NextIndex() - 1)
+		} else {
+			l.setPosition(l.pos.Load() + uint64(len(recs)))
+		}
+	}
 	if len(t.entries) > 0 {
 		l.wakeEntryWaiters()
 	}
@@ -1047,6 +1063,7 @@ func (l *Ledger) markSnapshot() *snapshot {
 	}
 	l.lastSnap, l.sinceSnap = num, 0
 	l.noteSnapIndex(num, index)
+	l.setPosition(index)
 	s := l.capture(num, now)
 	s.chain, s.chained = l.log.Head(), true // the snapshot record just appended
 	return s

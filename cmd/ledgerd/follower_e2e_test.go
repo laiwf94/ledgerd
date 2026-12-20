@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +27,25 @@ func readyHead(t *testing.T, base string) (float64, string) {
 	}
 	json.Unmarshal([]byte(body), &r)
 	return r.Head, r.Role
+}
+
+// callSeq is call that also returns the response's Ledger-Seq.
+func callSeq(t *testing.T, method, url, body string) (int, string, uint64) {
+	t.Helper()
+	req, _ := http.NewRequest(method, url, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	seq, err := strconv.ParseUint(resp.Header.Get("Ledger-Seq"), 10, 64)
+	if err != nil {
+		t.Fatalf("%s %s: Ledger-Seq: %v", method, url, err)
+	}
+	return resp.StatusCode, string(b), seq
 }
 
 // waitFor waits until the follower's journal head reaches the leader's.
@@ -107,6 +129,21 @@ func TestFollowerProcess(t *testing.T) {
 	write(30)
 	waitFor(t, leader.base, follower.base)
 	sameReads(t, leader.base, follower.base)
+
+	// Read-your-writes without waiting for the follower first: each write's
+	// Ledger-Seq, passed as min_seq, holds the follower's read until it has
+	// applied the write. Opening an account adds no journal entry, so
+	// only the position can tell the follower has it.
+	for i := 0; i < 20; i++ {
+		code, body, seq := callSeq(t, "POST", leader.base+"/v1/accounts", fmt.Sprintf(`{"id":"ryw-%d","currency":"USD","normal_balance":"debit"}`, i))
+		if code != 201 {
+			t.Fatalf("account: %d %s", code, body)
+		}
+		code, body, got := callSeq(t, "GET", fmt.Sprintf("%s/v1/accounts/ryw-%d?min_seq=%d", follower.base, i, seq), "")
+		if code != 200 || !strings.Contains(body, fmt.Sprintf(`"id":"ryw-%d"`, i)) || got < seq {
+			t.Fatalf("reading write %d at min_seq %d from the follower: %d %s (Ledger-Seq %d)", i, seq, code, body, got)
+		}
+	}
 
 	// The follower wrote a snapshot wherever the leader's log records one.
 	if snaps, _ := files(followerDir); len(snaps) == 0 {

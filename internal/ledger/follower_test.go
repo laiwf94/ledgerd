@@ -92,6 +92,9 @@ func TestFollowerMatchesTheLeader(t *testing.T) {
 				randomWorkload(t, leader, clock, r, 10)
 				ship(t, leader, follower)
 				sameState(t, "after a round", leader, follower)
+				if follower.Position() != leader.Position() {
+					t.Fatalf("follower at position %d, leader at %d", follower.Position(), leader.Position())
+				}
 				switch round {
 				case 16:
 					stop.Store(true)
