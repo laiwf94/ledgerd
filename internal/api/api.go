@@ -99,9 +99,10 @@ type Config struct {
 	// checked against GET /v1/export/key.
 	ExportSigner *export.Signer
 	// Promote, when set, serves POST /v1/admin/promote: it stops the
-	// replication client, promotes the ledger (ledger.Ledger.Promote),
-	// starts what only a leader runs and tells the old leader. When nil the
-	// endpoint promotes the ledger alone.
+	// replication client, fences the old leader and copies the rest of its
+	// log (replica.Fence, replica.CatchUp), promotes the ledger
+	// (ledger.Ledger.Promote) and starts what only a leader runs. When nil
+	// the endpoint promotes the ledger alone.
 	Promote PromoteFunc
 }
 

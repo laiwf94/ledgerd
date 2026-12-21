@@ -199,18 +199,22 @@ To replace a leader, promote a follower:
 
 ```console
 $ curl -s -X POST localhost:8081/v1/admin/promote -H "$ADMIN"
-{"role":"leader","epoch":1,"seq":4212,"old_leader":{"url":"http://localhost:8080","fenced":true}}
+{"role":"leader","epoch":1,"seq":4212,"old_leader":{"url":"http://localhost:8080","fenced":true,"caught_up":true,"records_copied":37}}
 ```
 
-The follower stops copying, appends an epoch record one past any epoch it
-has seen and takes writes from then on, webhooks included. It tells the
-old leader the new epoch (`POST /v1/replication/fence` with the follow
-key); the old leader writes it to `FENCE` in its data directory and from
-then on refuses every write with 421 `fenced`, also after a restart, while
-`/readyz` answers 503 `fenced`. An old leader that was down when the
-follower was promoted fences itself when the first replication request
-carrying the new epoch (`Ledger-Epoch`) reaches it, or when the call is
-made by hand. Remove `LEDGERD_FOLLOW` from the promoted server's
+The follower stops copying and first tells the old leader the new epoch
+(`POST /v1/replication/fence` with the follow key); the old leader writes
+it to `FENCE` in its data directory and from then on refuses every write
+with 421 `fenced`, also after a restart, while `/readyz` answers 503
+`fenced`. The follower then copies the rest of the fenced leader's log
+(`caught_up`, `records_copied`), so every write the old leader
+acknowledged is on the new leader, appends an epoch record one past any
+epoch it has seen and takes writes from then on, webhooks included. An old
+leader that cannot be reached is reported with `error`, and the follower is
+promoted with what it copied: writes the old leader acknowledged after that
+are not on the new leader. The old leader fences itself when the first
+replication request carrying the new epoch (`Ledger-Epoch`) reaches it, or
+when the call is made by hand; until then, keep clients away from it. Remove `LEDGERD_FOLLOW` from the promoted server's
 configuration before it restarts, and point the other followers at it.
 See [docs/DESIGN.md](docs/DESIGN.md#promoting-a-follower-and-fencing-the-old-leader).
 
@@ -355,7 +359,7 @@ buckets, by key ID.
 | `GET /v1/replication/snapshot` | The newest snapshot file, for seeding a follower, with `Ledgerd-Snapshot` (number), `-Record` (its log record), `-Segment` (the segment holding that record, where the follower's log starts) and `-Crc32c` headers. 404 before the first snapshot. Same key and limit as the segments. |
 | `GET /v1/replication/segments/{first}` | One segment's bytes exactly as on disk, from `?offset=` (default 0) to its length now, so a copy resumes where it stopped. Headers give `Ledgerd-Segment-End`, `-Records`, `-Sealed` and `-Crc32c` (CRC-32C of bytes 0 to End); only whole, durable batches are sent. 410 `segment_dropped` for a segment dropped after a snapshot, 416 `out_of_range` for an offset past the end; at most 8 run at once. |
 | `POST /v1/replication/fence` | `{"epoch":N}`: a leader at epoch N exists. Above this server's own epoch, it writes N to `FENCE` and refuses every write from then on (421 `fenced`). Answers `epoch`, `fenced_at` and `fenced`. Same key as the segments, which also take the caller's epoch in a `Ledger-Epoch` header, fence the same way, and give the server's epoch in `Ledger-Epoch`. |
-| `POST /v1/admin/promote` | Promote this follower to leader at a new epoch, tell the old leader and answer `role`, `epoch`, `seq` and `old_leader` (`url`, `fenced`, `error` when it could not be told). 409 `invalid_state` on a leader or a follower that has copied nothing. Admin token, or loopback with an `admin` key without one. |
+| `POST /v1/admin/promote` | Promote this follower to leader at a new epoch: fence the old leader, copy the rest of its log, then append the epoch, and answer `role`, `epoch`, `seq` and `old_leader` (`url`, `fenced`, `caught_up`, `records_copied`, `error` when it could not be fenced or copied to the end). 409 `invalid_state` on a leader or a follower that has copied nothing. Admin token, or loopback with an `admin` key without one. |
 | `GET /v1/admin/invariants` | Run the invariant checker. Admin token, or loopback with an `admin` key without one. |
 | `POST /v1/admin/keys/reload` | Read `LEDGERD_KEY_FILE` again and swap the key set, as `SIGHUP` does; 409 `no_key_file` without one, 422 `invalid_key_file` for a file that fails a check. Admin token, or loopback with an `admin` key without one. |
 | `GET /healthz`, `GET /readyz`, `GET /metrics` | Liveness, readiness (fails after a storage error; gives the journal `head`, the log position `seq`, the `role`, `leader` or `follower`, and the `epoch`; 503 `fenced` on a leader that has been replaced), Prometheus metrics. |

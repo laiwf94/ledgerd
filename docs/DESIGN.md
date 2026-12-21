@@ -3558,18 +3558,37 @@ A log starts at epoch 0. Promotion, on a follower:
 1. stops the replication client, so no more of the old leader's log
    arrives, and checks that the follower holds a log and has not stopped
    on an error;
-2. appends an `epoch` record whose epoch is one past the highest the
-   follower has seen, in its log or in a fence (below), through the same
+2. tells the old leader, at the URL it followed, of the new epoch, one
+   past the highest the follower has seen in its log or in a fence
+   (below), with `POST /v1/replication/fence` and the follow key; the old
+   leader is often down, which is why it is being replaced, so this waits
+   at most 5 s;
+3. when the old leader confirms it is fenced, copies the rest of its log
+   (`replica.CatchUp`): the same segment reads and checks as following,
+   each carrying the new epoch, until a read brings nothing new. A fenced
+   leader appends nothing more, so that read ends its log, and every
+   write it acknowledged, up to the instant the fence arrived, is now on
+   the follower. Cut responses are asked again, for at most 10 s;
+4. appends an `epoch` record with the new epoch through the same
    `wal.Log.Append` and fsync as any batch, with the journal head as
    `seq`;
-3. becomes a leader in place: the writer starts, commands are taken,
+5. becomes a leader in place: the writer starts, commands are taken,
    expiry sweeps run, snapshots are written on the leader's schedule and
    webhook delivery starts. The listener stays open throughout, and the
-   new epoch's first record is answered back as `seq`;
-4. tells the old leader, at the URL it followed, with `POST
-   /v1/replication/fence` and the follow key. The answer says whether the
-   old leader confirmed it; the old leader is often down, which is why it
-   is being replaced, and promotion does not wait for it.
+   answer gives the new epoch's first record as `seq` and, for the old
+   leader, `fenced`, `caught_up`, `records_copied` and the `error` that
+   stopped either step.
+
+Fencing before the last copy is what makes a failover lose nothing the
+old leader acknowledged while it can be reached: copying first and fencing
+after would leave a window in which the old leader acknowledges writes
+the follower never sees. Writes are refused from the fence until the epoch
+record, which is the time one last copy takes. The promotion goes on if
+the operator's request is cancelled, so it is never left between steps.
+An old leader that cannot be reached, or whose log cannot be copied to
+the end (it went down after the fence, or it dropped the segment the
+follower needed), is reported and the follower is promoted with what it
+has; see below for what that costs.
 
 The epoch record is in the log, so every follower of the new leader
 applies it and knows the epoch, and a promoted follower that restarts
@@ -3619,12 +3638,36 @@ can restart as a follower of the new leader (its fence is then below the
 log's epoch and means nothing); otherwise its unshipped records were never
 acknowledged to anyone through the new leader and it is seeded again.
 
-What promotion does not do is decide whether every write the old leader
-acknowledged reached the follower: shipping is asynchronous, so a write
-acknowledged in the last moments before the leader was lost may exist
-only on the old leader's disk. `Ledger-Seq` and the followers' positions
-(`/readyz` `seq`) show how far each follower got, and the operator
-promotes the one furthest along.
+What promotion cannot do is recover writes from an old leader it cannot
+reach: shipping is asynchronous, so a write acknowledged in the last
+moments before the leader was lost may exist only on the old leader's
+disk. If that machine can come back, start it again before promoting
+(the answer then says `caught_up`); otherwise `Ledger-Seq` and the
+followers' positions (`/readyz` `seq`) show how far each follower got,
+and the operator promotes the one furthest along. An old leader that was
+down at the promotion is not fenced until a replication request at the
+new epoch, or an operator's fence call, reaches it, so keep clients away
+from it when it comes back.
+
+**The failover drill** (`TestFailoverDrill`) runs a leader and a follower
+as processes. Eight clients write transfers, holds, posts, voids and
+reversals with idempotency keys; the leader is killed with SIGKILL with
+batches in flight, restarted on its own disk, and the same clients, which
+know nothing of the failover, go on writing to it while its follower is
+cut off from it by a partition and falls hundreds of records behind. The
+follower is then promoted with the stale clients still writing. Every
+request the old leader acknowledged, before the kill and after its
+restart, must replay on the new leader with its key and transfer ID, the
+new leader's balances must be exactly the acknowledged history, and its
+invariants must hold. From the fence on the old leader refuses every
+write with 421 `fenced`, also after two restarts; its log must end one
+record before the new leader's epoch record, every request it refused
+must be new to the new leader, and `ledgerd verify` must report it fenced
+and the new leader sound at epoch 1. `TestCatchUpAfterTheFence` does the
+same in process with responses cut at random bytes, and
+`TestCatchUpRefuses` checks that a leader is fenced by the catch-up's own
+requests and that another history, a refused key or a leader that never
+answers copies nothing.
 
 ## Past a single writer
 

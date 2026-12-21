@@ -12,6 +12,15 @@ current formats.
 
 #### Added
 
+- Promotion loses nothing a reachable old leader acknowledged: the
+  follower fences the old leader first, then copies the rest of its log
+  (`replica.CatchUp`, each request carrying the new epoch) and only then
+  appends its epoch record. The answer's `old_leader` adds `caught_up` and
+  `records_copied`. A failover drill kills a leader with SIGKILL mid-batch,
+  restarts it while stale clients keep writing to it and its follower is
+  partitioned off, promotes the follower, and proves that every
+  acknowledged request replays on the new leader and that the old leader
+  accepted nothing after the fence.
 - Manual promotion with fencing: `POST /v1/admin/promote` makes a
   follower the leader in place. It stops copying, appends an `epoch`
   record one past any epoch it has seen, takes writes, runs expiries and

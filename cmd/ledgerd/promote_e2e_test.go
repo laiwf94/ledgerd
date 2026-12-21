@@ -45,15 +45,16 @@ func TestPromoteProcess(t *testing.T) {
 		Role      string `json:"role"`
 		Epoch     uint64 `json:"epoch"`
 		OldLeader struct {
-			URL    string `json:"url"`
-			Fenced bool   `json:"fenced"`
-			Error  string `json:"error"`
+			URL      string `json:"url"`
+			Fenced   bool   `json:"fenced"`
+			CaughtUp bool   `json:"caught_up"`
+			Error    string `json:"error"`
 		} `json:"old_leader"`
 	}
 	if err := json.Unmarshal([]byte(body), &p); err != nil {
 		t.Fatal(err)
 	}
-	if p.Role != "leader" || p.Epoch != 1 || p.OldLeader.URL != leader.base || !p.OldLeader.Fenced {
+	if p.Role != "leader" || p.Epoch != 1 || p.OldLeader.URL != leader.base || !p.OldLeader.Fenced || !p.OldLeader.CaughtUp {
 		t.Fatalf("promote: %s", body)
 	}
 	if code, body := call(t, "POST", follower.base+"/v1/admin/promote", ""); code != 409 {

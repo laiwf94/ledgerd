@@ -40,8 +40,9 @@
 //	                         needs LEDGERD_DATA_DIR. A follower whose copy continues in a segment the leader has
 //	                         dropped (a new one, or one stopped or behind for long) seeds itself from the
 //	                         leader's newest snapshot, at start or by closing and serving again.
-//	                         POST /v1/admin/promote makes it the leader at a new epoch and fences the old
-//	                         leader; remove LEDGERD_FOLLOW before restarting a promoted server
+//	                         POST /v1/admin/promote fences the old leader, copies the rest of its log and makes
+//	                         this server the leader at a new epoch; remove LEDGERD_FOLLOW before restarting a
+//	                         promoted server
 //	LEDGERD_FOLLOW_KEY       API key the leader accepts with the admin permission and no account prefixes
 //	                         (required with LEDGERD_FOLLOW)
 //	LEDGERD_FOLLOW_POLL      how long a follower waits before asking again when the leader had nothing new
@@ -342,35 +343,60 @@ func utcTime(groups []string, a slog.Attr) slog.Attr {
 	return a
 }
 
-// fenceTimeout bounds telling the old leader of a promotion.
-const fenceTimeout = 5 * time.Second
+// fenceTimeout bounds telling the old leader of a promotion, and
+// catchUpTimeout copying the rest of its log once it is fenced. Both fit
+// well inside the server's write timeout, since the operator waits for the
+// answer.
+const (
+	fenceTimeout   = 5 * time.Second
+	catchUpTimeout = 10 * time.Second
+)
 
-// promoteFollower makes the follower the leader: it stops copying the old
-// leader's log, appends the new epoch, starts delivering webhooks and tells
-// the old leader, which is often down; a failure to reach it is reported,
-// not fatal, since the old leader fences itself when the first replication
-// request at the new epoch reaches it.
+// promoteFollower makes the follower the leader. It stops copying the old
+// leader's log and fences the old leader at the new epoch first; when the
+// old leader confirms, it appends nothing more, so the follower then copies
+// the rest of its log, every write the old leader acknowledged included,
+// and only then appends the epoch record and starts delivering webhooks.
+// An old leader that cannot be reached (it is often down, which is why it
+// is being replaced) is reported, not fatal: the follower is promoted with
+// what it has, and the old leader fences itself when the first replication
+// request at the new epoch reaches it. The promotion goes on if the
+// operator's request goes away, so it is never left half done.
 func promoteFollower(ctx context.Context, l *ledger.Ledger, fol *replica.Follower, rcfg replica.Config,
 	startHooks func() error, log *slog.Logger) (api.Promotion, error) {
 	if err := l.CanPromote(); err != nil {
 		return api.Promotion{}, err
 	}
 	fol.Close()
-	epoch, err := l.Promote()
+	ctx = context.WithoutCancel(ctx)
+	epoch := max(l.Epoch(), l.FencedAt()) + 1
+	p := api.Promotion{OldLeader: rcfg.Leader}
+	fctx, cancel := context.WithTimeout(ctx, fenceTimeout)
+	fenced, err := replica.Fence(fctx, rcfg, epoch)
+	cancel()
+	if err != nil {
+		p.OldLeaderError = err.Error()
+		log.Warn("the old leader could not be told of the new epoch; promoting with the log copied so far. It fences itself when a replication request at the new epoch reaches it, or with POST /v1/replication/fence",
+			"old_leader", rcfg.Leader, "epoch", epoch, "error", err.Error())
+	} else if fenced {
+		p.OldLeaderFenced = true
+		cctx, cancel := context.WithTimeout(ctx, catchUpTimeout)
+		p.Copied, err = replica.CatchUp(cctx, l, rcfg, epoch)
+		cancel()
+		if err != nil {
+			p.OldLeaderError = err.Error()
+			log.Error("the old leader is fenced but the rest of its log could not be copied; promoting with the log copied so far, so writes it acknowledged after the last record copied are not on the new leader",
+				"old_leader", rcfg.Leader, "epoch", epoch, "copied", p.Copied, "error", err.Error())
+		} else {
+			p.CaughtUp = true
+		}
+	}
+	p.Epoch, err = l.Promote()
 	if err != nil {
 		return api.Promotion{}, err
 	}
-	p := api.Promotion{Epoch: epoch, OldLeader: rcfg.Leader}
 	if err := startHooks(); err != nil {
 		log.Error("starting webhook delivery after the promotion failed; restart to deliver", "error", err.Error())
-	}
-	fctx, cancel := context.WithTimeout(ctx, fenceTimeout)
-	defer cancel()
-	p.OldLeaderFenced, err = replica.Fence(fctx, rcfg, epoch)
-	if err != nil {
-		p.OldLeaderError = err.Error()
-		log.Warn("the old leader could not be told of the new epoch; it fences itself when a replication request at the new epoch reaches it, or with POST /v1/replication/fence",
-			"old_leader", rcfg.Leader, "epoch", epoch, "error", err.Error())
 	}
 	return p, nil
 }

@@ -39,6 +39,12 @@ type Promotion struct {
 	// why it is being replaced).
 	OldLeaderFenced bool
 	OldLeaderError  string
+	// CaughtUp reports that, once the old leader was fenced, the follower
+	// copied the rest of its log before it appended the new epoch, so
+	// every write the old leader acknowledged is on the new leader. Copied
+	// is the number of records that copy brought.
+	CaughtUp bool
+	Copied   uint64
 }
 
 type promotionJSON struct {
@@ -49,9 +55,11 @@ type promotionJSON struct {
 }
 
 type oldLeaderJSON struct {
-	URL    string `json:"url"`
-	Fenced bool   `json:"fenced"`
-	Error  string `json:"error,omitempty"`
+	URL      string `json:"url"`
+	Fenced   bool   `json:"fenced"`
+	CaughtUp bool   `json:"caught_up"`
+	Copied   uint64 `json:"records_copied"`
+	Error    string `json:"error,omitempty"`
 }
 
 // promote serves POST /v1/admin/promote.
@@ -78,10 +86,10 @@ func (s *Server) promote(w http.ResponseWriter, r *http.Request) error {
 		by = c.id
 	}
 	s.log.Warn("promoted to leader", "epoch", p.Epoch, "by", by, "old_leader", p.OldLeader,
-		"old_leader_fenced", p.OldLeaderFenced, "old_leader_error", p.OldLeaderError)
+		"old_leader_fenced", p.OldLeaderFenced, "caught_up", p.CaughtUp, "records_copied", p.Copied, "old_leader_error", p.OldLeaderError)
 	out := promotionJSON{Role: "leader", Epoch: p.Epoch, Seq: s.l.Position()}
 	if p.OldLeader != "" {
-		out.OldLeader = &oldLeaderJSON{URL: p.OldLeader, Fenced: p.OldLeaderFenced, Error: p.OldLeaderError}
+		out.OldLeader = &oldLeaderJSON{URL: p.OldLeader, Fenced: p.OldLeaderFenced, CaughtUp: p.CaughtUp, Copied: p.Copied, Error: p.OldLeaderError}
 	}
 	writeJSON(w, http.StatusOK, out)
 	return nil

@@ -164,14 +164,21 @@ func TestPromoteHook(t *testing.T) {
 	res = Promotion{Epoch: 3, OldLeader: "http://old:8080", OldLeaderError: "connection refused"}
 	got := f.must(200, "POST", "/v1/admin/promote", "")
 	ol, _ := got["old_leader"].(map[string]any)
-	if got["epoch"].(float64) != 3 || ol["url"] != "http://old:8080" || ol["fenced"] != false || ol["error"] != "connection refused" {
+	if got["epoch"].(float64) != 3 || ol["url"] != "http://old:8080" || ol["fenced"] != false || ol["caught_up"] != false ||
+		ol["records_copied"] != 0.0 || ol["error"] != "connection refused" {
 		t.Fatalf("promote: %v", got)
+	}
+	res = Promotion{Epoch: 4, OldLeader: "http://old:8080", OldLeaderFenced: true, CaughtUp: true, Copied: 17}
+	got = f.must(200, "POST", "/v1/admin/promote", "")
+	ol, _ = got["old_leader"].(map[string]any)
+	if ol["fenced"] != true || ol["caught_up"] != true || ol["records_copied"] != 17.0 || ol["error"] != nil {
+		t.Fatalf("promote after catching up: %v", got)
 	}
 	res, err = Promotion{}, ledger.ErrAlreadyLeader
 	if r := f.call("POST", "/v1/admin/promote", ""); r.status != 409 || r.code() != "invalid_state" {
 		t.Fatalf("a refused promotion: %d %s", r.status, r.body)
 	}
-	if calls != 2 {
+	if calls != 3 {
 		t.Fatalf("the hook ran %d times", calls)
 	}
 	// Without a hook, a leader refuses.
