@@ -69,6 +69,8 @@ const (
 	hEnd    = "Ledgerd-Segment-End"
 	hSealed = "Ledgerd-Segment-Sealed"
 	hCRC    = "Ledgerd-Segment-Crc32c"
+
+	epochHeader = "Ledger-Epoch"
 )
 
 // Config configures a follower's replication client.
@@ -110,6 +112,9 @@ func ParseLeader(s string) (string, error) {
 type client struct {
 	cfg Config
 	buf []byte
+	// epoch, when set, gives the epoch sent in the Ledger-Epoch header: a
+	// leader behind it fences itself.
+	epoch func() uint64
 
 	mRecords, mBytes *metrics.Counter
 }
@@ -187,6 +192,7 @@ func Start(l *ledger.Ledger, cfg Config) (*Follower, error) {
 		mOK:     m.Counter("ledgerd_follower_fetches_total", `result="ok"`, fetchHelp),
 		mFailed: m.Counter("ledgerd_follower_fetches_total", `result="failed"`, fetchHelp),
 	}
+	f.epoch = l.Epoch
 	f.ctx, f.cancel = context.WithCancel(context.Background())
 	cfg.Logger.Info("following", "leader", cfg.Leader)
 	go f.run()
@@ -308,6 +314,9 @@ func (c *client) fetch(parent context.Context, tail wal.Tail, put putFunc) (more
 		return false, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.cfg.Key)
+	if c.epoch != nil {
+		req.Header.Set(epochHeader, strconv.FormatUint(c.epoch(), 10))
+	}
 	watch := newWatchdog(c.cfg.IdleTimeout, cancel)
 	defer watch.stop()
 	resp, err := c.cfg.Client.Do(req)

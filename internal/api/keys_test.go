@@ -169,6 +169,7 @@ var routeCalls = []struct {
 	{"GET /v1/replication/segments", "/v1/replication/segments", ""},
 	{"GET /v1/replication/segments/{first}", "/v1/replication/segments/1", ""},
 	{"GET /v1/replication/snapshot", "/v1/replication/snapshot", ""},
+	{"POST /v1/replication/fence", "/v1/replication/fence", `{}`},
 	{"GET /v1/export/key", "/v1/export/key", ""},
 	{"POST /v1/webhooks", "/v1/webhooks", `{}`},
 	{"GET /v1/webhooks", "/v1/webhooks", ""},
@@ -187,6 +188,7 @@ var routeCalls = []struct {
 	{"POST /v1/reconciliations/{id}/reopen", "/v1/reconciliations/nope/reopen", `{}`},
 	{"GET /v1/admin/invariants", "/v1/admin/invariants", ""},
 	{"POST /v1/admin/keys/reload", "/v1/admin/keys/reload", ""},
+	{"POST /v1/admin/promote", "/v1/admin/promote", ""},
 }
 
 func TestAdminEndpointsNeedTheAdminPermission(t *testing.T) {

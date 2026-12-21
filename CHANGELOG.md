@@ -12,6 +12,20 @@ current formats.
 
 #### Added
 
+- Manual promotion with fencing: `POST /v1/admin/promote` makes a
+  follower the leader in place. It stops copying, appends an `epoch`
+  record one past any epoch it has seen, takes writes, runs expiries and
+  snapshots and delivers webhooks, and tells the old leader with the new
+  `POST /v1/replication/fence` (same unscoped `admin` key as the log). A
+  fenced leader writes the epoch to `FENCE`, appends nothing more, not even
+  after a restart, and answers writes with 421 and the new code `fenced`
+  and `/readyz` with 503 `fenced`. Replication requests carry the
+  caller's epoch in `Ledger-Epoch` and fence a server behind it; responses
+  carry the server's. Snapshot records carry the log's epoch so it
+  survives segment drops. `/readyz` and `ledgerd verify` report the epoch
+  and the fence. Metrics `ledgerd_epoch`, `ledgerd_fenced` and
+  `ledgerd_promotions_total`. In Go: `Ledger.Promote`, `Ledger.Fence`,
+  `Ledger.Epoch`, `replica.Fence` and `api.Config.Promote`.
 - Log shipping: `GET /v1/replication/segments` lists the log's segments
   with their lengths, CRC-32C and seal state, the next index and the chain
   head; `GET /v1/replication/segments/{first}?offset=N` streams one

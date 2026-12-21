@@ -26,6 +26,9 @@ const (
 	// recSnapshot marks the point in the log a snapshot was taken at: Snap
 	// is the snapshot's number and Seq the journal head.
 	recSnapshot = "snapshot"
+	// recEpoch starts a new leader's epoch (epoch.go): Epoch is the new
+	// epoch and Seq the journal head.
+	recEpoch = "epoch"
 
 	logVersion = 1
 )
@@ -41,6 +44,9 @@ type record struct {
 	Idem    *idemField `json:"idem,omitempty"`
 	Err     *Error     `json:"err,omitempty"`
 	Snap    uint64     `json:"snap,omitempty"`
+	// Epoch is the new epoch of an epoch record, and the log's epoch at a
+	// snapshot record (omitted while it is 0).
+	Epoch uint64 `json:"epoch,omitempty"`
 }
 
 type idemField struct {

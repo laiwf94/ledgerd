@@ -98,6 +98,11 @@ type Config struct {
 	// in-memory ledgers: files exported before a restart can no longer be
 	// checked against GET /v1/export/key.
 	ExportSigner *export.Signer
+	// Promote, when set, serves POST /v1/admin/promote: it stops the
+	// replication client, promotes the ledger (ledger.Ledger.Promote),
+	// starts what only a leader runs and tells the old leader. When nil the
+	// endpoint promotes the ledger alone.
+	Promote PromoteFunc
 }
 
 // Server is the HTTP API.
@@ -124,6 +129,8 @@ type Server struct {
 
 	readWait                 time.Duration
 	mReadWaits, mReadLagging *metrics.Counter
+
+	promoteFn PromoteFunc
 
 	shipments                          chan struct{}
 	mShipReads, mShipBytes, mShipSnaps *metrics.Counter
@@ -191,6 +198,7 @@ func New(cfg Config) (*Server, error) {
 	s.exports = make(chan struct{}, MaxConcurrentExports)
 	s.shipments = make(chan struct{}, MaxConcurrentShipments)
 	s.signer = cfg.ExportSigner
+	s.promoteFn = cfg.Promote
 	if s.signer == nil {
 		seed := make([]byte, export.SeedSize)
 		_, _ = rand.Read(seed)
@@ -250,9 +258,11 @@ func New(cfg Config) (*Server, error) {
 	s.route("GET /v1/reconciliations/breaks/aging", s.reconAging, authRead)
 	s.route("POST /v1/reconciliations/{id}/confirm", s.reviewRecon(false), authReconcile)
 	s.route("POST /v1/reconciliations/{id}/reopen", s.reviewRecon(true), authReconcile)
-	s.route("GET /v1/replication/segments", wholeLedger(s.listSegments), authAdmin)
-	s.route("GET /v1/replication/segments/{first}", wholeLedger(s.shipSegment), authAdmin)
-	s.route("GET /v1/replication/snapshot", wholeLedger(s.shipSnapshot), authAdmin)
+	s.route("GET /v1/replication/segments", wholeLedger(s.epochAware(s.listSegments)), authAdmin)
+	s.route("GET /v1/replication/segments/{first}", wholeLedger(s.epochAware(s.shipSegment)), authAdmin)
+	s.route("GET /v1/replication/snapshot", wholeLedger(s.epochAware(s.shipSnapshot)), authAdmin)
+	s.route("POST /v1/replication/fence", wholeLedger(s.fence), authAdmin)
+	s.route("POST /v1/admin/promote", s.promote, authOperator)
 	s.route("GET /v1/admin/invariants", s.invariants, authOperator)
 	s.route("POST /v1/admin/keys/reload", s.reloadKeys, authOperator)
 	s.route("/", func(http.ResponseWriter, *http.Request) error {
@@ -609,8 +619,9 @@ func statusOf(c ledger.Code) int {
 		return http.StatusServiceUnavailable
 	case ledger.CodeResourceExhausted:
 		return http.StatusTooManyRequests
-	case ledger.CodeReadOnly:
-		// A follower: the request belongs on another server, the leader.
+	case ledger.CodeReadOnly, ledger.CodeFenced:
+		// A follower, or a leader that has been replaced: the request
+		// belongs on another server, the leader.
 		return http.StatusMisdirectedRequest
 	}
 	return http.StatusInternalServerError
@@ -846,10 +857,17 @@ func (s *Server) readyz(w http.ResponseWriter, r *http.Request) error {
 		return &apiError{http.StatusServiceUnavailable, "unavailable", "the ledger stopped accepting writes after a storage error; restart to recover"}
 	}
 	role := "leader"
-	if s.l.IsFollower() {
+	switch {
+	case s.l.IsFollower():
 		role = "follower"
+	case s.l.Fenced():
+		// Out of a load balancer's rotation: it would refuse every write.
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]any{
+			"code": string(ledger.CodeFenced), "message": ledger.ErrFenced.Message, "request_id": requestIDOf(r),
+			"role": "fenced", "head": s.l.Head(), "seq": s.l.Position(), "epoch": s.l.Epoch(), "fenced_at": s.l.FencedAt()}})
+		return nil
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "head": s.l.Head(), "seq": s.l.Position(), "role": role})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "head": s.l.Head(), "seq": s.l.Position(), "role": role, "epoch": s.l.Epoch()})
 	return nil
 }
 

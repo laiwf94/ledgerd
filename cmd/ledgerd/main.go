@@ -39,7 +39,9 @@
 //	                         copies the leader's log, serves every read and refuses writes (421 read_only);
 //	                         needs LEDGERD_DATA_DIR. A follower whose copy continues in a segment the leader has
 //	                         dropped (a new one, or one stopped or behind for long) seeds itself from the
-//	                         leader's newest snapshot, at start or by closing and serving again
+//	                         leader's newest snapshot, at start or by closing and serving again.
+//	                         POST /v1/admin/promote makes it the leader at a new epoch and fences the old
+//	                         leader; remove LEDGERD_FOLLOW before restarting a promoted server
 //	LEDGERD_FOLLOW_KEY       API key the leader accepts with the admin permission and no account prefixes
 //	                         (required with LEDGERD_FOLLOW)
 //	LEDGERD_FOLLOW_POLL      how long a follower waits before asking again when the leader had nothing new
@@ -63,6 +65,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -339,6 +342,39 @@ func utcTime(groups []string, a slog.Attr) slog.Attr {
 	return a
 }
 
+// fenceTimeout bounds telling the old leader of a promotion.
+const fenceTimeout = 5 * time.Second
+
+// promoteFollower makes the follower the leader: it stops copying the old
+// leader's log, appends the new epoch, starts delivering webhooks and tells
+// the old leader, which is often down; a failure to reach it is reported,
+// not fatal, since the old leader fences itself when the first replication
+// request at the new epoch reaches it.
+func promoteFollower(ctx context.Context, l *ledger.Ledger, fol *replica.Follower, rcfg replica.Config,
+	startHooks func() error, log *slog.Logger) (api.Promotion, error) {
+	if err := l.CanPromote(); err != nil {
+		return api.Promotion{}, err
+	}
+	fol.Close()
+	epoch, err := l.Promote()
+	if err != nil {
+		return api.Promotion{}, err
+	}
+	p := api.Promotion{Epoch: epoch, OldLeader: rcfg.Leader}
+	if err := startHooks(); err != nil {
+		log.Error("starting webhook delivery after the promotion failed; restart to deliver", "error", err.Error())
+	}
+	fctx, cancel := context.WithTimeout(ctx, fenceTimeout)
+	defer cancel()
+	p.OldLeaderFenced, err = replica.Fence(fctx, rcfg, epoch)
+	if err != nil {
+		p.OldLeaderError = err.Error()
+		log.Warn("the old leader could not be told of the new epoch; it fences itself when a replication request at the new epoch reaches it, or with POST /v1/replication/fence",
+			"old_leader", rcfg.Leader, "epoch", epoch, "error", err.Error())
+	}
+	return p, nil
+}
+
 // errReseed ends one round of serving when a follower has fallen behind
 // the oldest segment its leader keeps and must be seeded again.
 var errReseed = errors.New("the follower must be seeded again from its leader's snapshot")
@@ -391,8 +427,9 @@ func serve(ctx context.Context, getenv func(string) string, logOut io.Writer, re
 	}
 	defer l.Close()
 	var behind <-chan struct{} // closed when a follower falls behind; nil on a leader
+	var fol *replica.Follower
 	if cfg.follow != "" {
-		fol, err := replica.Start(l, rcfg)
+		fol, err = replica.Start(l, rcfg)
 		if err != nil {
 			return err
 		}
@@ -408,15 +445,36 @@ func serve(ctx context.Context, getenv func(string) string, logOut io.Writer, re
 		return err
 	}
 
-	if cfg.follow == "" {
-		// Only the leader delivers webhooks; a follower holds the endpoints
-		// and their progress as the leader's log records them.
-		hooks, err := webhook.Start(webhook.Options{Ledger: l, Timeout: cfg.hookTimeout, BackoffBase: cfg.hookBackoff,
+	// Only the leader delivers webhooks; a follower holds the endpoints and
+	// their progress as the leader's log records them, and starts
+	// delivering once it is promoted.
+	var leaderMu sync.Mutex // guards hooks; serializes promotions
+	var hooks *webhook.Dispatcher
+	startHooks := func() error {
+		var err error
+		hooks, err = webhook.Start(webhook.Options{Ledger: l, Timeout: cfg.hookTimeout, BackoffBase: cfg.hookBackoff,
 			BackoffMax: cfg.hookBackoffMax, MaxAttempts: cfg.hookAttempts, Logger: log, Metrics: reg})
-		if err != nil {
+		return err
+	}
+	defer func() { // before the ledger closes: a delivery in flight is sent again on the next start
+		leaderMu.Lock()
+		defer leaderMu.Unlock()
+		if hooks != nil {
+			hooks.Close()
+		}
+	}()
+	if cfg.follow == "" {
+		if err := startHooks(); err != nil {
 			return err
 		}
-		defer hooks.Close() // before the ledger closes: a delivery in flight is sent again on the next start
+	}
+	var promote api.PromoteFunc
+	if fol != nil {
+		promote = func(ctx context.Context) (api.Promotion, error) {
+			leaderMu.Lock()
+			defer leaderMu.Unlock()
+			return promoteFollower(ctx, l, fol, rcfg, startHooks, log)
+		}
 	}
 
 	var loadKeys func() ([]api.KeySpec, error)
@@ -424,7 +482,8 @@ func serve(ctx context.Context, getenv func(string) string, logOut io.Writer, re
 		loadKeys = func() ([]api.KeySpec, error) { return api.LoadKeyFile(cfg.keyFile) }
 	}
 	srv, err := api.New(api.Config{Ledger: l, APIKeys: cfg.apiKeys, Keys: cfg.keys, LoadKeys: loadKeys, AdminToken: cfg.adminToken,
-		RateLimit: cfg.rateLimit, CursorSecret: cfg.cursorKey, ExportSigner: signer, Logger: log, Metrics: reg, ReadWait: readWait(cfg.readWait)})
+		RateLimit: cfg.rateLimit, CursorSecret: cfg.cursorKey, ExportSigner: signer, Logger: log, Metrics: reg, ReadWait: readWait(cfg.readWait),
+		Promote: promote})
 	if err != nil {
 		return err
 	}

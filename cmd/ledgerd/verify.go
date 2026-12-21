@@ -148,6 +148,10 @@ func printReport(w io.Writer, r *ledger.VerifyReport) {
 		}
 		fmt.Fprintf(w, "state: replayed from %s to journal head %d: %d accounts, %d transfers, %d open pending; every invariant holds\n",
 			from, r.Head, r.Accounts, r.Transfers, r.OpenPending)
+		fmt.Fprintf(w, "epoch: %d\n", r.Epoch)
+	}
+	if r.FencedAt > r.Epoch {
+		fmt.Fprintf(w, "fenced: a leader at epoch %d replaced this one; the server refuses writes\n", r.FencedAt)
 	}
 	for _, d := range r.Repairable {
 		fmt.Fprintln(w, "repairable:", d)

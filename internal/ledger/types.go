@@ -49,6 +49,10 @@ const (
 	// CodeReadOnly refuses a command sent to a follower, which only
 	// applies what its leader logged. Writes go to the leader.
 	CodeReadOnly Code = "read_only"
+	// CodeFenced refuses a command sent to a leader that has been
+	// replaced: a follower was promoted at a higher epoch. Writes go to the
+	// new leader.
+	CodeFenced Code = "fenced"
 )
 
 // Error is a ledger error with a stable code. Errors returned while executing

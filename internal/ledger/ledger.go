@@ -150,6 +150,13 @@ type Ledger struct {
 	aging     agingCache        // open reconciliation breaks; see aging.go
 	dropMu    sync.Mutex        // serializes segment drops; tests hold it to keep segments in place
 	followMu  sync.Mutex        // a follower: held while shipped records are applied
+	// follower is set while the ledger is a follower: from Open until Promote.
+	follower atomic.Bool
+	// epoch is the log's epoch and fence the highest epoch the ledger was
+	// fenced at (epoch.go). appendMu is held across the fence check and
+	// every append, so nothing is appended once Fence returns.
+	epoch, fence atomic.Uint64
+	appendMu     sync.Mutex
 
 	// Scratch the writer keeps between batches; see process.
 	w writerScratch
@@ -158,6 +165,7 @@ type Ledger struct {
 	refused                                   refusals
 	mSnapOK, mSnapFailed, mSegDropped         *metrics.Counter
 	mCommit                                   *metrics.Histogram
+	mPromotions                               *metrics.Counter
 }
 
 type request struct {
@@ -241,6 +249,7 @@ func Open(opts Options) (*Ledger, error) {
 		idem: map[string]*idemEntry{}, inflight: map[string]*flight{}, snapIdle: make(chan struct{}, 1),
 		snapIndex: map[uint64]uint64{}}
 	l.snapIdle <- struct{}{}
+	l.follower.Store(opts.Follower)
 	if opts.Follower && opts.Dir == "" {
 		return nil, errors.New("a follower needs a data directory to copy the leader's log into")
 	}
@@ -248,6 +257,16 @@ func Open(opts Options) (*Ledger, error) {
 	if opts.Dir != "" {
 		if err := l.recover(); err != nil {
 			return nil, err
+		}
+		f, err := readFence(opts.FS, opts.Dir)
+		if err != nil {
+			l.log.Close()
+			return nil, err
+		}
+		l.fence.Store(f)
+		if l.Fenced() && !opts.Follower {
+			opts.Logger.Warn("this server was fenced by a leader at a higher epoch: it serves reads and refuses every write",
+				"epoch", l.epoch.Load(), "fenced_at", f)
 		}
 	}
 	if l.log != nil {
@@ -346,6 +365,9 @@ func (l *Ledger) recover() error {
 			if r.Seq != l.st.head() {
 				return fmt.Errorf("snapshot %d holds head %d but its log record says %d", skipTo, l.st.head(), r.Seq)
 			}
+			// The records before it, epoch records included, are skipped
+			// or gone; the snapshot record tells the epoch.
+			l.epoch.Store(r.Epoch)
 			if base.chained && base.chain != lineHash {
 				return fmt.Errorf("snapshot %d holds chain head %s but its log record hashes to %s", skipTo, base.chain, lineHash)
 			}
@@ -368,7 +390,7 @@ func (l *Ledger) recover() error {
 		if nums, err := listSnapshots(l.opts.FS, l.opts.Dir); err != nil || len(nums) > 0 {
 			return fail(fmt.Errorf("%w: the log is empty but the directory holds snapshots", wal.ErrCorrupt))
 		}
-		if l.opts.Follower {
+		if l.follower.Load() {
 			return nil // its first record will be the leader's header
 		}
 		p, _ := encodeRecord(record{Type: recHeader, Version: logVersion})
@@ -497,8 +519,13 @@ func (l *Ledger) replay(p []byte, first bool) error {
 		if r.Snap <= l.lastSnap {
 			return fmt.Errorf("snapshot %d recorded after snapshot %d", r.Snap, l.lastSnap)
 		}
+		if r.Epoch != l.epoch.Load() {
+			return fmt.Errorf("snapshot %d record says epoch %d, the log is at epoch %d", r.Snap, r.Epoch, l.epoch.Load())
+		}
 		l.lastSnap, l.sinceSnap = r.Snap, 0
 		return nil
+	case recEpoch:
+		return l.replayEpoch(r)
 	case recCmd, recExpire:
 		// Recovery runs before the writer starts, so it can use the
 		// writer's txn.
@@ -533,7 +560,7 @@ func (l *Ledger) replay(p []byte, first bool) error {
 		if seq != r.Seq {
 			return fmt.Errorf("record produced entry %d, log says %d", seq, r.Seq)
 		}
-		if l.opts.Follower {
+		if l.follower.Load() {
 			// Readers are served while a follower applies the leader's records.
 			l.mu.Lock()
 			t.commit()
@@ -552,7 +579,7 @@ func (l *Ledger) replay(p []byte, first bool) error {
 // replayIdem keeps a key met in the log. Recovery is alone with the state;
 // a follower is not.
 func (l *Ledger) replayIdem(i *Idem, e *idemEntry) {
-	if l.opts.Follower {
+	if l.follower.Load() {
 		l.idemMu.Lock()
 		defer l.idemMu.Unlock()
 	}
@@ -586,6 +613,14 @@ func (l *Ledger) registerMetrics() {
 	if l.log != nil {
 		m.Gauge("ledgerd_log_segments", "Log segments on disk, sealed and active.", func() float64 { return float64(l.log.Segments()) })
 	}
+	l.mPromotions = m.Counter("ledgerd_promotions_total", "", "Times this server was promoted from follower to leader.")
+	m.Gauge("ledgerd_epoch", "Epoch of the newest record in the log: raised by one each time a follower is promoted.", func() float64 { return float64(l.Epoch()) })
+	m.Gauge("ledgerd_fenced", "1 when a leader at a higher epoch has fenced this server, which then refuses every write.", func() float64 {
+		if l.Fenced() {
+			return 1
+		}
+		return 0
+	})
 	l.mCommit = m.Histogram("ledgerd_commit_duration_seconds", "", "Time to write and fsync one batch.")
 	m.Gauge("ledgerd_journal_head", "Sequence number of the newest journal entry.", func() float64 { return float64(l.Head()) })
 	m.Gauge("ledgerd_pending_transfers", "Open pending transfers.", func() float64 { return float64(l.Stats().OpenPending) })
@@ -703,11 +738,14 @@ func (l *Ledger) enqueue(req *request) error {
 	if l.closed {
 		return ErrClosed
 	}
-	if l.opts.Follower {
+	if l.follower.Load() {
 		return ErrReadOnly
 	}
 	if err := l.unavailable(); err != nil {
 		return err
+	}
+	if l.Fenced() {
+		return ErrFenced
 	}
 	select {
 	case l.queue <- req:
@@ -876,6 +914,10 @@ func (l *Ledger) process(batch []*request) {
 		failAll(err)
 		return
 	}
+	if l.Fenced() {
+		failAll(ErrFenced)
+		return
+	}
 	now := l.now()
 	t := l.w.txn
 	if t == nil {
@@ -959,7 +1001,16 @@ func (l *Ledger) process(batch []*request) {
 	recs = enc.records(recs)
 	if len(recs) > 0 && l.log != nil {
 		start := time.Now()
-		if err := l.log.Append(recs...); err != nil {
+		l.appendMu.Lock()
+		if l.Fenced() {
+			// Fenced while the batch ran: none of it reaches the log.
+			l.appendMu.Unlock()
+			failAll(ErrFenced)
+			return
+		}
+		err := l.log.Append(recs...)
+		l.appendMu.Unlock()
+		if err != nil {
 			l.halt(err)
 			failAll(l.unavailable())
 			return
@@ -1008,7 +1059,7 @@ func (l *Ledger) Close() error {
 	if l.log == nil {
 		return nil
 	}
-	if l.opts.Follower {
+	if l.follower.Load() {
 		// Its log must stay the leader's: it snapshots only where the
 		// leader did.
 		return l.log.Close()
@@ -1055,9 +1106,16 @@ func (l *Ledger) markSnapshot() *snapshot {
 	}
 	now := l.now()
 	num := l.lastSnap + 1
-	p, _ := encodeRecord(record{Type: recSnapshot, Time: now, Seq: l.st.head(), Snap: num})
+	l.appendMu.Lock()
+	if l.Fenced() {
+		l.appendMu.Unlock()
+		return nil
+	}
+	p, _ := encodeRecord(record{Type: recSnapshot, Time: now, Seq: l.st.head(), Snap: num, Epoch: l.epoch.Load()})
 	index := l.log.NextIndex() // the writer is the only appender
-	if err := l.log.Append(p); err != nil {
+	err := l.log.Append(p)
+	l.appendMu.Unlock()
+	if err != nil {
 		l.halt(err)
 		return nil
 	}

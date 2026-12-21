@@ -67,13 +67,17 @@ type VerifyReport struct {
 	Snapshots []SnapshotReport `json:"snapshots"` // newest first
 	// ReplayFrom is 0 when replay started at the first record of the log,
 	// otherwise the number of the snapshot it started from.
-	ReplayFrom  uint64   `json:"replay_from"`
-	Head        uint64   `json:"head"`
-	Accounts    int      `json:"accounts"`
-	Transfers   int      `json:"transfers"`
-	OpenPending int      `json:"open_pending"`
-	Damage      []string `json:"damage,omitempty"`
-	Repairable  []string `json:"repairable,omitempty"`
+	ReplayFrom  uint64 `json:"replay_from"`
+	Head        uint64 `json:"head"`
+	Accounts    int    `json:"accounts"`
+	Transfers   int    `json:"transfers"`
+	OpenPending int    `json:"open_pending"`
+	// Epoch is the epoch of the replayed log, and FencedAt the epoch in
+	// the FENCE file, if any: above Epoch, the server refuses writes.
+	Epoch      uint64   `json:"epoch"`
+	FencedAt   uint64   `json:"fenced_at,omitempty"`
+	Damage     []string `json:"damage,omitempty"`
+	Repairable []string `json:"repairable,omitempty"`
 }
 
 // Verify checks the ledger in dir without starting it and without changing
@@ -115,6 +119,11 @@ func Verify(dir string) (*VerifyReport, error) {
 	}
 	v.judgeSnapshots()
 	r := v.rep
+	if f, err := readFence(wal.OSFS{}, dir); err != nil {
+		r.Damage = append(r.Damage, err.Error())
+	} else {
+		r.FencedAt = f
+	}
 	if r.Log.Empty && len(r.Snapshots) == 0 && len(r.Repairable) == 0 {
 		return nil, fmt.Errorf("%w in %s", ErrNoLedger, dir)
 	}
@@ -295,6 +304,7 @@ func (v *verifier) pass(cands []uint64, c int) (*passResult, error) {
 				if r.Seq != res.l.st.head() {
 					return fmt.Errorf("snapshot %d holds head %d but its log record says %d", skipTo, res.l.st.head(), r.Seq)
 				}
+				res.l.epoch.Store(r.Epoch)
 				if chainOK(skipTo, h) {
 					res.matched[skipTo] = true
 				}
@@ -478,6 +488,7 @@ func (v *verifier) finish(res *passResult) {
 			v.damage("replayed state has a bad secondary index: %s", b)
 		}
 		r.Head, r.Accounts, r.Transfers, r.OpenPending = l.st.head(), len(l.st.accounts), l.st.transferCount(), l.st.open
+		r.Epoch = l.Epoch()
 	}
 }
 

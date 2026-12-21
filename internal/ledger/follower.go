@@ -32,8 +32,9 @@ var ErrReadOnly = &Error{Code: CodeReadOnly, Message: "this server is a read-onl
 // ErrNotFollower is returned by ApplyShipped on a ledger that is not a follower.
 var ErrNotFollower = errors.New("the ledger is not a follower")
 
-// IsFollower reports whether the ledger was opened as a follower.
-func (l *Ledger) IsFollower() bool { return l.opts.Follower }
+// IsFollower reports whether the ledger is a follower: it was opened as one
+// and has not been promoted.
+func (l *Ledger) IsFollower() bool { return l.follower.Load() }
 
 // LogTail returns where the ledger's log ends: its newest segment, that
 // segment's length and checksum, the next record's index and the head. A
@@ -56,11 +57,11 @@ func (l *Ledger) LogTail() (wal.Tail, error) {
 // as a failed write stops a leader: Err reports it and a restart recovers
 // from what is on disk.
 func (l *Ledger) ApplyShipped(first uint64, offset int64, b []byte) (int, error) {
-	if !l.opts.Follower {
-		return 0, ErrNotFollower
-	}
 	l.followMu.Lock()
 	defer l.followMu.Unlock()
+	if !l.follower.Load() {
+		return 0, ErrNotFollower
+	}
 	l.closeMu.RLock()
 	closed := l.closed
 	l.closeMu.RUnlock()

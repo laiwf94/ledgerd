@@ -259,8 +259,9 @@ Records are `header` (format version), `cmd` (an accepted command with the
 time it ran, the ID or, for a batch, IDs it generated and the entry
 sequence it produced),
 `expire` (a timeout released a reservation), `reject` (a refused command
-that carried an idempotency key, with its error) and `snapshot` (the point a
-snapshot was taken at, below). Replay runs each `cmd`
+that carried an idempotency key, with its error), `snapshot` (the point a
+snapshot was taken at, below) and `epoch` (a follower was promoted to
+leader; see [promoting a follower](#promoting-a-follower-and-fencing-the-old-leader)). Replay runs each `cmd`
 through the same code at the recorded time, so the rebuilt state is
 identical, and it checks that each record produces the sequence number the
 log says it did. Expiries are records of their own, so recovery never
@@ -655,6 +656,8 @@ A data directory holds:
   snapshot-00000000000000000042.snap
   snapshot-00000000000000000043.snap.tmp   only while a snapshot is being written
   export.key                               Ed25519 seed signing export manifests, base64, mode 0600
+  FENCE                                    only on a leader that a promoted follower replaced: the newer epoch
+  FENCE.tmp                                only while FENCE is replaced
   seed/                                    a follower only, while it is seeded from its leader's snapshot:
     snapshot-00000000000000000057.snap     the leader's snapshot, and
     wal/                                   the leader's log from the segment holding its record
@@ -690,7 +693,20 @@ in the log.
 | `cmd` | `time`, `cmd` (the command as accepted), `seq` (last entry it produced, if any), `id` (the ID it generated for a new transfer or reversal), `ids` (the IDs it generated for a batch's transfers, in order), `idem` (`scope`, `key`, request `hash`) if it had a key | a command is accepted |
 | `reject` | `time`, `idem`, `err` (`code`, `message`, and `item`, the refused transfer's index, for a batch) | a command with an idempotency key is refused |
 | `expire` | `time`, `id`, `seq` | a pending transfer times out |
-| `snapshot` | `time`, `snap` (snapshot number), `seq` (journal head) | a snapshot is taken |
+| `snapshot` | `time`, `snap` (snapshot number), `seq` (journal head), `epoch` (the log's epoch, omitted while 0) | a snapshot is taken |
+| `epoch` | `time`, `seq` (journal head), `epoch` (the new epoch, one past any the follower had seen) | a follower is promoted to leader |
+
+**Fence** (`FENCE`). Text, replaced atomically like the manifest:
+
+```text
+ledgerd-fence 1
+<epoch, a positive integer without leading zeros>
+crc <crc32c of the two lines above>
+```
+
+A damaged fence file stops the server from starting and makes `ledgerd
+verify` report the directory damaged: it records that a newer leader
+exists, so guessing past it could let an old leader write again.
 
 **Manifest** (`wal/MANIFEST`). Text:
 
@@ -3526,6 +3542,89 @@ newest log record its state reflects (`Ledger.Position`). A read sent with
   takes it unchanged; writes ignore it. Unauthenticated requests, the
   health probes and refused requests carry no `Ledger-Seq`; `/readyz`
   reports the position as `seq`.
+
+## Promoting a follower and fencing the old leader
+
+When the leader is lost, or must be retired, an operator promotes a
+follower: `POST /v1/admin/promote`, with the admin token like the other
+`/v1/admin` endpoints. Promotion is manual on purpose: deciding that a
+leader is gone is the hard part of failover, and an automatic rule that
+gets it wrong makes two leaders. What the server guarantees is that,
+however the decision is made, the two can never both append.
+
+Each leader writes at an **epoch**, a number that only grows along a log.
+A log starts at epoch 0. Promotion, on a follower:
+
+1. stops the replication client, so no more of the old leader's log
+   arrives, and checks that the follower holds a log and has not stopped
+   on an error;
+2. appends an `epoch` record whose epoch is one past the highest the
+   follower has seen, in its log or in a fence (below), through the same
+   `wal.Log.Append` and fsync as any batch, with the journal head as
+   `seq`;
+3. becomes a leader in place: the writer starts, commands are taken,
+   expiry sweeps run, snapshots are written on the leader's schedule and
+   webhook delivery starts. The listener stays open throughout, and the
+   new epoch's first record is answered back as `seq`;
+4. tells the old leader, at the URL it followed, with `POST
+   /v1/replication/fence` and the follow key. The answer says whether the
+   old leader confirmed it; the old leader is often down, which is why it
+   is being replaced, and promotion does not wait for it.
+
+The epoch record is in the log, so every follower of the new leader
+applies it and knows the epoch, and a promoted follower that restarts
+reads it back. Every `snapshot` record carries the log's epoch, so
+recovery and `ledgerd verify` know it from the snapshot record they start
+at once the segment holding the `epoch` record is dropped; replay checks
+that each `epoch` record raises the epoch and that each `snapshot`
+record's epoch is the log's, and refuses the log otherwise.
+
+**Fencing.** A server told of an epoch above its own (`Ledger.Fence`)
+writes it to `FENCE` in its data directory (temporary file, fsync, rename,
+directory fsync) and from then on appends nothing: no command, no expiry,
+and not the snapshot record a clean shutdown writes. The check and every
+append of the writer happen under one mutex, which a batch takes only
+around its append, so once Fence returns no batch can reach the log; a
+batch that was executing when the fence arrived is refused whole, and none
+of its writes was acknowledged. Writes get 421 `fenced`, `/readyz`
+answers 503 `fenced` so a load balancer takes the server out of rotation,
+and reads, the replication endpoints and the invariant checker keep
+working. `Open` reads `FENCE` back, so a restart keeps the fence; a fence
+file that does not read back stops the server rather than let it guess.
+Should writing the file fail, the server stays fenced in memory until it
+stops. `ledgerd_epoch`, `ledgerd_fenced` and `ledgerd_promotions_total`
+report the state.
+
+An old leader learns of the new epoch from whoever reaches it first with
+it: the promoting server, an operator calling `POST
+/v1/replication/fence` by hand, or any replication request. The follower
+client sends its own epoch in a `Ledger-Epoch` header on every segment
+request, and the replication endpoints fence a server whose epoch is
+lower before they answer. So a promoted server restarted by mistake with
+`LEDGERD_FOLLOW` still pointing at its old leader fences that leader with
+its first request, and then refuses the old leader's log, which no longer
+continues its own (the records after its copy diverge, so the chain links
+do not match). Only an unscoped `admin` key can fence, as only it can read
+the log.
+
+**After a promotion.** Remove `LEDGERD_FOLLOW` from the promoted server's
+configuration before it next restarts. A follower whose copy is at or
+behind the point where the promoted follower stopped copying continues
+unchanged when pointed at the new leader: the new leader's log is the old
+one up to there, then the epoch record. A follower that had copied further
+holds records the new leader never had; its log has diverged and it must
+be seeded again from an empty directory. The fenced old leader is in the
+same position: if every record it wrote reached the promoted follower, it
+can restart as a follower of the new leader (its fence is then below the
+log's epoch and means nothing); otherwise its unshipped records were never
+acknowledged to anyone through the new leader and it is seeded again.
+
+What promotion does not do is decide whether every write the old leader
+acknowledged reached the follower: shipping is asynchronous, so a write
+acknowledged in the last moments before the leader was lost may exist
+only on the old leader's disk. `Ledger-Seq` and the followers' positions
+(`/readyz` `seq`) show how far each follower got, and the operator
+promotes the one furthest along.
 
 ## Past a single writer
 
