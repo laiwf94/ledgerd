@@ -12,6 +12,17 @@ current formats.
 
 #### Added
 
+- Replication lag metrics and alerts: a follower reads the leader's
+  position from every segment read (`Ledger-Seq` and the segment's
+  records) and exposes `ledgerd_follower_lag_records`,
+  `ledgerd_follower_lag_seconds` (time since it last held everything the
+  leader had; it keeps growing while the leader does not answer) and
+  `ledgerd_follower_leader_seq`, removed once it is promoted, plus the
+  histogram `ledgerd_follower_apply_seconds`. New
+  `examples/prometheus/replication.rules.yml` records shipping throughput
+  and alerts on a lagging follower, failing fetches, slow applies and
+  reads answered `lagging`; a test checks every metric it names. In Go:
+  `replica.Follower.Lag`.
 - Promotion loses nothing a reachable old leader acknowledged: the
   follower fences the old leader first, then copies the rest of its log
   (`replica.CatchUp`, each request carrying the new epoch) and only then

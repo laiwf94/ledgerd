@@ -1,0 +1,84 @@
+# Prometheus rules for ledgerd followers and the leaders they copy from.
+# Load with rule_files: in prometheus.yml. Every metric named here is checked
+# against a running leader and follower by internal/replica/lag_test.go.
+#
+# The lag series exist only on a running follower: a promoted server drops
+# them, so it raises no lag alert. ledgerd_follower_lag_seconds keeps
+# growing while the leader does not answer or the follower has stopped, so
+# it is the one to page on; ledgerd_follower_lag_records only moves when an
+# answer arrives.
+groups:
+  - name: ledgerd-replication-throughput
+    rules:
+      # Shipping throughput, as the leader sends it and as each follower
+      # takes it.
+      - record: ledgerd:replication_shipped_bytes:rate1m
+        expr: rate(ledgerd_replication_shipped_bytes_total[1m])
+      - record: ledgerd:follower_applied_bytes:rate1m
+        expr: rate(ledgerd_follower_bytes_applied_total[1m])
+      - record: ledgerd:follower_applied_records:rate1m
+        expr: rate(ledgerd_follower_records_applied_total[1m])
+      # The time one shipped piece (one fsync) takes to apply, 99th percentile.
+      - record: ledgerd:follower_apply_seconds:p99_5m
+        expr: histogram_quantile(0.99, sum by (instance, le) (rate(ledgerd_follower_apply_seconds_bucket[5m])))
+
+  - name: ledgerd-replication-alerts
+    rules:
+      - alert: LedgerdFollowerLagging
+        expr: ledgerd_follower_lag_seconds > 30
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "Follower {{ $labels.instance }} is {{ $value | humanizeDuration }} behind its leader"
+          description: >-
+            The follower has not held everything its leader had for more than 30 seconds.
+            Reads with min_seq will wait and then answer 503 lagging. Check that the leader
+            answers, the follow key is accepted and the follower's disk keeps up.
+
+      - alert: LedgerdFollowerRecordsBehind
+        expr: ledgerd_follower_lag_records > 10000
+        for: 5m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Follower {{ $labels.instance }} is {{ $value }} records behind its leader"
+          description: >-
+            The follower is applying more slowly than the leader writes. Compare
+            ledgerd:follower_applied_records:rate1m with the leader's write rate and
+            ledgerd:follower_apply_seconds:p99_5m with the leader's flush time.
+
+      - alert: LedgerdFollowerFetchesFailing
+        expr: >-
+          rate(ledgerd_follower_fetches_total{result="failed"}[5m]) > 0
+          and rate(ledgerd_follower_fetches_total{result="ok"}[5m]) == 0
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Follower {{ $labels.instance }} cannot read its leader's log"
+          description: >-
+            Every segment read for 5 minutes failed. The follower logs the reason at warn
+            or error level: an unreachable leader, a refused key or a diverged log.
+
+      - alert: LedgerdFollowerApplySlow
+        expr: ledgerd:follower_apply_seconds:p99_5m > 0.5
+        for: 10m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Follower {{ $labels.instance }} takes {{ $value | humanizeDuration }} to apply a piece of log (p99)"
+          description: >-
+            Each piece is one write and one fsync. A slow disk on the follower makes it
+            fall behind under load.
+
+      - alert: LedgerdReadsLagging
+        expr: rate(ledgerd_read_lagging_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warn
+        annotations:
+          summary: "{{ $labels.instance }} answers reads with min_seq 503 lagging"
+          description: >-
+            Clients asking for their own writes are being turned away because the server
+            did not reach the position in LEDGERD_READ_WAIT. Look at ledgerd_follower_lag_seconds.

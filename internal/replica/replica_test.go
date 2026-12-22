@@ -34,6 +34,12 @@ type leaderNode struct {
 // between the network and the API, to break responses.
 func newLeader(t *testing.T, opts ledger.Options, wrap func(http.Handler) http.Handler) *leaderNode {
 	t.Helper()
+	return newLeaderWithMetrics(t, opts, wrap, nil)
+}
+
+// newLeaderWithMetrics is newLeader with the API's metrics in reg.
+func newLeaderWithMetrics(t *testing.T, opts ledger.Options, wrap func(http.Handler) http.Handler, reg *metrics.Registry) *leaderNode {
+	t.Helper()
 	if opts.Dir == "" {
 		opts.Dir = t.TempDir()
 	}
@@ -43,7 +49,7 @@ func newLeader(t *testing.T, opts ledger.Options, wrap func(http.Handler) http.H
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { l.Close() })
-	s, err := api.New(api.Config{Ledger: l, APIKeys: []string{key}})
+	s, err := api.New(api.Config{Ledger: l, APIKeys: []string{key}, Metrics: reg})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,9 +137,11 @@ func caughtUp(t *testing.T, leader, follower *ledger.Ledger) {
 	want, _ := leader.LogStatus()
 	deadline := time.Now().Add(20 * time.Second)
 	for {
-		// The log moves first, then the state applies what it took.
+		// The log moves first, then the state applies what it took; the
+		// position covers records that add no journal entry.
 		got, _ := follower.LogTail()
-		if got.Next == want.Next && got.Head == want.Head && follower.Head() == leader.Head() {
+		if got.Next == want.Next && got.Head == want.Head && follower.Head() == leader.Head() &&
+			follower.Position() == leader.Position() {
 			break
 		}
 		if time.Now().After(deadline) {

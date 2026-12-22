@@ -3543,6 +3543,50 @@ newest log record its state reflects (`Ledger.Position`). A read sent with
   health probes and refused requests carry no `Ledger-Seq`; `/readyz`
   reports the position as `seq`.
 
+### Replication lag
+
+A follower's position names the same record on its leader, so lag is
+counted in records and measured against what the leader itself reports.
+Every segment read is answered with the leader's `Ledger-Seq` (taken
+before the handler runs) and the records of the segment up to the end it
+sends; the larger of the two is the leader's position as of that answer.
+`replica.Follower.Lag` and three gauges report:
+
+- `ledgerd_follower_lag_records`: the leader's position in the newest
+  answer less the follower's position now. It falls as the follower
+  applies what the answer carried, so it is exact while the leader
+  answers and stays at the last figure while it does not.
+- `ledgerd_follower_lag_seconds`: how long ago the follower last held
+  every record the leader had. Each answer for the leader's newest
+  segment (an unsealed one, so nothing comes after it) is a claim that
+  the leader had at most that position when the request was sent: the
+  segment is read after the request arrives and the leader's state never
+  runs ahead of its log. Once the follower's position reaches it, the
+  follower is known to have been in sync at the request's send time. The
+  figure is the time since the newest such moment, so it never
+  understates how stale the follower's reads are. A follower that keeps
+  up reads about one poll interval plus a round trip; one whose leader
+  is unreachable, refuses it, or that stopped on an error reads more with
+  every second. That makes it the one to alert on; before the first
+  answer it counts from the follower's start.
+- `ledgerd_follower_leader_seq`: the leader's position in the newest
+  answer.
+
+The three are exposed only while a follower runs: closing it, as
+promotion does, removes them, so a promoted server raises no lag alert.
+`ledgerd_follower_apply_seconds` is a histogram of each
+`Ledger.ApplyShipped` call, one write, one fsync and the records' apply,
+of up to 1 MiB; shipping throughput is the rate of
+`ledgerd_follower_records_applied_total`,
+`ledgerd_follower_bytes_applied_total` and, on the leader,
+`ledgerd_replication_shipped_bytes_total`. The recording rules and alerts
+in `examples/prometheus/replication.rules.yml` are checked against a
+running leader and follower by `internal/replica/lag_test.go`, which also
+holds a follower under a steady 2,000 transfers a second to under a
+second of lag (it measures about 10 ms with the race detector), stalls the
+leader's bodies to see exactly the records held back and a staleness that
+grows, and sees both fall to nothing once the bodies flow.
+
 ## Promoting a follower and fencing the old leader
 
 When the leader is lost, or must be retired, an operator promotes a

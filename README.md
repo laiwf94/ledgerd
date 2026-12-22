@@ -195,6 +195,20 @@ records, so they also cover writes that add no journal entry, such as
 opening an account. See
 [docs/DESIGN.md](docs/DESIGN.md#reading-your-writes-from-a-follower).
 
+A follower measures its lag from the leader's position in every answer:
+`ledgerd_follower_lag_records` (records short of the leader),
+`ledgerd_follower_lag_seconds` (seconds since it last held everything the
+leader had; about one poll interval when keeping up, and growing while the
+leader does not answer) and `ledgerd_follower_leader_seq`, gone once the
+follower is promoted. `ledgerd_follower_apply_seconds` times each piece of
+shipped log it makes durable and applies, and the
+`ledgerd_follower_{records,bytes}_applied_total` and leader-side
+`ledgerd_replication_shipped_bytes_total` counters give shipping
+throughput. [examples/prometheus/replication.rules.yml](examples/prometheus/replication.rules.yml)
+has recording rules for the throughput and alerts for a lagging follower,
+failing fetches, slow applies and reads answered `lagging`. See
+[docs/DESIGN.md](docs/DESIGN.md#replication-lag).
+
 To replace a leader, promote a follower:
 
 ```console
@@ -652,12 +666,13 @@ internal/money     currency table, checked arithmetic, exact decimal parsing
 internal/wal       checksummed, hash-chained append-only log in sealed segments: batched append, replay, segment drop, shipping and mirroring
 internal/ledger    accounts, transfers, journal, writer with group commit, idempotency, snapshots, queries, invariants
 internal/recon     statement CSV parser and matcher
-internal/replica   follower: copies the leader's log over HTTP and applies it
+internal/replica   follower: copies the leader's log over HTTP, applies it and measures its lag
 internal/webhook   webhook dispatcher: signed deliveries, retries with backoff, dead letters
 internal/api       HTTP API, auth, errors, logging, metrics wiring
 internal/metrics   Prometheus text exposition
 examples/demo.sh   walkthrough against a running server
 examples/webhook   webhook receiver: verifies signatures, applies each entry once across crashes
+examples/prometheus recording rules and alerts for replication lag and throughput
 ```
 
 ## License

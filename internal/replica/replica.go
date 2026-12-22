@@ -69,8 +69,10 @@ const (
 	hEnd    = "Ledgerd-Segment-End"
 	hSealed = "Ledgerd-Segment-Sealed"
 	hCRC    = "Ledgerd-Segment-Crc32c"
+	hCount  = "Ledgerd-Segment-Records"
 
 	epochHeader = "Ledger-Epoch"
+	seqHeader   = "Ledger-Seq"
 )
 
 // Config configures a follower's replication client.
@@ -116,7 +118,12 @@ type client struct {
 	// leader behind it fences itself.
 	epoch func() uint64
 
+	// answered, when set, is told what each segment read's headers say of
+	// the leader (lag.go), with the time the request was sent.
+	answered func(sent time.Time, a answer)
+
 	mRecords, mBytes *metrics.Counter
+	mApply           *metrics.Histogram
 }
 
 func newClient(cfg Config) *client {
@@ -124,6 +131,8 @@ func newClient(cfg Config) *client {
 	return &client{cfg: cfg,
 		mRecords: m.Counter("ledgerd_follower_records_applied_total", "", "Records of the leader's log a follower applied."),
 		mBytes:   m.Counter("ledgerd_follower_bytes_applied_total", "", "Bytes of the leader's log a follower appended to its own."),
+		mApply: m.Histogram("ledgerd_follower_apply_seconds", "",
+			"Time a follower took to make one piece of shipped log durable and apply its records (one fsync each)."),
 	}
 }
 
@@ -142,6 +151,7 @@ type Follower struct {
 
 	mu      sync.Mutex
 	lastErr error
+	lag     lagState
 
 	mOK, mFailed *metrics.Counter
 }
@@ -193,6 +203,9 @@ func Start(l *ledger.Ledger, cfg Config) (*Follower, error) {
 		mFailed: m.Counter("ledgerd_follower_fetches_total", `result="failed"`, fetchHelp),
 	}
 	f.epoch = l.Epoch
+	f.lag.synced = time.Now()
+	f.answered = f.leaderAnswered
+	f.registerLag(m)
 	f.ctx, f.cancel = context.WithCancel(context.Background())
 	cfg.Logger.Info("following", "leader", cfg.Leader)
 	go f.run()
@@ -204,6 +217,9 @@ func Start(l *ledger.Ledger, cfg Config) (*Follower, error) {
 func (f *Follower) Close() {
 	f.cancel()
 	<-f.done
+	f.mu.Lock()
+	f.lag.closed = true
+	f.mu.Unlock()
 }
 
 // Behind is closed when the leader no longer holds the segment the
@@ -246,6 +262,7 @@ func (f *Follower) run() {
 			return
 		}
 		more, err := f.fetchNext()
+		f.Lag() // note a catch-up the answer showed, even if nobody scrapes
 		if f.ctx.Err() != nil {
 			return
 		}
@@ -319,6 +336,7 @@ func (c *client) fetch(parent context.Context, tail wal.Tail, put putFunc) (more
 	}
 	watch := newWatchdog(c.cfg.IdleTimeout, cancel)
 	defer watch.stop()
+	sent := time.Now()
 	resp, err := c.cfg.Client.Do(req)
 	if err != nil {
 		return false, fmt.Errorf("asking the leader for segment %d at %d: %w", tail.First, tail.Bytes, err)
@@ -330,6 +348,9 @@ func (c *client) fetch(parent context.Context, tail wal.Tail, put putFunc) (more
 	end, sealed, crc, err := segmentHeaders(resp.Header, tail)
 	if err != nil {
 		return false, errStuck{err}
+	}
+	if c.answered != nil {
+		c.answered(sent, readAnswer(resp.Header, tail.First, sealed))
 	}
 	body := &idleReader{r: io.LimitReader(resp.Body, end-tail.Bytes), w: watch}
 	got, err := c.apply(tail, body, put)
@@ -374,7 +395,9 @@ func (c *client) apply(tail wal.Tail, body io.Reader, put putFunc) (position, er
 		if cut == 0 {
 			return nil
 		}
+		start := time.Now()
 		n, err := put(tail.First, pos.offset, buf[:cut])
+		c.mApply.Observe(time.Since(start))
 		c.mRecords.Add(uint64(n))
 		if err != nil {
 			if errors.Is(err, wal.ErrShipped) {
