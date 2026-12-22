@@ -12,6 +12,17 @@ current formats.
 
 #### Added
 
+- A leader and two followers in Docker Compose
+  (`examples/replication/compose.yml`, whom each node follows set by
+  `NODEn_FOLLOWS`) and a failover drill against them
+  (`examples/replication/drill.sh`): read-your-writes on both followers,
+  `node2` promoted while a client writes to `node1`, every write `node1`
+  acknowledged found on `node2` and replayed by its idempotency key,
+  `node1` fenced across a restart, the cluster rebuilt around `node2`
+  (`node3` repointed, `node1` back as a follower, `node2` restarted
+  without `LEDGERD_FOLLOW`), and the same log, balances and invariants on
+  all three with `ledgerd verify` passing on each volume. CI runs it as
+  the `replication-drill` job.
 - Replication lag metrics and alerts: a follower reads the leader's
   position from every segment read (`Ledger-Seq` and the segment's
   records) and exposes `ledgerd_follower_lag_records`,

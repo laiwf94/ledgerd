@@ -38,6 +38,17 @@ jobs:
       - name: Vulnerabilities
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
 
+  # A leader and two followers in Docker Compose, built from this commit:
+  # read-your-writes on both followers, a promotion while a client writes,
+  # the cluster rebuilt around the new leader, and every node checked.
+  replication-drill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Failover drill
+        run: examples/replication/drill.sh
+
   # The log syncs differently on macOS (F_FULLFSYNC, no preallocation), so
   # its tests also run there, and the flush cost is measured on both.
   macos:

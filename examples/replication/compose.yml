@@ -1,0 +1,69 @@
+# A leader and two followers, for trying replication and rehearsing a
+# failover. examples/replication/drill.sh starts it, writes through the
+# leader, reads its writes back from both followers, promotes node2 while a
+# client is writing, and rebuilds the cluster around the new leader.
+#
+#   docker compose -f examples/replication/compose.yml up -d --build
+#
+# The nodes are named, not given roles: which one leads is configuration.
+# NODEn_FOLLOWS is the URL node n follows, and empty makes it a leader; .env
+# beside this file starts node1 as the leader and the others following it.
+# After a promotion, recreate the nodes with new values set in the shell, e.g.
+#
+#   NODE2_FOLLOWS= NODE3_FOLLOWS=http://node2:8080 \
+#     docker compose -f examples/replication/compose.yml up -d node2 node3
+#
+# The key, token and cursor secret are published here, so use them for this
+# example only. Ports are bound to 127.0.0.1. Data lives in the volumes node1-data,
+# node2-data and node3-data until `down -v`.
+
+x-node: &node
+  build:
+    context: ../..
+  image: ledgerd:replication-example
+  restart: unless-stopped
+  stop_grace_period: 30s
+
+x-env: &env
+  LEDGERD_API_KEYS: drill-key-0123456789
+  LEDGERD_ADMIN_TOKEN: drill-admin-token-0123
+  LEDGERD_CURSOR_SECRET: drill-cursor-secret-0123
+  # Small segments and frequent snapshots, so a short drill seals segments,
+  # writes snapshots and drops old segments as a long-running cluster does.
+  LEDGERD_SEGMENT_BYTES: "262144"
+  LEDGERD_SNAPSHOT_EVERY: "100"
+  LEDGERD_READ_WAIT: 5s
+
+services:
+  node1:
+    <<: *node
+    environment:
+      <<: *env
+      LEDGERD_FOLLOW: ${NODE1_FOLLOWS}
+      # A server that follows no one may not be given a follow key.
+      LEDGERD_FOLLOW_KEY: ${NODE1_FOLLOWS:+drill-key-0123456789}
+    ports: ["127.0.0.1:${NODE1_PORT:-18081}:8080"]
+    volumes: [node1-data:/data]
+
+  node2:
+    <<: *node
+    environment:
+      <<: *env
+      LEDGERD_FOLLOW: ${NODE2_FOLLOWS}
+      LEDGERD_FOLLOW_KEY: ${NODE2_FOLLOWS:+drill-key-0123456789}
+    ports: ["127.0.0.1:${NODE2_PORT:-18082}:8080"]
+    volumes: [node2-data:/data]
+
+  node3:
+    <<: *node
+    environment:
+      <<: *env
+      LEDGERD_FOLLOW: ${NODE3_FOLLOWS}
+      LEDGERD_FOLLOW_KEY: ${NODE3_FOLLOWS:+drill-key-0123456789}
+    ports: ["127.0.0.1:${NODE3_PORT:-18083}:8080"]
+    volumes: [node3-data:/data]
+
+volumes:
+  node1-data:
+  node2-data:
+  node3-data:

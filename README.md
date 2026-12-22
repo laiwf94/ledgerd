@@ -232,6 +232,26 @@ when the call is made by hand; until then, keep clients away from it. Remove `LE
 configuration before it restarts, and point the other followers at it.
 See [docs/DESIGN.md](docs/DESIGN.md#promoting-a-follower-and-fencing-the-old-leader).
 
+To try this on one machine, [examples/replication](examples/replication)
+has a leader and two followers in Docker Compose (`node1` leads, `node2`
+and `node3` follow it; `NODEn_FOLLOWS` sets whom each node follows, empty
+for a leader) and a failover drill that runs against them:
+
+```console
+$ examples/replication/drill.sh        # KEEP=1 leaves the cluster running
+```
+
+It writes through `node1` and reads each write back from both followers
+with `min_seq`, promotes `node2` while a client is writing to `node1`, and
+checks that every write `node1` acknowledged is on `node2` (a retry with
+the same `Idempotency-Key` replays it) and that `node1` refuses writes with
+421 `fenced`, also after a restart. It then rebuilds the cluster around
+`node2` as described above: `node3` is pointed at it, `node1` rejoins as
+its follower, and `node2` restarts without `LEDGERD_FOLLOW`. Finally all
+three must hold the same log, chain head and balances, pass the invariant
+checker and pass `ledgerd verify` once stopped. CI runs the drill on every
+push. See [docs/DESIGN.md](docs/DESIGN.md#the-compose-drill).
+
 Configuration is environment variables, listed in
 [cmd/ledgerd/main.go](cmd/ledgerd/main.go).
 
@@ -536,6 +556,7 @@ also gives `seq`, `min_seq` and `lag_records`.
 | Reconciliation | The amount-and-date pass is compared with a maximum bipartite matching on random inputs, with and without a tolerance. Whole reports, with exact, batch and near-matches by reference and by date, mismatches and ambiguity counts, must equal those of a naive model that scans everything and tries every subset, on 30,000 random statements; the one-to-one matches in them must never exceed a maximum matching of what batches leave. A worst case of 10,000 lines against 100,000 identical movements must stay fast. The batch search is compared with an exhaustive subset count on random sets, must give the same report for shuffled inputs, and must stay within its step budget on statements built so that no subset ever fits. |
 | Parsers | Go fuzzing of the decimal amount parser, the log reader, the CSV and camt.053 statement parsers, the export verifier, the transfer, freeze, close and limit endpoints, and the listing and feed query strings with every cursor and position they return followed: accepted input round-trips; nothing returns a 500, breaks an invariant or an index, and no walk repeats an item or fails to end. |
 | API | Every endpoint and error code over real HTTP, a full card-payment flow, auth and admin rules, body limits, timeouts and request IDs. `examples/demo.sh` runs in CI against the real binary, twice and across a restart, and every step's outcome is checked (each refusal with its error code), including a camt.053 statement reconciled as a payout batch, a fee near-match and a break that closes once booked; the saved runs must survive the restart, followed by `ledgerd verify` on the data directory. |
+| Replication and failover | A leader and a follower run as processes: the leader is killed mid-batch, restarted under stale clients while its follower is partitioned off, and the follower is promoted; every acknowledged request must replay on the new leader and the old leader must accept nothing after the fence. Catch-up is checked with responses cut at random bytes, and every metric the example Prometheus rules name is read from a running pair. `examples/replication/drill.sh` runs a leader and two followers in Docker Compose in CI: read-your-writes on both followers, a promotion under a writing client, the cluster rebuilt around the new leader and checked node by node. |
 | Concurrency | The whole suite runs under the race detector in CI. |
 
 To run the suite and the ledger benchmarks:
@@ -673,6 +694,7 @@ internal/metrics   Prometheus text exposition
 examples/demo.sh   walkthrough against a running server
 examples/webhook   webhook receiver: verifies signatures, applies each entry once across crashes
 examples/prometheus recording rules and alerts for replication lag and throughput
+examples/replication a leader and two followers in Docker Compose, and a failover drill against them
 ```
 
 ## License

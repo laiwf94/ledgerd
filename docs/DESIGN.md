@@ -3713,6 +3713,60 @@ same in process with responses cut at random bytes, and
 requests and that another history, a refused key or a leader that never
 answers copies nothing.
 
+### The compose drill
+
+`TestFailoverDrill` runs processes on one host; `examples/replication`
+runs the same procedure the way an operator would, against the container
+image, over a container network, with only the documented HTTP API and
+configuration. `compose.yml` names its nodes `node1` to `node3` instead of
+giving them roles: each takes `LEDGERD_FOLLOW` from `NODEn_FOLLOWS`
+(`.env` starts `node1` as the leader), and its `LEDGERD_FOLLOW_KEY` is set
+only when that is not empty, since a server that follows no one refuses a
+follow key. A failover is then a configuration change and a `docker
+compose up -d` of the nodes it changes, each keeping its volume. Segments
+are 256 KiB and a snapshot is written every 100 records, so a short drill
+seals segments, writes snapshots and drops old segments.
+
+`drill.sh` builds the image from the working tree and:
+
+1. waits for `/readyz` to report `node1` as leader and the others as
+   followers at epoch 0;
+2. writes about 2,400 transfers through `node1` in batches and one more on
+   its own, reads that one back from both followers with its `Ledger-Seq`
+   as `min_seq` (the answer's own `Ledger-Seq` must not be lower), checks
+   both refuse a write with 421 `read_only`, waits for
+   `ledgerd_follower_lag_records` to reach 0 and compares every balance;
+3. starts a client sending one transfer at a time to `node1`, each with
+   its own idempotency key, and promotes `node2` once a couple of hundred
+   are acknowledged. The promotion must report `node1` fenced and copied
+   to its end, and the client's next request must be refused with 421
+   `fenced`. Every transfer the client saw acknowledged is then fetched
+   from `node2`, the last request is retried there with its key and must
+   replay the same transfer, and `node2`'s balances must equal the fenced
+   `node1`'s. `node1` must refuse writes and answer 503 on `/readyz`, also
+   after a restart, which reads `FENCE` back;
+4. rebuilds the cluster as the section above describes: `node3` is
+   recreated following `node2` and must report epoch 1 and read a new
+   write with `min_seq`; `node1`, every record of which reached `node2`,
+   is recreated following `node2` and must do the same; then `node2` is
+   recreated without `LEDGERD_FOLLOW` and must come back the leader at
+   epoch 1, with its followers reconnecting and reading its next write;
+5. waits for both followers to reach lag 0 and requires the same `/readyz`
+   `seq` and `head`, the same balances, the same chain head (from `GET
+   /v1/replication/segments`) and a passing invariant checker on all three
+   nodes. It stops them and runs `ledgerd verify` on each volume, which
+   must report sound at epoch 1. The chain heads are compared while the
+   nodes run because a leader stopped cleanly appends one last snapshot
+   record that followers stopped with it need not have copied.
+
+The drill takes about 30 s after the image is built. CI runs it as its own
+job on every push and pull request, so a change that breaks the image,
+the configuration a follower needs, or the procedure the README gives
+fails there. What it cannot show, and `TestFailoverDrill` does, is a
+leader killed mid-batch and a follower cut off from it by a
+partition: the drill promotes with `node1` reachable, which is the case
+that must lose nothing.
+
 ## Past a single writer
 
 To survive the loss of a machine, the batch append goes behind Raft (or a
