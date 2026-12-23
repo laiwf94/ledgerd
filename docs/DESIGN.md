@@ -878,7 +878,9 @@ who asked.
 
 The tests take backups while four writers commit continuously on a ledger
 with 4 KiB segments and a snapshot every 25 records, so snapshots, rolls
-and drops happen during each copy. Every backup must match its manifest
+and drops happen during each copy; the writers hold while each finished
+backup is checked, so the ledger does not grow for as long as the checks
+take. Every backup must match its manifest
 file by file, verify as sound, open at exactly its manifest's last record
 with every invariant holding, and hold each writer's transfers up to a
 point: no fewer than the previous backup held and no more than had been

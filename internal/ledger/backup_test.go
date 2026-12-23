@@ -105,6 +105,11 @@ func TestBackupUnderLoad(t *testing.T) {
 		e.do(openAcct(fmt.Sprintf("w%d", w), "USD", Credit))
 	}
 	var stop atomic.Bool
+	// Writers commit while each backup is taken, but hold while a finished
+	// one is verified and reopened: otherwise the ledger, and with it every
+	// snapshot taken each 25 records, grows for as long as the checks take,
+	// which on a slow machine runs away.
+	var gate sync.RWMutex
 	// started counts transfers sent, done those acknowledged.
 	var started, done [writers]atomic.Int64
 	var wg sync.WaitGroup
@@ -114,12 +119,17 @@ func TestBackupUnderLoad(t *testing.T) {
 			defer wg.Done()
 			acct := fmt.Sprintf("w%d", w)
 			for !stop.Load() {
+				gate.RLock()
 				started[w].Add(1)
-				if _, err := e.l.Do(context.Background(), move(dr("bank", 1), cr(acct, 1)), nil); err != nil {
+				_, err := e.l.Do(context.Background(), move(dr("bank", 1), cr(acct, 1)), nil)
+				if err == nil {
+					done[w].Add(1)
+				}
+				gate.RUnlock()
+				if err != nil {
 					t.Error(err)
 					return
 				}
-				done[w].Add(1)
 			}
 		}()
 	}
@@ -152,23 +162,27 @@ func TestBackupUnderLoad(t *testing.T) {
 		if m.FirstRecord > 1 {
 			dropped = true
 		}
-		b := verifiedBackup(t, dir, m)
-		for w := 0; w < writers; w++ {
-			a, err := b.Account(fmt.Sprintf("w%d", w), 0)
-			if err != nil {
-				t.Fatal(err)
+		func() {
+			gate.Lock()
+			defer gate.Unlock()
+			b := verifiedBackup(t, dir, m)
+			for w := 0; w < writers; w++ {
+				a, err := b.Account(fmt.Sprintf("w%d", w), 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := a.Balance.Posted
+				// Everything acknowledged before the backup started, at least
+				// what the previous backup held, and nothing not yet sent when
+				// it finished.
+				if got < acked[w] || got < prev[w] || got > sent[w] {
+					t.Fatalf("backup %d: writer %d has %d transfers; acknowledged before it %d, previous backup %d, sent by its end %d",
+						i, w, got, acked[w], prev[w], sent[w])
+				}
+				prev[w] = got
 			}
-			got := a.Balance.Posted
-			// Everything acknowledged before the backup started, at least
-			// what the previous backup held, and nothing not yet sent when
-			// it finished.
-			if got < acked[w] || got < prev[w] || got > sent[w] {
-				t.Fatalf("backup %d: writer %d has %d transfers; acknowledged before it %d, previous backup %d, sent by its end %d",
-					i, w, got, acked[w], prev[w], sent[w])
-			}
-			prev[w] = got
-		}
-		b.Close()
+			b.Close()
+		}()
 	}
 	if !dropped {
 		t.Fatal("no backup started past a dropped segment; the test does not exercise drops")
