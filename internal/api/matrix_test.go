@@ -185,6 +185,7 @@ func scopeCases(ids map[string]string) []scopeCase {
 		{"GET /v1/admin/invariants", nil, forbidden("/v1/admin/invariants")},
 		{"POST /v1/admin/keys/reload", nil, forbidden("/v1/admin/keys/reload")},
 		{"POST /v1/admin/promote", nil, forbidden("/v1/admin/promote")},
+		{"POST /v1/admin/backup", nil, forbidden("/v1/admin/backup")},
 	}
 }
 

@@ -189,6 +189,7 @@ var routeCalls = []struct {
 	{"GET /v1/admin/invariants", "/v1/admin/invariants", ""},
 	{"POST /v1/admin/keys/reload", "/v1/admin/keys/reload", ""},
 	{"POST /v1/admin/promote", "/v1/admin/promote", ""},
+	{"POST /v1/admin/backup", "/v1/admin/backup", ""},
 }
 
 func TestAdminEndpointsNeedTheAdminPermission(t *testing.T) {

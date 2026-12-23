@@ -35,6 +35,10 @@ const (
 // started when Options.SegmentBytes is zero.
 const DefaultSegmentBytes = 64 << 20
 
+// SegmentName is the file name of the segment whose first record is first.
+// Tools use it to lay out a copy of a log directory.
+func SegmentName(first uint64) string { return segName(first) }
+
 func segName(first uint64) string {
 	return fmt.Sprintf("%020d%s", first, segSuffix)
 }

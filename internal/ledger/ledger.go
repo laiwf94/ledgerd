@@ -146,10 +146,14 @@ type Ledger struct {
 	sinceSnap int
 	snapIdle  chan struct{}
 	snapMu    sync.Mutex
-	snapIndex map[uint64]uint64 // snapshot number to the log index of its record
-	aging     agingCache        // open reconciliation breaks; see aging.go
-	dropMu    sync.Mutex        // serializes segment drops; tests hold it to keep segments in place
-	followMu  sync.Mutex        // a follower: held while shipped records are applied
+	snapIndex map[uint64]uint64    // snapshot number to the log index of its record
+	aging     agingCache           // open reconciliation breaks; see aging.go
+	dropMu    sync.Mutex           // serializes segment drops; tests hold it to keep segments in place
+	pins      map[*logPin]struct{} // backups under way, each keeping its segments; guarded by dropMu
+	// snapReq asks the writer to mark a snapshot now, between batches; a
+	// backup sends it holding the snapIdle token (backup.go).
+	snapReq  chan chan *snapshot
+	followMu sync.Mutex // a follower: held while shipped records are applied
 	// follower is set while the ledger is a follower: from Open until Promote.
 	follower atomic.Bool
 	// epoch is the log's epoch and fence the highest epoch the ledger was
@@ -247,7 +251,7 @@ func Open(opts Options) (*Ledger, error) {
 	l := &Ledger{opts: opts, st: newState(), queue: make(chan *request, 4*opts.MaxBatch),
 		quit: make(chan struct{}), done: make(chan struct{}),
 		idem: map[string]*idemEntry{}, inflight: map[string]*flight{}, snapIdle: make(chan struct{}, 1),
-		snapIndex: map[uint64]uint64{}}
+		snapIndex: map[uint64]uint64{}, pins: map[*logPin]struct{}{}, snapReq: make(chan chan *snapshot)}
 	l.snapIdle <- struct{}{}
 	l.follower.Store(opts.Follower)
 	if opts.Follower && opts.Dir == "" {
@@ -438,6 +442,9 @@ func (l *Ledger) dropSegments() {
 	l.snapMu.Unlock()
 	if !ok {
 		return
+	}
+	for p := range l.pins {
+		index = min(index, p.at)
 	}
 	n, err := l.log.DropBefore(index)
 	if err != nil {
@@ -838,6 +845,8 @@ func (l *Ledger) run() {
 		case req := <-l.queue:
 			l.process(l.drain(req))
 			l.maybeSnapshot()
+		case reply := <-l.snapReq:
+			reply <- l.backupSnapshot()
 		case <-tick:
 			l.pruneIdem()
 			if l.dueExpiries() {

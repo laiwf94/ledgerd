@@ -104,6 +104,9 @@ type Config struct {
 	// (ledger.Ledger.Promote) and starts what only a leader runs. When nil
 	// the endpoint promotes the ledger alone.
 	Promote PromoteFunc
+	// BackupDir is where POST /v1/admin/backup writes backups, each in a
+	// directory of its own; when empty the endpoint is refused.
+	BackupDir string
 }
 
 // Server is the HTTP API.
@@ -132,6 +135,7 @@ type Server struct {
 	mReadWaits, mReadLagging *metrics.Counter
 
 	promoteFn PromoteFunc
+	backups   backups
 
 	shipments                          chan struct{}
 	mShipReads, mShipBytes, mShipSnaps *metrics.Counter
@@ -205,6 +209,7 @@ func New(cfg Config) (*Server, error) {
 		_, _ = rand.Read(seed)
 		s.signer, _ = export.NewSigner(seed)
 	}
+	s.initBackups(cfg)
 	s.initReloadMetrics()
 	s.initRateMetrics()
 	s.warnExpired(first)
@@ -264,6 +269,7 @@ func New(cfg Config) (*Server, error) {
 	s.route("GET /v1/replication/snapshot", wholeLedger(s.epochAware(s.shipSnapshot)), authAdmin)
 	s.route("POST /v1/replication/fence", wholeLedger(s.fence), authAdmin)
 	s.route("POST /v1/admin/promote", s.promote, authOperator)
+	s.route("POST /v1/admin/backup", s.backup, authOperator)
 	s.route("GET /v1/admin/invariants", s.invariants, authOperator)
 	s.route("POST /v1/admin/keys/reload", s.reloadKeys, authOperator)
 	s.route("/", func(http.ResponseWriter, *http.Request) error {

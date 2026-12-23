@@ -35,9 +35,9 @@ func TestLoadConfig(t *testing.T) {
 		t.Fatalf("defaults wrong: %+v", c)
 	}
 	c, err = loadConfig(env(map[string]string{"LEDGERD_API_KEYS": "k", "LEDGERD_DATA_DIR": "/d", "LEDGERD_FOLLOW": "https://leader:8443/",
-		"LEDGERD_FOLLOW_KEY": "follow-key-0123456789", "LEDGERD_FOLLOW_POLL": "250ms", "LEDGERD_READ_WAIT": "0"}))
+		"LEDGERD_FOLLOW_KEY": "follow-key-0123456789", "LEDGERD_FOLLOW_POLL": "250ms", "LEDGERD_READ_WAIT": "0", "LEDGERD_BACKUP_DIR": "/backups/ledger/"}))
 	if err != nil || c.follow != "https://leader:8443" || c.followKey != "follow-key-0123456789" || c.followPoll != 250*time.Millisecond ||
-		c.readWait != 0 || readWait(c.readWait) >= 0 {
+		c.readWait != 0 || readWait(c.readWait) >= 0 || c.backupDir != "/backups/ledger" {
 		t.Fatalf("follower settings: %+v, %v", c, err)
 	}
 	c, err = loadConfig(env(map[string]string{"LEDGERD_API_KEYS": "k", "LEDGERD_ADDR": ":9", "LEDGERD_DATA_DIR": "/d",
@@ -93,6 +93,10 @@ func TestLoadConfigErrors(t *testing.T) {
 		"LEDGERD_READ_WAIT must be":                        {"LEDGERD_API_KEYS": "k", "LEDGERD_READ_WAIT": "2m"},
 		"LEDGERD_READ_WAIT must be ":                       {"LEDGERD_API_KEYS": "k", "LEDGERD_READ_WAIT": "-1s"},
 		"LEDGERD_READ_WAIT must be  ":                      {"LEDGERD_API_KEYS": "k", "LEDGERD_READ_WAIT": "a while"},
+		"LEDGERD_BACKUP_DIR must be an absolute":           {"LEDGERD_API_KEYS": "k", "LEDGERD_DATA_DIR": "/d", "LEDGERD_BACKUP_DIR": "backups"},
+		"LEDGERD_BACKUP_DIR needs LEDGERD_DATA_DIR":        {"LEDGERD_API_KEYS": "k", "LEDGERD_BACKUP_DIR": "/backups"},
+		"LEDGERD_BACKUP_DIR must be outside":               {"LEDGERD_API_KEYS": "k", "LEDGERD_DATA_DIR": "/d", "LEDGERD_BACKUP_DIR": "/d/backups"},
+		"LEDGERD_BACKUP_DIR must be outside ":              {"LEDGERD_API_KEYS": "k", "LEDGERD_DATA_DIR": "/d/", "LEDGERD_BACKUP_DIR": "/d"},
 		"LEDGERD_FOLLOW_POLL must be":                      {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW": "http://leader", "LEDGERD_DATA_DIR": "/d", "LEDGERD_FOLLOW_KEY": "follow-key-0123456789", "LEDGERD_FOLLOW_POLL": "2m"},
 	}
 	for want, e := range cases {

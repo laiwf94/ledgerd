@@ -28,6 +28,9 @@ import (
 // Version 1 manifests are still read, and Open rewrites them as version 2
 // before it appends a chained record, so a binary that predates the chain
 // refuses the log instead of misreading it.
+// ManifestName is the file name of a log directory's manifest.
+const ManifestName = manifestName
+
 const (
 	manifestName    = "MANIFEST"
 	manifestMagic   = "ledgerd-wal 2"

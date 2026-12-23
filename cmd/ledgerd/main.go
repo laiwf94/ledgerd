@@ -49,6 +49,9 @@
 //	                         (default 100ms, 1ms to 1m)
 //	LEDGERD_READ_WAIT        longest a read with min_seq waits for this server to reach that log position
 //	                         before it answers 503 lagging (default 2s, 0 to 1m; 0 answers at once)
+//	LEDGERD_BACKUP_DIR       absolute directory, outside the data dir, where POST /v1/admin/backup writes each
+//	                         backup in a directory of its own while the server keeps serving; needs
+//	                         LEDGERD_DATA_DIR. When unset the endpoint is refused
 //	LEDGERD_LOG_LEVEL        debug, info, warn or error (default info)
 package main
 
@@ -123,6 +126,8 @@ type config struct {
 
 	// readWait bounds how long a read with min_seq waits; 0 not at all.
 	readWait time.Duration
+	// backupDir is where online backups are written; empty refuses them.
+	backupDir string
 }
 
 const maxIdempotencyTTL = 30 * 24 * time.Hour
@@ -287,12 +292,38 @@ func loadConfig(getenv func(string) string) (config, error) {
 		}
 		c.readWait = d
 	}
+	if v := getenv("LEDGERD_BACKUP_DIR"); v != "" {
+		if err := checkBackupDir(v, c.dataDir); err != nil {
+			return c, err
+		}
+		c.backupDir = filepath.Clean(v)
+	}
 	if v := getenv("LEDGERD_LOG_LEVEL"); v != "" {
 		if err := c.logLevel.UnmarshalText([]byte(v)); err != nil {
 			return c, fmt.Errorf("LEDGERD_LOG_LEVEL: %v", err)
 		}
 	}
 	return c, nil
+}
+
+// checkBackupDir refuses a backup directory that is relative, or that is
+// the data directory or inside it, where a backup would sit beside what it
+// is a copy of.
+func checkBackupDir(dir, dataDir string) error {
+	if !filepath.IsAbs(dir) {
+		return errors.New("LEDGERD_BACKUP_DIR must be an absolute path")
+	}
+	if dataDir == "" {
+		return errors.New("LEDGERD_BACKUP_DIR needs LEDGERD_DATA_DIR: a ledger in memory has nothing to back up")
+	}
+	data, err := filepath.Abs(dataDir)
+	if err != nil {
+		return fmt.Errorf("LEDGERD_DATA_DIR: %w", err)
+	}
+	if rel, err := filepath.Rel(data, filepath.Clean(dir)); err == nil && (rel == "." || filepath.IsLocal(rel)) {
+		return errors.New("LEDGERD_BACKUP_DIR must be outside LEDGERD_DATA_DIR")
+	}
+	return nil
 }
 
 // readWait turns LEDGERD_READ_WAIT into api.Config.ReadWait, where zero
@@ -508,7 +539,7 @@ func serve(ctx context.Context, getenv func(string) string, logOut io.Writer, re
 		loadKeys = func() ([]api.KeySpec, error) { return api.LoadKeyFile(cfg.keyFile) }
 	}
 	srv, err := api.New(api.Config{Ledger: l, APIKeys: cfg.apiKeys, Keys: cfg.keys, LoadKeys: loadKeys, AdminToken: cfg.adminToken,
-		RateLimit: cfg.rateLimit, CursorSecret: cfg.cursorKey, ExportSigner: signer, Logger: log, Metrics: reg, ReadWait: readWait(cfg.readWait),
+		RateLimit: cfg.rateLimit, CursorSecret: cfg.cursorKey, ExportSigner: signer, Logger: log, Metrics: reg, ReadWait: readWait(cfg.readWait), BackupDir: cfg.backupDir,
 		Promote: promote})
 	if err != nil {
 		return err

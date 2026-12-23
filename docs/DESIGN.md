@@ -779,8 +779,8 @@ directory to another place or machine and starting `ledgerd` on the copy.
 The copy must be taken while no server has the directory open (after a
 clean stop, or after the process or machine has died): the log, manifest
 and snapshots are written at different moments, so a copy taken under a
-running server can mix files from different points in time. Online backups
-come with the operations work later in the roadmap. Then:
+running server can mix files from different points in time; a running
+server is copied with an [online backup](#online-backups) instead. Then:
 
 1. Run `ledgerd verify` on the copy. `0` or `2` means it holds every
    acknowledged write; `1` means it does not, so restore an older copy.
@@ -807,6 +807,87 @@ report it sound, and a restart must give the same balances. Across runs the
 kills left torn tails, half-written snapshots, interrupted rolls, leftover
 manifests and segments an interrupted drop had not yet removed, all
 reported as repairable.
+
+### Online backups
+
+`POST /v1/admin/backup` copies a running ledger without pausing it
+(`Ledger.Backup`). A backup is exactly what recovery needs: the newest
+snapshot and the log from the segment holding that snapshot's record to
+the end, which is what the ledger itself would start from and what a
+seeded follower copies. It is laid out as a data directory, so `Open` and
+`ledgerd verify` take it as they are:
+
+```
+<name>/snapshot-<n>.snap     the snapshot file, byte for byte
+<name>/wal/MANIFEST          a log manifest naming the segments copied
+<name>/wal/<first>.seg       each segment: sealed ones whole, the last up to its length when read
+<name>/backup.json           the backup's manifest, written last
+```
+
+No lock is taken that a commit waits for. The files already have the
+properties a consistent copy needs: snapshot files never change once
+renamed into place, sealed segments never change, and the newest segment
+grows only by whole batches after their fsync, so a copy bounded by its
+length when it was opened (`wal.ReadSegment`) holds whole, durable
+records and ends on a batch boundary. The copy therefore is the state
+after some acknowledged batch, never a mix. The steps:
+
+1. **Pin the log.** Segments behind the oldest kept snapshot are dropped
+   after every snapshot, which could delete a segment the backup has not
+   copied yet. A pin (`dropSegments` takes the lowest pinned record into
+   account) keeps every segment from the oldest one on while the backup
+   runs; it moves up to the snapshot's segment once the snapshot is
+   chosen, and is released at the end, so the next snapshot drops as
+   usual.
+2. **Take a fresh snapshot.** A leader with snapshots on waits for any
+   snapshot being written, then asks the writer for one: the writer marks
+   it between two batches, as it marks every snapshot (an appended
+   `snapshot` record and the copy of the state, the same pause as a
+   periodic snapshot), and the backup writes the file. The copy's log tail
+   is then a few batches, so a restore replays little. Nothing is taken
+   when nothing has been written since the last snapshot. A follower
+   snapshots only where its leader's log does and a ledger with snapshots
+   off takes none, so those copy their newest snapshot, or the whole log
+   from record 1.
+3. **Copy the snapshot**, checking its length and CRC-32C against the
+   file's as it was opened.
+4. **Copy the segments** from the snapshot's segment on, each up to its
+   length at the moment it is opened, checking the copy's CRC-32C against
+   the log's. A segment that was sealed by the time it was opened is
+   followed by the next; the copy ends with the first one that was still
+   taking appends. The log manifest naming them is written beside them.
+5. **Write `backup.json`**: the format (`ledgerd-backup 1`), start and
+   end times, the snapshot (number, record, file), the first and last
+   record held, every segment (first record, records, sealed), the epoch,
+   and for every file its path, length, CRC-32C and SHA-256. Every file
+   and both directories are fsynced first, the manifest after it.
+
+The server writes backups only under `LEDGERD_BACKUP_DIR`, which must be
+absolute and outside the data directory, and takes a name rather than a
+path, so the admin token cannot write elsewhere. A backup is made under
+`.<name>.partial` and renamed to `<name>` once its manifest is synced (and
+the directory fsynced), so a directory with a backup's name is always a
+finished one; a failed backup removes its partial copy, and one left by a
+crash is removed by the next backup of that name. One backup runs at a
+time (409 `backup_in_progress`), names are never reused (409
+`already_exists`), and the request answers when the copy is done, without
+the usual write timeout. A request that is cancelled stops the copy.
+`ledgerd_backups_total{result="ok"|"failed"}` and
+`ledgerd_backup_bytes_total` count them, and each backup is logged with
+who asked.
+
+The tests take backups while four writers commit continuously on a ledger
+with 4 KiB segments and a snapshot every 25 records, so snapshots, rolls
+and drops happen during each copy. Every backup must match its manifest
+file by file, verify as sound, open at exactly its manifest's last record
+with every invariant holding, and hold each writer's transfers up to a
+point: no fewer than the previous backup held and no more than had been
+acknowledged once it finished. Further tests pin the log through 300
+records with a snapshot every 20 and require it to keep its first segment, then drop it once
+released; check that a fresh snapshot is taken only when something was
+written; back up a ledger with snapshots off (the whole log from record
+1) and a follower; and refuse an existing target, an in-memory ledger and
+a cancelled request, leaving nothing behind.
 
 ### Richer transfers across a kill
 
