@@ -185,6 +185,23 @@ checks it like any data directory. A follower can be backed up the same
 way, taking the load off the leader. See
 [docs/DESIGN.md](docs/DESIGN.md#online-backups).
 
+To restore, build a new data directory from a backup at a point in time
+and start a server on it:
+
+```console
+$ ledgerd restore -to-seq 48211 /backups /var/lib/ledgerd-restored
+$ ledgerd restore -to-time 2027-01-02T15:04:05Z /backups/nightly-1 /var/lib/ledgerd-restored
+```
+
+`-to-seq` is a log record, the `Ledger-Seq` a write answered with;
+`-to-time` keeps every record written at or before the time; with neither,
+the newest point. The source is one backup or a directory of them, from
+which the backup that reaches the point with the least to replay is used.
+Every file is checked against `backup.json`, and the new directory is
+verified and kept only when sound. A backup restores to any record from its
+snapshot's to its last. See
+[docs/DESIGN.md](docs/DESIGN.md#point-in-time-restore).
+
 To run a read-only follower, point it at the leader with an unscoped key
 that has the `admin` permission there:
 
@@ -557,6 +574,7 @@ also gives `seq`, `min_seq` and `lag_records`.
 | Kill and restore | The real binary is loaded by 8 concurrent clients and killed with `SIGKILL` three times, each time once it has written a snapshot and dropped segments. Its directory is copied, `ledgerd verify` must pass on the copy, and the next server runs on the copy: every acknowledged request resent with its key must replay its original answer, every balance must equal the acknowledged history, and after a clean stop the copy verifies as sound and restarts to the same balances. |
 | Richer transfers end to end | Against the real binary: a marketplace payout split in one batch with a balancing sweep of the remainder, and an over-promised payout refused at its third transfer with nothing applied; a hotel hold that grows, is refused an upgrade past the card, is extended and is posted for less at checkout; a USD to EUR conversion with a fee, and the same conversion off the rate refused. The same three run under load from 6 clients (two converting only) while the server is killed with `SIGKILL` twice, with batches and conversions in flight. On each restored copy `ledgerd verify` must pass, every acknowledged request must replay its answer byte for byte, every balance must equal the acknowledged requests, debits must equal credits in each currency, and every conversion through the exchange accounts must be whole: one entry, both currencies, the rate. |
 | Online backups | Backups are taken while four writers commit continuously, with snapshots, segment rolls and drops happening during each copy. Every backup must match its manifest file by file (length, CRC-32C, SHA-256), verify as sound, open at exactly its manifest's last record with every invariant holding, and hold each writer's transfers up to a point: no fewer than the previous backup, no more than had been acknowledged when it finished. Followers, ledgers without snapshots, existing targets, in-memory ledgers and cancelled backups are covered too. |
+| Point-in-time restore | A backup of the whole log is restored to every record in it and to the time of every command, and each restored ledger opens at that record with every invariant holding and the balances the live ledger had there. A follower's backup restores to every record from its snapshot's on, matching the leader, and refuses earlier ones; a cut inside a sealed segment takes new writes and verifies; a directory of backups picks the one that reaches the point, passing over unfinished and damaged ones; damaged files, bad manifests and existing targets are refused with nothing left behind. Through the real binary, a restore to the `Ledger-Seq` of a write serves exactly the writes up to it. |
 | Offline verify | `ledgerd verify` is run on sound ledgers (with and without dropped segments), on each kind of crash debris the server repairs, and on each kind of damage it refuses: flipped bytes, missing segments, lost snapshots, a snapshot rewritten with valid checksums that disagrees with the log or breaks an invariant, and a newest snapshot the log does not mark. Each must get the right verdict, a repairable directory must then open to the same head, and verify must never change a file. |
 | Hash chain | Each record of a log spread over sealed segments is edited the careful way (same length, link kept, checksum and seal recomputed): every edit but the newest record's is refused by Open, `Read` and `Inspect`, and the newest changes the chain head. Through the ledger, after a clean shutdown every record edited is refused at startup and verify reports the directory damaged; rewriting every link after a swapped record is caught by the snapshot's stored head. A broken link on the last line is never taken for a torn write, unlinked records after linked ones are refused, a log written before the chain carries on chained, and the chain survives dropped segments. |
 | Access control end to end | Every registered route is called with a key holding each of the 15 sets of permissions, and with a scoped key inside and outside its scope. Against the real binary, a read-only reporting key whose file entry is a SHA-256 digest reads balances but is refused a transfer, a hold, a batch, an account and a key reload with 403 before the ledger sees them, so the journal and every balance stay as they were. Both the reporting and the writing key are then rotated live (new IDs added by `SIGHUP`, clients moved, old IDs removed by `POST /v1/admin/keys/reload`) while three writers and two readers keep sending: no request is refused, the retired secrets get 401, and the balances equal every acknowledged transfer. Last, one transfer record of the cleanly stopped directory is inflated in both postings with its checksum recomputed and its link kept: the server refuses to start on it (`hash chain broken`), `ledgerd verify` reports it damaged, and the untouched directory restarts to the same balances with only the new keys. A key flooding batches is held to its rate in transfers while three steady keys are never refused. |

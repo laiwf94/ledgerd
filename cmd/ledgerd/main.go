@@ -3,6 +3,7 @@
 //	ledgerd                  serve the HTTP API
 //	ledgerd verify [dir]     check a data directory offline (see ledgerd verify -h)
 //	ledgerd verify-export f  check an exported journal file (see ledgerd verify-export -h)
+//	ledgerd restore b dir    build a data directory from a backup, to a record or time (see ledgerd restore -h)
 //	ledgerd key-hash [-new]  print the SHA-256 of an API key secret for the key file (see ledgerd key-hash -h)
 //
 // Configuration comes from the environment:
@@ -87,6 +88,9 @@ func main() {
 	}
 	if len(os.Args) > 1 && os.Args[1] == "verify-export" {
 		os.Exit(verifyExport(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "restore" {
+		os.Exit(restore(os.Args[2:], os.Stdout, os.Stderr))
 	}
 	if len(os.Args) > 1 && os.Args[1] == "key-hash" {
 		os.Exit(keyHash(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))

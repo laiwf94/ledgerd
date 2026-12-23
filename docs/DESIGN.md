@@ -889,6 +889,90 @@ written; back up a ledger with snapshots off (the whole log from record
 1) and a follower; and refuse an existing target, an in-memory ledger and
 a cancelled request, leaving nothing behind.
 
+### Point-in-time restore
+
+`ledgerd restore` (`ledger.Restore`) builds a new data directory from a
+backup, holding the ledger as it stood at a chosen point, and verifies it:
+
+```
+ledgerd restore [-to-seq N | -to-time T] [-json] <backup or directory of backups> <new dir>
+```
+
+Any prefix of the log that ends on a record boundary is a state the ledger
+was in: each record is one whole command (a batch is one record), applied
+at once, and crash recovery already rebuilds the state from exactly such a
+prefix. A backup holds a snapshot and the log from the segment holding the
+snapshot's record to its last record, so it can rebuild every point from
+the snapshot's record to its last (from record 1 when it has no snapshot).
+The steps:
+
+1. **Read the manifest** and check its shape before trusting any of it:
+   the format, every segment at `wal/<first>.seg` and every one but the
+   last sealed, each segment starting where the one before ended, first
+   and last record agreeing with the segments, the snapshot at
+   `snapshot-<n>.snap` with its record inside the log. A path outside that
+   layout is damage, so a manifest cannot point the restore at other files.
+2. **Choose the cut**, the last record to keep. `-to-seq N` is record `N`,
+   the position every response's `Ledger-Seq` header and `/readyz` report,
+   so restoring to the `Ledger-Seq` a write answered with includes that
+   write and everything before it. `-to-time T` scans the records from the
+   snapshot's and keeps every one up to the first written after `T`, by the
+   time the writer stamped it; the log's header has no time, so a time
+   before the first command is refused rather than giving an empty ledger.
+   When the backup holds a record written after `T`, the cut is exact. When
+   it does not, the backup ended first: the restore reaches its last record
+   and says so (`exact: false`), because whatever was written between the
+   backup and `T` is not in it. With neither, the cut is the last record.
+3. **Choose the backup.** From a directory of backups of one ledger (such
+   as `LEDGERD_BACKUP_DIR`), unfinished ones (no `backup.json`) are passed
+   over and unreadable ones listed as skipped; the restore takes the backup
+   whose cut is furthest, and of those the one whose snapshot is newest, so
+   the least log is replayed. Backups are scanned newest first and one that
+   ends before the best cut so far is not read. When no backup reaches the
+   point, the error lists the records each one holds.
+4. **Check every file** of the chosen backup against its manifest: length,
+   CRC-32C and SHA-256, and the total.
+5. **Lay out the directory.** The snapshot is copied as it is, the
+   segments before the cut's whole, and the segment holding the cut up to
+   the end of the cut's line (`wal.ScanRecords` gives each record's end
+   offset), without its seal, so it becomes the newest segment and takes
+   appends again; a `MANIFEST` names them. Nothing is re-encoded: the hash
+   chain, the snapshot's stored link to its record and every checksum are
+   the ledger's own. Every file and directory is fsynced.
+6. **Verify.** `Verify` runs on the new directory. It is kept only when it
+   is sound and its log ends exactly at the cut; otherwise it is removed and
+   the report printed. `0` is restored and sound, `1` a damaged backup or a
+   restore that did not verify, `3` a restore that could not run (usage, no
+   backup reaches the point, the directory exists).
+
+A server started on the directory opens at the cut, with its balances,
+holds, idempotency keys and limits as they were there, and appends from the
+next record, at the epoch its log had there. A `FENCE` file is
+never part of a backup, so a restore of a fenced leader's log takes writes.
+
+How far back a restore reaches is set by the backup's snapshot: a backup of
+a leader takes a fresh snapshot, so it restores to the points written while
+it ran; a follower's backup or one with snapshots off reaches back to the
+follower's newest snapshot or to record 1. Restoring to arbitrary earlier
+points means keeping backups that reach them.
+
+The tests restore a backup of a ledger with 2 KiB segments and no snapshots
+to every one of its records and to the time of every command (and half a
+second after it), and each restored ledger must open at that record, keep
+every invariant and hold what the live ledger held there. A follower's
+backup, which starts at a snapshot mid-log, is restored to every record
+from the snapshot's on and must match the leader; earlier records, later
+ones and earlier times are refused, leaving nothing behind. A cut inside a
+sealed segment must take 30 more writes, survive a restart and verify. From
+a directory of three backups, an unfinished one and a bad one, each point
+must come from the right backup, and a time between backups must reach the
+earlier one's end and say it is not exact. A flipped byte, a manifest
+pointing outside the layout, an existing directory and both targets at once
+are refused. Through the real binary, a server backs itself up over the
+admin API, `ledgerd restore -to-seq` the `Ledger-Seq` of its fifteenth
+transfer gives a directory that verifies, and a server started on it
+answers with exactly fifteen transfers at that `Ledger-Seq`.
+
 ### Richer transfers across a kill
 
 `TestRicherTransfersSurviveKillNine` (`cmd/ledgerd/richer_e2e_test.go`)
