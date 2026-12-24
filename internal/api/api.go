@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/laiwf94/ledgerd/internal/backup"
 	"github.com/laiwf94/ledgerd/internal/export"
 	"github.com/laiwf94/ledgerd/internal/ledger"
 	"github.com/laiwf94/ledgerd/internal/metrics"
@@ -105,8 +106,11 @@ type Config struct {
 	// the endpoint promotes the ledger alone.
 	Promote PromoteFunc
 	// BackupDir is where POST /v1/admin/backup writes backups, each in a
-	// directory of its own; when empty the endpoint is refused.
+	// directory of its own (backup.FSTarget), when BackupTarget is nil.
 	BackupDir string
+	// BackupTarget is where backups are kept; when it and BackupDir are
+	// both unset the endpoint is refused.
+	BackupTarget backup.Target
 }
 
 // Server is the HTTP API.

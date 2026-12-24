@@ -1,12 +1,15 @@
 package api
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/laiwf94/ledgerd/internal/backup"
 	"github.com/laiwf94/ledgerd/internal/ledger"
 )
 
@@ -97,5 +100,80 @@ func TestBackupRefusedOverHTTP(t *testing.T) {
 	tok := newFixture(t, func(o *ledger.Options, c *Config) { c.BackupDir, c.AdminToken = t.TempDir(), strings.Repeat("t", 32) })
 	if r := tok.call("POST", "/v1/admin/backup", ""); r.status != 401 {
 		t.Fatalf("without the admin token: %d %s", r.status, r.body)
+	}
+}
+
+// recordingTarget keeps backups in a directory and remembers what it was
+// asked; fail, when set, fails Exists or Commit as a remote target would.
+type recordingTarget struct {
+	*backup.FSTarget
+	mu      sync.Mutex
+	commits [][]backup.File
+	fail    string
+}
+
+func (r *recordingTarget) Exists(ctx context.Context, name string) (bool, error) {
+	if r.fail == "exists" {
+		return false, fmt.Errorf("%w: HEAD https://store/%s/backup.json: 503 Service Unavailable", backup.ErrTarget, name)
+	}
+	return r.FSTarget.Exists(ctx, name)
+}
+
+func (r *recordingTarget) Commit(ctx context.Context, name, dir string, files []backup.File) error {
+	r.mu.Lock()
+	r.commits = append(r.commits, files)
+	r.mu.Unlock()
+	if r.fail == "commit" {
+		return fmt.Errorf("%w: PUT https://store/%s/backup.json: 403 Forbidden", backup.ErrTarget, name)
+	}
+	return r.FSTarget.Commit(ctx, name, dir, files)
+}
+
+func (r *recordingTarget) Location(name string) string { return "https://store/" + name + "/" }
+
+// The endpoint keeps backups through the configured target: it checks the
+// name there, stages, commits every file with the manifest last and answers
+// with the target's location; a failing target is a 502 with nothing left
+// staged.
+func TestBackupThroughTarget(t *testing.T) {
+	base := t.TempDir()
+	tg := &recordingTarget{FSTarget: backup.NewFSTarget(base)}
+	f := newFixture(t, func(o *ledger.Options, c *Config) {
+		o.SegmentBytes = 4096
+		c.BackupTarget, c.BackupDir = tg, "/ignored-when-a-target-is-set"
+	})
+	f.must(201, "POST", "/v1/accounts", openCash)
+	f.must(201, "POST", "/v1/accounts", openWallet)
+	f.transferN(30)
+	got := f.must(201, "POST", "/v1/admin/backup", `{"name":"t1"}`)
+	if got["path"] != "https://store/t1/" || len(tg.commits) != 1 {
+		t.Fatalf("backup: %v, %d commits", got, len(tg.commits))
+	}
+	files := tg.commits[0]
+	m := got["manifest"].(map[string]any)
+	if len(files) != len(m["segments"].([]any))+3 || files[len(files)-1].Path != ledger.BackupManifestName || files[len(files)-2].Path != "wal/MANIFEST" {
+		t.Fatalf("committed files: %+v", files)
+	}
+	if rep, err := ledger.Verify(filepath.Join(base, "t1")); err != nil || rep.Status != ledger.StatusSound {
+		t.Fatalf("kept backup: %v %v", rep, err)
+	}
+	if r := f.call("POST", "/v1/admin/backup", `{"name":"t1"}`); r.status != 409 || r.code() != "already_exists" {
+		t.Fatalf("same name: %d %s", r.status, r.body)
+	}
+
+	for _, fail := range []string{"exists", "commit"} {
+		tg.fail = fail
+		r := f.call("POST", "/v1/admin/backup", `{"name":"t2"}`)
+		if r.status != 502 || r.code() != "backup_target_failed" {
+			t.Fatalf("%s failing: %d %s", fail, r.status, r.body)
+		}
+	}
+	entries, _ := os.ReadDir(base)
+	if len(entries) != 1 {
+		t.Fatalf("left behind after failures: %v", entries)
+	}
+	metrics := string(f.call("GET", "/metrics", "", "Authorization", "Bearer "+apiKey).body)
+	if !strings.Contains(metrics, `ledgerd_backups_total{result="failed"} 1`) {
+		t.Fatalf("metrics:\n%s", metrics)
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/laiwf94/ledgerd/internal/api"
+	"github.com/laiwf94/ledgerd/internal/backup"
 	"github.com/laiwf94/ledgerd/internal/ledger"
 	"github.com/laiwf94/ledgerd/internal/replica"
 	"github.com/laiwf94/ledgerd/internal/webhook"
@@ -40,6 +41,37 @@ func TestLoadConfig(t *testing.T) {
 		c.readWait != 0 || readWait(c.readWait) >= 0 || c.backupDir != "/backups/ledger" {
 		t.Fatalf("follower settings: %+v, %v", c, err)
 	}
+	if tg, err := backupTarget(c, nil); err != nil || tg.Location("n") != "/backups/ledger/n" {
+		t.Fatalf("directory target: %v %v", tg, err)
+	}
+	for _, e := range []map[string]string{
+		{"LEDGERD_BACKUP_URL": "https://store.example/ledger/", "LEDGERD_BACKUP_TOKEN": "upload-token", "LEDGERD_BACKUP_CHUNK": "0"},
+		{"LEDGERD_BACKUP_URL": "http://127.0.0.1:9000/ledger", "LEDGERD_BACKUP_TOKEN": "upload-token", "LEDGERD_BACKUP_CHUNK": "65536"},
+		{"LEDGERD_BACKUP_URL": "http://localhost/ledger"},
+	} {
+		e["LEDGERD_API_KEYS"], e["LEDGERD_DATA_DIR"], e["LEDGERD_BACKUP_DIR"] = "k", "/d", "/staging"
+		c, err := loadConfig(env(e))
+		if err != nil {
+			t.Fatalf("%v: %v", e, err)
+		}
+		tg, err := backupTarget(c, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ht := tg.(*backup.HTTPTarget)
+		want := int64(backup.DefaultChunkBytes)
+		if v := e["LEDGERD_BACKUP_CHUNK"]; v != "" {
+			want, _ = strconv.ParseInt(v, 10, 64)
+		}
+		auth := ht.Header.Get("Authorization")
+		if ht.ChunkBytes != want || (e["LEDGERD_BACKUP_TOKEN"] != "" && auth != "Bearer upload-token") || (e["LEDGERD_BACKUP_TOKEN"] == "" && auth != "") ||
+			!strings.HasPrefix(tg.Location("n"), strings.TrimSuffix(e["LEDGERD_BACKUP_URL"], "/")+"/n/") {
+			t.Fatalf("%v: %+v at %s", e, ht, tg.Location("n"))
+		}
+		if dir, _ := tg.Stage("n"); dir != "/staging/.n.partial" {
+			t.Fatalf("staged at %s", dir)
+		}
+	}
 	c, err = loadConfig(env(map[string]string{"LEDGERD_API_KEYS": "k", "LEDGERD_ADDR": ":9", "LEDGERD_DATA_DIR": "/d",
 		"LEDGERD_ADMIN_TOKEN": "t", "LEDGERD_IDEMPOTENCY_TTL": "1h", "LEDGERD_MAX_BATCH": "1", "LEDGERD_LOG_LEVEL": "debug",
 		"LEDGERD_SNAPSHOT_EVERY": "500", "LEDGERD_SEGMENT_BYTES": "1048576", "LEDGERD_CURSOR_SECRET": "cursor-secret-0123",
@@ -60,44 +92,51 @@ func TestLoadConfig(t *testing.T) {
 
 func TestLoadConfigErrors(t *testing.T) {
 	cases := map[string]map[string]string{
-		"LEDGERD_API_KEYS or LEDGERD_KEY_FILE is required": {},
-		"LEDGERD_KEY_FILE: api: opening":                   {"LEDGERD_KEY_FILE": "/does/not/exist.json"},
-		"LEDGERD_IDEMPOTENCY_TTL must be":                  {"LEDGERD_API_KEYS": "k", "LEDGERD_IDEMPOTENCY_TTL": "5s"},
-		"LEDGERD_IDEMPOTENCY_TTL must be ":                 {"LEDGERD_API_KEYS": "k", "LEDGERD_IDEMPOTENCY_TTL": "soon"},
-		"LEDGERD_MAX_BATCH must be":                        {"LEDGERD_API_KEYS": "k", "LEDGERD_MAX_BATCH": "0"},
-		"LEDGERD_LOG_LEVEL":                                {"LEDGERD_API_KEYS": "k", "LEDGERD_LOG_LEVEL": "loud"},
-		"LEDGERD_SNAPSHOT_EVERY must be":                   {"LEDGERD_API_KEYS": "k", "LEDGERD_SNAPSHOT_EVERY": "-1"},
-		"LEDGERD_SEGMENT_BYTES must be":                    {"LEDGERD_API_KEYS": "k", "LEDGERD_SEGMENT_BYTES": "4095"},
-		"LEDGERD_SEGMENT_BYTES must be ":                   {"LEDGERD_API_KEYS": "k", "LEDGERD_SEGMENT_BYTES": "big"},
-		"LEDGERD_CURSOR_SECRET must be":                    {"LEDGERD_API_KEYS": "k", "LEDGERD_CURSOR_SECRET": "short"},
-		"LEDGERD_WEBHOOK_TIMEOUT must be":                  {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_TIMEOUT": "10m"},
-		"LEDGERD_WEBHOOK_BACKOFF must be":                  {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_BACKOFF": "later"},
-		"LEDGERD_WEBHOOK_BACKOFF_MAX must be":              {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_BACKOFF_MAX": "0s"},
-		"LEDGERD_WEBHOOK_BACKOFF_MAX must not":             {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_BACKOFF": "1m", "LEDGERD_WEBHOOK_BACKOFF_MAX": "1s"},
-		"LEDGERD_WEBHOOK_MAX_ATTEMPTS must be":             {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_MAX_ATTEMPTS": "0"},
-		"LEDGERD_WEBHOOK_MAX_ATTEMPTS must be ":            {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_MAX_ATTEMPTS": "many"},
-		"LEDGERD_RATE_LIMIT must be":                       {"LEDGERD_API_KEYS": "k", "LEDGERD_RATE_LIMIT": "-1"},
-		"LEDGERD_RATE_LIMIT must be ":                      {"LEDGERD_API_KEYS": "k", "LEDGERD_RATE_LIMIT": "fast"},
-		"LEDGERD_RATE_LIMIT must be  ":                     {"LEDGERD_API_KEYS": "k", "LEDGERD_RATE_LIMIT": "NaN"},
-		"LEDGERD_RATE_BURST must be":                       {"LEDGERD_API_KEYS": "k", "LEDGERD_RATE_LIMIT": "5", "LEDGERD_RATE_BURST": "0"},
-		"LEDGERD_RATE_BURST needs":                         {"LEDGERD_API_KEYS": "k", "LEDGERD_RATE_BURST": "5"},
-		"LEDGERD_MAX_ACCOUNTS must be":                     {"LEDGERD_API_KEYS": "k", "LEDGERD_MAX_ACCOUNTS": "-1"},
-		"LEDGERD_MAX_OPEN_TRANSFERS must be":               {"LEDGERD_API_KEYS": "k", "LEDGERD_MAX_OPEN_TRANSFERS": "lots"},
-		"LEDGERD_MAX_IDEMPOTENCY_KEYS must be":             {"LEDGERD_API_KEYS": "k", "LEDGERD_MAX_IDEMPOTENCY_KEYS": "1099511627777"},
-		"LEDGERD_FOLLOW: the leader must be":               {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW": "leader:8080"},
-		"LEDGERD_FOLLOW needs LEDGERD_DATA_DIR":            {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW": "http://leader"},
-		"LEDGERD_FOLLOW_KEY must be":                       {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW": "http://leader", "LEDGERD_DATA_DIR": "/d"},
-		"LEDGERD_FOLLOW_KEY must be ":                      {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW": "http://leader", "LEDGERD_DATA_DIR": "/d", "LEDGERD_FOLLOW_KEY": "short"},
-		"LEDGERD_FOLLOW_KEY and LEDGERD_FOLLOW_POLL need":  {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW_KEY": "follow-key-0123456789"},
-		"LEDGERD_FOLLOW_KEY and LEDGERD_FOLLOW_POLL need ": {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW_POLL": "1s"},
-		"LEDGERD_READ_WAIT must be":                        {"LEDGERD_API_KEYS": "k", "LEDGERD_READ_WAIT": "2m"},
-		"LEDGERD_READ_WAIT must be ":                       {"LEDGERD_API_KEYS": "k", "LEDGERD_READ_WAIT": "-1s"},
-		"LEDGERD_READ_WAIT must be  ":                      {"LEDGERD_API_KEYS": "k", "LEDGERD_READ_WAIT": "a while"},
-		"LEDGERD_BACKUP_DIR must be an absolute":           {"LEDGERD_API_KEYS": "k", "LEDGERD_DATA_DIR": "/d", "LEDGERD_BACKUP_DIR": "backups"},
-		"LEDGERD_BACKUP_DIR needs LEDGERD_DATA_DIR":        {"LEDGERD_API_KEYS": "k", "LEDGERD_BACKUP_DIR": "/backups"},
-		"LEDGERD_BACKUP_DIR must be outside":               {"LEDGERD_API_KEYS": "k", "LEDGERD_DATA_DIR": "/d", "LEDGERD_BACKUP_DIR": "/d/backups"},
-		"LEDGERD_BACKUP_DIR must be outside ":              {"LEDGERD_API_KEYS": "k", "LEDGERD_DATA_DIR": "/d/", "LEDGERD_BACKUP_DIR": "/d"},
-		"LEDGERD_FOLLOW_POLL must be":                      {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW": "http://leader", "LEDGERD_DATA_DIR": "/d", "LEDGERD_FOLLOW_KEY": "follow-key-0123456789", "LEDGERD_FOLLOW_POLL": "2m"},
+		"LEDGERD_API_KEYS or LEDGERD_KEY_FILE is required":   {},
+		"LEDGERD_KEY_FILE: api: opening":                     {"LEDGERD_KEY_FILE": "/does/not/exist.json"},
+		"LEDGERD_IDEMPOTENCY_TTL must be":                    {"LEDGERD_API_KEYS": "k", "LEDGERD_IDEMPOTENCY_TTL": "5s"},
+		"LEDGERD_IDEMPOTENCY_TTL must be ":                   {"LEDGERD_API_KEYS": "k", "LEDGERD_IDEMPOTENCY_TTL": "soon"},
+		"LEDGERD_MAX_BATCH must be":                          {"LEDGERD_API_KEYS": "k", "LEDGERD_MAX_BATCH": "0"},
+		"LEDGERD_LOG_LEVEL":                                  {"LEDGERD_API_KEYS": "k", "LEDGERD_LOG_LEVEL": "loud"},
+		"LEDGERD_SNAPSHOT_EVERY must be":                     {"LEDGERD_API_KEYS": "k", "LEDGERD_SNAPSHOT_EVERY": "-1"},
+		"LEDGERD_SEGMENT_BYTES must be":                      {"LEDGERD_API_KEYS": "k", "LEDGERD_SEGMENT_BYTES": "4095"},
+		"LEDGERD_SEGMENT_BYTES must be ":                     {"LEDGERD_API_KEYS": "k", "LEDGERD_SEGMENT_BYTES": "big"},
+		"LEDGERD_CURSOR_SECRET must be":                      {"LEDGERD_API_KEYS": "k", "LEDGERD_CURSOR_SECRET": "short"},
+		"LEDGERD_WEBHOOK_TIMEOUT must be":                    {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_TIMEOUT": "10m"},
+		"LEDGERD_WEBHOOK_BACKOFF must be":                    {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_BACKOFF": "later"},
+		"LEDGERD_WEBHOOK_BACKOFF_MAX must be":                {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_BACKOFF_MAX": "0s"},
+		"LEDGERD_WEBHOOK_BACKOFF_MAX must not":               {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_BACKOFF": "1m", "LEDGERD_WEBHOOK_BACKOFF_MAX": "1s"},
+		"LEDGERD_WEBHOOK_MAX_ATTEMPTS must be":               {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_MAX_ATTEMPTS": "0"},
+		"LEDGERD_WEBHOOK_MAX_ATTEMPTS must be ":              {"LEDGERD_API_KEYS": "k", "LEDGERD_WEBHOOK_MAX_ATTEMPTS": "many"},
+		"LEDGERD_RATE_LIMIT must be":                         {"LEDGERD_API_KEYS": "k", "LEDGERD_RATE_LIMIT": "-1"},
+		"LEDGERD_RATE_LIMIT must be ":                        {"LEDGERD_API_KEYS": "k", "LEDGERD_RATE_LIMIT": "fast"},
+		"LEDGERD_RATE_LIMIT must be  ":                       {"LEDGERD_API_KEYS": "k", "LEDGERD_RATE_LIMIT": "NaN"},
+		"LEDGERD_RATE_BURST must be":                         {"LEDGERD_API_KEYS": "k", "LEDGERD_RATE_LIMIT": "5", "LEDGERD_RATE_BURST": "0"},
+		"LEDGERD_RATE_BURST needs":                           {"LEDGERD_API_KEYS": "k", "LEDGERD_RATE_BURST": "5"},
+		"LEDGERD_MAX_ACCOUNTS must be":                       {"LEDGERD_API_KEYS": "k", "LEDGERD_MAX_ACCOUNTS": "-1"},
+		"LEDGERD_MAX_OPEN_TRANSFERS must be":                 {"LEDGERD_API_KEYS": "k", "LEDGERD_MAX_OPEN_TRANSFERS": "lots"},
+		"LEDGERD_MAX_IDEMPOTENCY_KEYS must be":               {"LEDGERD_API_KEYS": "k", "LEDGERD_MAX_IDEMPOTENCY_KEYS": "1099511627777"},
+		"LEDGERD_FOLLOW: the leader must be":                 {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW": "leader:8080"},
+		"LEDGERD_FOLLOW needs LEDGERD_DATA_DIR":              {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW": "http://leader"},
+		"LEDGERD_FOLLOW_KEY must be":                         {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW": "http://leader", "LEDGERD_DATA_DIR": "/d"},
+		"LEDGERD_FOLLOW_KEY must be ":                        {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW": "http://leader", "LEDGERD_DATA_DIR": "/d", "LEDGERD_FOLLOW_KEY": "short"},
+		"LEDGERD_FOLLOW_KEY and LEDGERD_FOLLOW_POLL need":    {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW_KEY": "follow-key-0123456789"},
+		"LEDGERD_FOLLOW_KEY and LEDGERD_FOLLOW_POLL need ":   {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW_POLL": "1s"},
+		"LEDGERD_READ_WAIT must be":                          {"LEDGERD_API_KEYS": "k", "LEDGERD_READ_WAIT": "2m"},
+		"LEDGERD_READ_WAIT must be ":                         {"LEDGERD_API_KEYS": "k", "LEDGERD_READ_WAIT": "-1s"},
+		"LEDGERD_READ_WAIT must be  ":                        {"LEDGERD_API_KEYS": "k", "LEDGERD_READ_WAIT": "a while"},
+		"LEDGERD_BACKUP_DIR must be an absolute":             {"LEDGERD_API_KEYS": "k", "LEDGERD_DATA_DIR": "/d", "LEDGERD_BACKUP_DIR": "backups"},
+		"LEDGERD_BACKUP_DIR needs LEDGERD_DATA_DIR":          {"LEDGERD_API_KEYS": "k", "LEDGERD_BACKUP_DIR": "/backups"},
+		"LEDGERD_BACKUP_DIR must be outside":                 {"LEDGERD_API_KEYS": "k", "LEDGERD_DATA_DIR": "/d", "LEDGERD_BACKUP_DIR": "/d/backups"},
+		"LEDGERD_BACKUP_DIR must be outside ":                {"LEDGERD_API_KEYS": "k", "LEDGERD_DATA_DIR": "/d/", "LEDGERD_BACKUP_DIR": "/d"},
+		"LEDGERD_FOLLOW_POLL must be":                        {"LEDGERD_API_KEYS": "k", "LEDGERD_FOLLOW": "http://leader", "LEDGERD_DATA_DIR": "/d", "LEDGERD_FOLLOW_KEY": "follow-key-0123456789", "LEDGERD_FOLLOW_POLL": "2m"},
+		"LEDGERD_BACKUP_URL needs LEDGERD_BACKUP_DIR":        {"LEDGERD_API_KEYS": "k", "LEDGERD_DATA_DIR": "/d", "LEDGERD_BACKUP_URL": "https://store/b"},
+		"LEDGERD_BACKUP_URL: backup URL must be":             {"LEDGERD_API_KEYS": "k", "LEDGERD_DATA_DIR": "/d", "LEDGERD_BACKUP_DIR": "/b", "LEDGERD_BACKUP_URL": "s3://store/b"},
+		"LEDGERD_BACKUP_URL: backup URL must not":            {"LEDGERD_API_KEYS": "k", "LEDGERD_DATA_DIR": "/d", "LEDGERD_BACKUP_DIR": "/b", "LEDGERD_BACKUP_URL": "https://u:p@store/b"},
+		"LEDGERD_BACKUP_TOKEN is sent only over https":       {"LEDGERD_API_KEYS": "k", "LEDGERD_DATA_DIR": "/d", "LEDGERD_BACKUP_DIR": "/b", "LEDGERD_BACKUP_URL": "http://store/b", "LEDGERD_BACKUP_TOKEN": "t"},
+		"LEDGERD_BACKUP_CHUNK must be":                       {"LEDGERD_API_KEYS": "k", "LEDGERD_DATA_DIR": "/d", "LEDGERD_BACKUP_DIR": "/b", "LEDGERD_BACKUP_URL": "https://store/b", "LEDGERD_BACKUP_CHUNK": "1000"},
+		"LEDGERD_BACKUP_CHUNK must be ":                      {"LEDGERD_API_KEYS": "k", "LEDGERD_DATA_DIR": "/d", "LEDGERD_BACKUP_DIR": "/b", "LEDGERD_BACKUP_URL": "https://store/b", "LEDGERD_BACKUP_CHUNK": "8MiB"},
+		"LEDGERD_BACKUP_TOKEN and LEDGERD_BACKUP_CHUNK need": {"LEDGERD_API_KEYS": "k", "LEDGERD_DATA_DIR": "/d", "LEDGERD_BACKUP_DIR": "/b", "LEDGERD_BACKUP_TOKEN": "t"},
 	}
 	for want, e := range cases {
 		if _, err := loadConfig(env(e)); err == nil || !strings.Contains(err.Error(), strings.TrimSpace(want)) {

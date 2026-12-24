@@ -863,8 +863,9 @@ after some acknowledged batch, never a mix. The steps:
    and both directories are fsynced first, the manifest after it.
 
 The server writes backups only under `LEDGERD_BACKUP_DIR`, which must be
-absolute and outside the data directory, and takes a name rather than a
-path, so the admin token cannot write elsewhere. A backup is made under
+absolute and outside the data directory (or uploads them from there to
+`LEDGERD_BACKUP_URL`, see [backup targets](#backup-targets)), and takes a
+name rather than a path, so the admin token cannot write elsewhere. A backup is made under
 `.<name>.partial` and renamed to `<name>` once its manifest is synced (and
 the directory fsynced), so a directory with a backup's name is always a
 finished one; a failed backup removes its partial copy, and one left by a
@@ -890,6 +891,78 @@ released; check that a fresh snapshot is taken only when something was
 written; back up a ledger with snapshots off (the whole log from record
 1) and a follower; and refuse an existing target, an in-memory ledger and
 a cancelled request, leaving nothing behind.
+
+### Backup targets
+
+Where a finished backup is kept is a `backup.Target` (`internal/backup`):
+`Stage(name)` names a local directory that does not exist yet (clearing
+anything an interrupted backup left there), the ledger writes the backup
+into it, and `Commit(name, dir, files)` keeps it, with the files in the
+order they are to be kept and `backup.json` last (`backup.Files`).
+`Exists(name)` refuses a name in use and `Location(name)` is what the
+answer and the log show. The endpoint never names a place itself, so the
+admin token still cannot write anywhere but the configured target.
+
+- **Directory** (`FSTarget`, `LEDGERD_BACKUP_DIR` alone). The backup is
+  staged as `<dir>/.<name>.partial`, on the same file system, and
+  committed by renaming it to `<dir>/<name>` and fsyncing `<dir>`, as
+  described above.
+- **HTTP PUT** (`HTTPTarget`, `LEDGERD_BACKUP_URL`). The backup is staged
+  under `LEDGERD_BACKUP_DIR`, each file is uploaded to
+  `<url>/<name>/<path>`, `backup.json` last, and the staged copy is
+  removed once everything is kept. `Exists` is `HEAD
+  <url>/<name>/backup.json` (2xx kept, 404 or 410 not). Before anything is
+  sent each staged file is hashed and checked against the length and
+  SHA-256 in the manifest, so a file damaged on the local disk is never
+  uploaded. Every request carries `Repr-Digest: sha-256=:...:` (RFC 9530)
+  for the whole file and `Content-Digest` for its body, so the receiver
+  can check each body and the file it assembles; when the receiver
+  answers with a `Repr-Digest` it must be the file's.
+
+  A file no larger than `LEDGERD_BACKUP_CHUNK` (8 MiB by default) is one
+  PUT. A larger one is uploaded resumably, with the protocol the common
+  object stores use for resumable PUT: `Content-Range: bytes */<size>`
+  with no body asks how much the receiver holds, which answers 308 with
+  `Range: bytes=0-<n>` (or none, for nothing) or 2xx once it holds the
+  whole file and its digest matches; each chunk then goes as
+  `Content-Range: bytes <a>-<b>/<size>`, from the offset the receiver
+  last gave, which may be less than was sent. A receiver holding a
+  different file under the name (another `Repr-Digest`) discards it. The
+  upload begins with the question, so a file an earlier attempt finished
+  is not sent again and one it half sent goes on where it stopped. A
+  chunk is hashed and then sent from the file, so an upload holds a copy
+  buffer, not a chunk. `LEDGERD_BACKUP_CHUNK=0` puts every file in one
+  request, for servers that know nothing of ranges.
+
+  Network errors, 408, 425, 429 and 5xx are retried with exponential
+  backoff (250 ms doubling to 30 s, each wait drawn from its upper half)
+  and a longer `Retry-After` is honoured up to the cap; after a failure
+  in a resumable upload the next request asks again where to go on.
+  Eight failures in a row without the receiver holding more fail the
+  backup; any progress resets the count, so a long upload over a flaky
+  link finishes as long as it keeps moving. Other answers (401, 403,
+  400 for a digest that does not match) fail it at once.
+  `LEDGERD_BACKUP_TOKEN` is sent as a bearer token, over https or plain
+  http to a loopback address only, and URLs with credentials, a query or
+  a fragment are refused. A failure of the target itself answers 502
+  `backup_target_failed`, so a caller can tell an unreachable receiver
+  from a server fault; nothing staged is left behind either way.
+
+The tests run a receiver that implements the protocol and fails on
+purpose: 503s, 429 with `Retry-After`, connections cut halfway through a
+body and chunks only half kept, in many orders. Every upload must arrive
+byte for byte with `backup.json` completed last, every request must
+carry the configured header and stay within a chunk, waits must double up
+to the cap, and the receiver must read at most one chunk more than the
+backup per failure. An upload resumes a half-sent file from the offset
+the receiver holds, sends nothing again for files it holds whole, and
+replaces a different file under the name; it gives up after the retry
+budget, at once on 403 or a digest the receiver gets wrong, on a
+cancelled request, and before sending anything when a staged file does
+not match the manifest. A real backup of a ledger whose log rolled and
+dropped segments, uploaded through a receiver failing every few requests,
+verifies as sound and opens at its manifest's last record with every
+balance.
 
 ### Point-in-time restore
 

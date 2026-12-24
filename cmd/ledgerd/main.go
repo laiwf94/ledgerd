@@ -53,6 +53,12 @@
 //	LEDGERD_BACKUP_DIR       absolute directory, outside the data dir, where POST /v1/admin/backup writes each
 //	                         backup in a directory of its own while the server keeps serving; needs
 //	                         LEDGERD_DATA_DIR. When unset the endpoint is refused
+//	LEDGERD_BACKUP_URL       http or https base URL: each backup is staged under LEDGERD_BACKUP_DIR, then every
+//	                         file is uploaded with PUT to <url>/<name>/<path>, backup.json last, with SHA-256
+//	                         digests, retries and resumable chunked uploads, and the staged copy removed
+//	LEDGERD_BACKUP_TOKEN     bearer token sent with every upload (https, or http to a loopback address)
+//	LEDGERD_BACKUP_CHUNK     bytes per upload request; larger files are uploaded resumably (default 8388608,
+//	                         65536 to 1073741824; 0 sends each file in one PUT, for servers without ranges)
 //	LEDGERD_LOG_LEVEL        debug, info, warn or error (default info)
 package main
 
@@ -65,6 +71,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -75,6 +82,7 @@ import (
 	"time"
 
 	"github.com/laiwf94/ledgerd/internal/api"
+	"github.com/laiwf94/ledgerd/internal/backup"
 	"github.com/laiwf94/ledgerd/internal/export"
 	"github.com/laiwf94/ledgerd/internal/ledger"
 	"github.com/laiwf94/ledgerd/internal/metrics"
@@ -131,7 +139,10 @@ type config struct {
 	// readWait bounds how long a read with min_seq waits; 0 not at all.
 	readWait time.Duration
 	// backupDir is where online backups are written; empty refuses them.
-	backupDir string
+	// With backupURL it is where they are staged before being uploaded
+	// there, with backupToken as a bearer token, in chunks of backupChunk.
+	backupDir, backupURL, backupToken string
+	backupChunk                       int64
 }
 
 const maxIdempotencyTTL = 30 * 24 * time.Hour
@@ -302,6 +313,9 @@ func loadConfig(getenv func(string) string) (config, error) {
 		}
 		c.backupDir = filepath.Clean(v)
 	}
+	if err := backupUpload(&c, getenv); err != nil {
+		return c, err
+	}
 	if v := getenv("LEDGERD_LOG_LEVEL"); v != "" {
 		if err := c.logLevel.UnmarshalText([]byte(v)); err != nil {
 			return c, fmt.Errorf("LEDGERD_LOG_LEVEL: %v", err)
@@ -328,6 +342,67 @@ func checkBackupDir(dir, dataDir string) error {
 		return errors.New("LEDGERD_BACKUP_DIR must be outside LEDGERD_DATA_DIR")
 	}
 	return nil
+}
+
+// backupUpload reads LEDGERD_BACKUP_URL, LEDGERD_BACKUP_TOKEN and
+// LEDGERD_BACKUP_CHUNK.
+func backupUpload(c *config, getenv func(string) string) error {
+	c.backupURL, c.backupToken = getenv("LEDGERD_BACKUP_URL"), getenv("LEDGERD_BACKUP_TOKEN")
+	chunk := getenv("LEDGERD_BACKUP_CHUNK")
+	if c.backupURL == "" {
+		if c.backupToken != "" || chunk != "" {
+			return errors.New("LEDGERD_BACKUP_TOKEN and LEDGERD_BACKUP_CHUNK need LEDGERD_BACKUP_URL")
+		}
+		return nil
+	}
+	if c.backupDir == "" {
+		return errors.New("LEDGERD_BACKUP_URL needs LEDGERD_BACKUP_DIR, where each backup is staged before it is uploaded")
+	}
+	t, err := backup.NewHTTPTarget(c.backupURL, c.backupDir)
+	if err != nil {
+		return fmt.Errorf("LEDGERD_BACKUP_URL: %v", err)
+	}
+	if u, _ := url.Parse(c.backupURL); c.backupToken != "" && u.Scheme != "https" && !loopbackHost(u.Hostname()) {
+		return errors.New("LEDGERD_BACKUP_TOKEN is sent only over https, or plain http to a loopback address")
+	}
+	c.backupChunk = t.ChunkBytes
+	if chunk != "" {
+		n, err := strconv.ParseInt(chunk, 10, 64)
+		if err != nil || (n != 0 && (n < 64<<10 || n > 1<<30)) {
+			return errors.New("LEDGERD_BACKUP_CHUNK must be 0 (one request per file) or a number of bytes from 65536 to 1073741824")
+		}
+		c.backupChunk = n
+	}
+	return nil
+}
+
+func loopbackHost(h string) bool {
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+// backupTarget is where POST /v1/admin/backup keeps backups: uploaded to
+// LEDGERD_BACKUP_URL when it is set, else under LEDGERD_BACKUP_DIR; nil
+// refuses backups.
+func backupTarget(cfg config, log *slog.Logger) (backup.Target, error) {
+	switch {
+	case cfg.backupURL != "":
+		t, err := backup.NewHTTPTarget(cfg.backupURL, cfg.backupDir)
+		if err != nil {
+			return nil, err
+		}
+		t.ChunkBytes, t.Log = cfg.backupChunk, log
+		if cfg.backupToken != "" {
+			t.Header = http.Header{"Authorization": {"Bearer " + cfg.backupToken}}
+		}
+		return t, nil
+	case cfg.backupDir != "":
+		return backup.NewFSTarget(cfg.backupDir), nil
+	}
+	return nil, nil
 }
 
 // readWait turns LEDGERD_READ_WAIT into api.Config.ReadWait, where zero
@@ -542,9 +617,13 @@ func serve(ctx context.Context, getenv func(string) string, logOut io.Writer, re
 	if cfg.keyFile != "" {
 		loadKeys = func() ([]api.KeySpec, error) { return api.LoadKeyFile(cfg.keyFile) }
 	}
+	target, err := backupTarget(cfg, log)
+	if err != nil {
+		return err
+	}
 	srv, err := api.New(api.Config{Ledger: l, APIKeys: cfg.apiKeys, Keys: cfg.keys, LoadKeys: loadKeys, AdminToken: cfg.adminToken,
-		RateLimit: cfg.rateLimit, CursorSecret: cfg.cursorKey, ExportSigner: signer, Logger: log, Metrics: reg, ReadWait: readWait(cfg.readWait), BackupDir: cfg.backupDir,
-		Promote: promote})
+		RateLimit: cfg.rateLimit, CursorSecret: cfg.cursorKey, ExportSigner: signer, Logger: log, Metrics: reg, ReadWait: readWait(cfg.readWait),
+		BackupTarget: target, Promote: promote})
 	if err != nil {
 		return err
 	}
