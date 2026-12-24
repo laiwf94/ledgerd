@@ -27,6 +27,7 @@ import (
 	"github.com/laiwf94/ledgerd/internal/ledger"
 	"github.com/laiwf94/ledgerd/internal/metrics"
 	"github.com/laiwf94/ledgerd/internal/recon"
+	"github.com/laiwf94/ledgerd/internal/trace"
 )
 
 // Request limits.
@@ -313,20 +314,21 @@ func (m authMode) permission() Permission {
 	return PermAdmin
 }
 
-type ctxKey int
-
-// infoKey holds a request's *reqInfo in its context.
-const infoKey ctxKey = 0
-
 // reqInfo is what the router learns about a request before its handler
-// runs, kept in the request's context.
+// runs, kept in the request's context under trace.ContextKey: it carries
+// the request's span, so the ledger finds the span where the router put
+// everything else, at no cost of a context of its own.
 type reqInfo struct {
-	id string     // the request ID
-	p  *principal // the API key that made it, once authenticated
+	id   string     // the request ID
+	p    *principal // the API key that made it, once authenticated
+	span trace.Span // the server's span, under the caller's traceparent
 }
 
+// TraceSpan makes a *reqInfo a trace.Carrier.
+func (i *reqInfo) TraceSpan() *trace.Span { return &i.span }
+
 func infoOf(r *http.Request) *reqInfo {
-	i, _ := r.Context().Value(infoKey).(*reqInfo)
+	i, _ := r.Context().Value(trace.ContextKey).(*reqInfo)
 	return i
 }
 
@@ -418,18 +420,20 @@ func (s *Server) route(pattern string, h handler, mode authMode, bodyLimit ...in
 	s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		id := requestID(r)
-		sw := &statusWriter{ResponseWriter: w, info: reqInfo{id: id}}
+		sw := &statusWriter{ResponseWriter: w, info: reqInfo{id: id,
+			span: trace.Start(r.Header.Get("Traceparent"), r.Header.Get("Tracestate"), start)}}
 		sw.idHdr[0] = id
 		hdr := sw.Header()
 		hdr[requestIDHeader] = sw.idHdr[:]
 		hdr["Cache-Control"] = noStoreValue
 		hdr["X-Content-Type-Options"] = nosniffValue
-		ctx := context.WithValue(r.Context(), infoKey, &sw.info)
+		ctx := context.WithValue(r.Context(), trace.ContextKey, &sw.info)
 		r = r.WithContext(ctx)
 		var keyID string // logged, so every request names the key that made it
 		defer func() {
 			if p := recover(); p != nil {
-				s.log.Error("panic", "request_id", id, "route", path, "panic", fmt.Sprint(p))
+				s.log.Error("panic", "request_id", id, "route", path, "panic", fmt.Sprint(p),
+					"trace_id", sw.info.span.TraceID.String(), "span_id", sw.info.span.SpanID.String())
 				if sw.code == 0 {
 					writeError(sw, r, http.StatusInternalServerError, "internal", "internal error")
 				}
@@ -438,17 +442,20 @@ func (s *Server) route(pattern string, h handler, mode authMode, bodyLimit ...in
 			if code == 0 {
 				code = http.StatusOK
 			}
-			latency.Observe(time.Since(start))
+			sp := &sw.info.span
+			end := time.Now()
+			if sp.Sampled() {
+				latency.ObserveExemplar(end.Sub(start), metrics.Exemplar{TraceID: sp.TraceID, SpanID: sp.SpanID}, end)
+			} else {
+				latency.Observe(end.Sub(start))
+			}
 			requests.get(code).Inc()
 			lvl := slog.LevelInfo
 			if code >= 500 {
 				lvl = slog.LevelError
 			}
 			if s.log.Enabled(ctx, lvl) {
-				s.log.LogAttrs(ctx, lvl, "request", slog.String("request_id", id), slog.String("method", r.Method),
-					slog.String("route", path), slog.String("key", keyID), slog.Int("status", code),
-					slog.Bool("replayed", sw.Header().Get(replayedHeader) == "true"),
-					slog.Float64("duration_ms", float64(time.Since(start).Microseconds())/1000))
+				s.logRequest(ctx, lvl, r.Method, path, keyID, code, sw, end.Sub(start))
 			}
 		}()
 		switch mode {
@@ -509,6 +516,36 @@ func (s *Server) route(pattern string, h handler, mode authMode, bodyLimit ...in
 		}
 	})
 }
+
+// logRequest writes a request's log line. It names the request's trace and
+// the server's span in it, and for a request that wrote through the ledger,
+// how long its last write spent in each stage of the writer, so a slow
+// write can be told apart: waiting behind other batches, applying, the
+// disk, or handing the reply back.
+func (s *Server) logRequest(ctx context.Context, lvl slog.Level, method, path, keyID string, code int, sw *statusWriter, d time.Duration) {
+	sp := &sw.info.span
+	var attrs [14]slog.Attr
+	a := append(attrs[:0], slog.String("request_id", sw.info.id), slog.String("method", method),
+		slog.String("route", path), slog.String("key", keyID), slog.Int("status", code),
+		slog.Bool("replayed", sw.Header().Get(replayedHeader) == "true"),
+		slog.Float64("duration_ms", ms(d)),
+		slog.String("trace_id", sp.TraceID.String()), slog.String("span_id", sp.SpanID.String()))
+	if sp.Parent.IsValid() {
+		a = append(a, slog.String("parent_span_id", sp.Parent.String()))
+	}
+	if sp.Wrote {
+		a = append(a, slog.Float64("queue_ms", ms(sp.Write.D[trace.StageQueue])),
+			slog.Float64("apply_ms", ms(sp.Write.D[trace.StageApply])))
+		if sp.Write.Synced {
+			a = append(a, slog.Float64("fsync_ms", ms(sp.Write.D[trace.StageFsync])))
+		}
+		a = append(a, slog.Float64("respond_ms", ms(sp.Write.D[trace.StageRespond])))
+	}
+	s.log.LogAttrs(ctx, lvl, "request", a...)
+}
+
+// ms is d in milliseconds to the microsecond, as request logs give times.
+func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
 
 // routeCounters holds a route's ledgerd_http_requests_total counter for
 // each status code it has answered with, so counting a request costs a map
@@ -883,7 +920,12 @@ func (s *Server) readyz(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) metricsHandler(w http.ResponseWriter, r *http.Request) error {
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+	w.Header().Set("Vary", "Accept")
+	if metrics.Negotiate(r.Header.Get("Accept")) {
+		w.Header().Set("Content-Type", metrics.OpenMetricsContentType)
+		return s.m.WriteOpenMetrics(w)
+	}
+	w.Header().Set("Content-Type", metrics.TextContentType)
 	return s.m.Write(w)
 }
 

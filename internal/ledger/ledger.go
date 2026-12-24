@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/laiwf94/ledgerd/internal/metrics"
+	"github.com/laiwf94/ledgerd/internal/trace"
 	"github.com/laiwf94/ledgerd/internal/wal"
 )
 
@@ -169,6 +170,7 @@ type Ledger struct {
 	refused                                   refusals
 	mSnapOK, mSnapFailed, mSegDropped         *metrics.Counter
 	mCommit                                   *metrics.Histogram
+	mStage                                    [trace.NumStages]*metrics.Histogram
 	mPromotions                               *metrics.Counter
 }
 
@@ -177,6 +179,11 @@ type request struct {
 	cmd  *Command // nil asks for an expiry sweep only
 	idem *Idem
 	resp chan response
+	// enq is when the command was submitted, which starts its queue stage.
+	enq time.Time
+	// sp is the request's span, if its context carries one: a sampled
+	// span becomes the exemplar of the stages the writer observes.
+	sp *trace.Span
 	// cmdv holds the command Do was given, so cmd can point at it without
 	// a separate allocation.
 	cmdv Command
@@ -200,6 +207,17 @@ type writerScratch struct {
 type response struct {
 	out Outcome
 	err error
+	st  batchTimes
+}
+
+// batchTimes are the moments a batch moved from one stage to the next, as
+// the writer saw them: it took the batch (ending each request's queue
+// stage), finished applying and encoding it, and had its records synced.
+// start is zero for a batch that failed before it was applied, whose
+// requests then have no stages to report.
+type batchTimes struct {
+	start, applied, synced time.Time
+	wrote                  bool // the batch wrote the log, so synced ends an fsync
 }
 
 type idemEntry struct {
@@ -629,6 +647,10 @@ func (l *Ledger) registerMetrics() {
 		return 0
 	})
 	l.mCommit = m.Histogram("ledgerd_commit_duration_seconds", "", "Time to write and fsync one batch.")
+	for st := range trace.NumStages {
+		l.mStage[st] = m.Histogram("ledgerd_write_stage_seconds", `stage="`+st.String()+`"`,
+			"Time one write spent in each stage of the writer: queue, apply, fsync and respond. Counted once per write, so a batch's apply and fsync count for each write in it.")
+	}
 	m.Gauge("ledgerd_journal_head", "Sequence number of the newest journal entry.", func() float64 { return float64(l.Head()) })
 	m.Gauge("ledgerd_pending_transfers", "Open pending transfers.", func() float64 { return float64(l.Stats().OpenPending) })
 	m.Gauge("ledgerd_balance_monitors", "Balance monitors.", func() float64 {
@@ -712,6 +734,8 @@ func (l *Ledger) ExpireDue(ctx context.Context) (int, error) {
 func (l *Ledger) submit(ctx context.Context, cmd *Command, idem *Idem) (Outcome, error) {
 	req := requests.Get().(*request)
 	req.ctx, req.idem = ctx, idem
+	req.enq = time.Now()
+	req.sp = trace.FromContext(ctx)
 	if cmd != nil {
 		req.cmdv = *cmd
 		req.cmd = &req.cmdv
@@ -725,12 +749,75 @@ func (l *Ledger) submit(ctx context.Context, cmd *Command, idem *Idem) (Outcome,
 	// flight: it completes even if this caller stops waiting.
 	select {
 	case r := <-req.resp:
+		enq, sp := req.enq, req.sp
 		recycle(req)
+		if !r.st.start.IsZero() {
+			l.observeRespond(sp, enq, &r.st)
+		}
 		return r.out, r.err
 	case <-ctx.Done():
 		// The writer may still reply, so the request is left to the
 		// garbage collector rather than reused.
 		return Outcome{}, ctx.Err()
+	}
+}
+
+// observeRespond ends a write's respond stage, the one stage only its
+// caller can time, and records it in its histogram; the writer has
+// recorded the others (observeBatch). The request's span, if it has one,
+// gets all four.
+func (l *Ledger) observeRespond(sp *trace.Span, enq time.Time, bt *batchTimes) {
+	now := time.Now()
+	d := now.Sub(bt.synced)
+	if sp.Sampled() {
+		l.mStage[trace.StageRespond].ObserveExemplar(d, metrics.Exemplar{TraceID: sp.TraceID, SpanID: sp.SpanID}, now)
+	} else {
+		l.mStage[trace.StageRespond].Observe(d)
+	}
+	if sp == nil {
+		return
+	}
+	st := trace.Stages{Synced: bt.wrote}
+	st.D[trace.StageQueue] = bt.start.Sub(enq)
+	st.D[trace.StageApply] = bt.applied.Sub(bt.start)
+	if bt.wrote {
+		st.D[trace.StageFsync] = bt.synced.Sub(bt.applied)
+	}
+	st.D[trace.StageRespond] = d
+	sp.Write, sp.Wrote = st, true
+}
+
+// observeBatch records the queue, apply and fsync stages of every request
+// in a batch the writer completed. Apply and fsync are the batch's, the
+// same for every request in it, so each is one observation counted once
+// per request; the first sampled request in the batch is their exemplar.
+// The writer alone observes these, so their counters see no contention
+// from the callers.
+func (l *Ledger) observeBatch(batch []*request, bt *batchTimes) {
+	var ex *trace.Span
+	for _, req := range batch {
+		d := bt.start.Sub(req.enq)
+		if sp := req.sp; sp.Sampled() {
+			l.mStage[trace.StageQueue].ObserveExemplar(d, metrics.Exemplar{TraceID: sp.TraceID, SpanID: sp.SpanID}, bt.synced)
+			if ex == nil {
+				ex = sp
+			}
+		} else {
+			l.mStage[trace.StageQueue].Observe(d)
+		}
+	}
+	n := uint64(len(batch))
+	observe := func(st trace.Stage, d time.Duration) {
+		if ex == nil {
+			l.mStage[st].ObserveN(d, n)
+			return
+		}
+		l.mStage[st].ObserveN(d, n-1)
+		l.mStage[st].ObserveExemplar(d, metrics.Exemplar{TraceID: ex.TraceID, SpanID: ex.SpanID}, bt.synced)
+	}
+	observe(trace.StageApply, bt.applied.Sub(bt.start))
+	if bt.wrote {
+		observe(trace.StageFsync, bt.synced.Sub(bt.applied))
 	}
 }
 
@@ -905,10 +992,11 @@ type result struct {
 func (l *Ledger) process(batch []*request) {
 	results := slices.Grow(l.w.results[:0], len(batch))[:len(batch)]
 	l.w.results = results
+	var bt batchTimes // set once the batch is synced; zero for a failed batch
 	reply := func() {
 		for i, req := range batch {
 			l.finishFlight(req.idem, results[i].idem)
-			req.resp <- response{out: results[i].out, err: results[i].err}
+			req.resp <- response{out: results[i].out, err: results[i].err, st: bt}
 			batch[i] = nil // the caller may now reuse the request
 		}
 		clear(results)
@@ -927,6 +1015,7 @@ func (l *Ledger) process(batch []*request) {
 		failAll(ErrFenced)
 		return
 	}
+	start := time.Now()
 	now := l.now()
 	t := l.w.txn
 	if t == nil {
@@ -1008,8 +1097,9 @@ func (l *Ledger) process(batch []*request) {
 		}
 	}
 	recs = enc.records(recs)
+	applied := time.Now()
+	synced, wrote := applied, false
 	if len(recs) > 0 && l.log != nil {
-		start := time.Now()
 		l.appendMu.Lock()
 		if l.Fenced() {
 			// Fenced while the batch ran: none of it reaches the log.
@@ -1024,7 +1114,8 @@ func (l *Ledger) process(batch []*request) {
 			failAll(l.unavailable())
 			return
 		}
-		l.mCommit.Observe(time.Since(start))
+		synced, wrote = time.Now(), true
+		l.mCommit.Observe(synced.Sub(applied))
 		l.mBatches.Inc()
 		l.mRecords.Add(uint64(len(recs)))
 		l.sinceSnap += len(recs)
@@ -1048,6 +1139,10 @@ func (l *Ledger) process(batch []*request) {
 	}
 	l.mCommitted.Add(uint64(committed))
 	l.mRejected.Add(uint64(rejected))
+	bt = batchTimes{start: start, applied: applied, synced: synced, wrote: wrote}
+	if len(batch) > 0 {
+		l.observeBatch(batch, &bt)
+	}
 	reply()
 }
 

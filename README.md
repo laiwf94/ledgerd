@@ -131,6 +131,31 @@ permissions and account prefixes, rejects loose JSON, bounds
 every size and wait, and emits JSON logs with request IDs and Prometheus
 metrics.
 
+### Where a write spends its time
+
+Every request joins the caller's W3C trace when it sends a `traceparent`
+header, or starts a new trace when it does not, and its log line names it
+(`trace_id`, `span_id`, and `parent_span_id` for a continued trace). A
+request that wrote through the ledger also logs how long its write spent in
+each stage of the writer: `queue_ms` (waiting for the writer to take its
+batch), `apply_ms` (running the batch against the state), `fsync_ms`
+(writing and syncing the log) and `respond_ms` (publishing the batch and
+handing back the reply).
+
+```json
+{"msg":"request","route":"/v1/transfers","status":201,"duration_ms":2.71,"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"9b1c2d0e5f6a7b8c","parent_span_id":"00f067aa0ba902b7","queue_ms":0.912,"apply_ms":0.004,"fsync_ms":1.48,"respond_ms":0.019}
+```
+
+The same stages are the histogram `ledgerd_write_stage_seconds{stage=...}`.
+A scrape that asks for OpenMetrics (`Accept: application/openmetrics-text`,
+which Prometheus sends with `--enable-feature=exemplar-storage`) gets each
+latency bucket's newest exemplar from a sampled trace (`traceparent` flags
+`01`), so a slow bucket links to a trace that shows the slow write:
+
+```text
+ledgerd_write_stage_seconds_bucket{stage="fsync",le="0.005"} 1734 # {trace_id="4bf92f3577b34da6a3ce929d0e0e4736",span_id="9b1c2d0e5f6a7b8c"} 0.00148 1798163200.123
+```
+
 ## Getting started
 
 ```console
@@ -451,7 +476,7 @@ buckets, by key ID.
 | `POST /v1/admin/backup` | Copy the ledger into `LEDGERD_BACKUP_DIR/<name>` while it keeps serving: a fresh snapshot (on a leader), the log segments from the one holding its record on, and `backup.json`. Body `{"name": ...}` (optional; 1 to 128 letters, digits, `.`, `-`, `_`, default `ledgerd-<UTC time>`). 201 with `name`, `path`, `duration_ms` and the `manifest`. 409 `backups_disabled` without `LEDGERD_BACKUP_DIR` or a data directory, `already_exists` for a name in use, `backup_in_progress` while another runs; 502 `backup_target_failed` when the upload target refuses or cannot be reached. With `LEDGERD_BACKUP_URL`, `path` is the backup's URL. Admin token, or loopback with an `admin` key without one. |
 | `GET /v1/admin/invariants` | Run the invariant checker. Admin token, or loopback with an `admin` key without one. |
 | `POST /v1/admin/keys/reload` | Read `LEDGERD_KEY_FILE` again and swap the key set, as `SIGHUP` does; 409 `no_key_file` without one, 422 `invalid_key_file` for a file that fails a check. Admin token, or loopback with an `admin` key without one. |
-| `GET /healthz`, `GET /readyz`, `GET /metrics` | Liveness, readiness (fails after a storage error; gives the journal `head`, the log position `seq`, the `role`, `leader` or `follower`, and the `epoch`; 503 `fenced` on a leader that has been replaced), Prometheus metrics. |
+| `GET /healthz`, `GET /readyz`, `GET /metrics` | Liveness, readiness (fails after a storage error; gives the journal `head`, the log position `seq`, the `role`, `leader` or `follower`, and the `epoch`; 503 `fenced` on a leader that has been replaced), Prometheus metrics (OpenMetrics with exemplars when the `Accept` header asks for it). |
 
 Listings return one page at a time. Pass `next_cursor` back unchanged with
 the same filters to get the next page; it is signed and bound to those
@@ -748,7 +773,8 @@ internal/recon     statement CSV parser and matcher
 internal/replica   follower: copies the leader's log over HTTP, applies it and measures its lag
 internal/webhook   webhook dispatcher: signed deliveries, retries with backoff, dead letters
 internal/api       HTTP API, auth, errors, logging, metrics wiring
-internal/metrics   Prometheus text exposition
+internal/metrics   Prometheus text and OpenMetrics exposition, with exemplars
+internal/trace     W3C traceparent, server spans and the writer's stages
 examples/demo.sh   walkthrough against a running server
 examples/webhook   webhook receiver: verifies signatures, applies each entry once across crashes
 examples/prometheus recording rules and alerts for replication lag and throughput

@@ -244,6 +244,84 @@ machine costs about 3 µs per transfer in memory, far below the disk's cost, so
 the disk remains the bottleneck. Partitioning is the answer beyond that (see
 [Past a single writer](#past-a-single-writer)).
 
+### Where a write spends its time
+
+A slow write has four possible causes, and the writer tells them apart.
+Each write passes through four stages, timed from four clock readings:
+when the caller submits it, when the writer takes its batch, when the
+batch is applied and encoded, and when its records are synced; the
+caller's own reading when the reply arrives ends the last stage.
+
+| Stage | From | To | Slow when |
+|---|---|---|---|
+| `queue` | `Do` queues the command | the writer takes its batch | batches ahead of it are slow, or the queue is long |
+| `apply` | the writer takes the batch | its log records are encoded | the batch is large or its commands are costly |
+| `fsync` | the records are encoded | the log has written and synced them | the disk is slow |
+| `respond` | the records are synced | the caller has the reply | publishing, waking readers, or scheduling the caller |
+
+A batch's apply and fsync are shared by every write in it, so each write
+counts the batch's. A ledger without a log, or a batch that wrote nothing
+(every command in it refused without an idempotency key), has no fsync
+stage, and its apply stage runs to the end of encoding. A command refused
+before it reaches the writer (an invalid request, a closed or fenced
+ledger) has no stages, nor has one whose caller stopped waiting.
+
+The writer stamps three times per batch and records the stages it can
+see: each request's queue stage, and the batch's apply and fsync stages
+once per batch, each counted once per request in it
+(`Histogram.ObserveN`). Only the writer touches those three histograms, so
+their counters see no contention. It puts the three times in each reply,
+and the caller times its own respond stage, the only one that ends on its
+goroutine, records it, and stores all four in its request's span. A write
+whose caller stopped waiting counts in the writer's stages but not in
+respond. The stages of a write add up to its whole time in `Do` but for
+the validation before it is queued (`TestWriteStagesAttributeASlowWrite`
+checks both, and that a held fsync shows as the fsync of the write being
+synced and as queueing of the write behind it).
+
+What it costs is clock readings: two a write on the caller's goroutine
+and one more a batch on the writer's than the commit histogram already
+took, at about 60 ns each on a 4-vCPU 2.1 GHz Xeon VM, and no allocation.
+`BenchmarkWritePath` on that VM, before and after (200,000 transfers,
+medians of four runs alternating with the build before):
+
+| Transfers/s | In memory, 1 client | In memory, 64 clients | On disk, 1 client | On disk, 64 clients |
+|---|---|---|---|---|
+| Before | 84,100 | 236,400 | 13,330 | 84,360 |
+| After | 80,400 | 234,200 | 13,030 | 84,390 |
+
+A lone client in memory, where a transfer takes 12 µs end to end, pays
+about 4% for its five clock readings; with the disk or concurrent clients
+the difference is within the runs' spread.
+
+**Traces.** The router reads the request's `traceparent` and `tracestate`
+([W3C Trace Context](https://www.w3.org/TR/trace-context/)) as a receiver
+should: version `ff`, a version `00` header that is not exactly 55
+characters, uppercase or non-hex fields, and all-zero IDs are invalid, and
+a later version is read as far as version 00's fields. A valid header is
+continued: the server's span joins its trace with the caller's span as its
+parent and keeps its flags. Otherwise a trace starts here, unsampled. Each
+request's span gets a fresh random 64-bit ID. The span lives in the
+router's per-request state, which is already in the request's context, so
+it costs no allocation or context of its own: the ledger finds it under
+the same key (`trace.ContextKey`), and `TestWritePathAllocs` still holds.
+
+The request's log line names the trace and span, and for a write, its
+stages in milliseconds (`queue_ms`, `apply_ms`, `fsync_ms`, `respond_ms`).
+
+**Exemplars.** A sampled request (`traceparent` flags `01`) is kept as
+the exemplar of the bucket it lands in, in each stage histogram and in
+`ledgerd_http_request_duration_seconds`, replacing that bucket's previous
+one. Unsampled requests never take the exemplar lock, so the common case
+is still three atomic adds per observation. Exemplars appear only in
+OpenMetrics, which `/metrics` serves when the scrape's `Accept` header
+ranks `application/openmetrics-text` above `text/plain`, as Prometheus
+does with exemplar storage on; the plain text format, the default, has no
+place for them. In OpenMetrics a counter's family is named without its
+`_total` suffix, `HELP` also escapes double quotes, and the exposition
+ends with `# EOF`. Every series of a family is written together, sorted by
+name and then labels, which both formats require.
+
 ## The log, and recovering from it
 
 The log is a command log. Each line is:
