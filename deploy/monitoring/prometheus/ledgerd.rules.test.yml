@@ -1,0 +1,289 @@
+# Unit tests for ledgerd.rules.yml and replication.rules.yml:
+#
+#   promtool test rules deploy/monitoring/prometheus/ledgerd.rules.test.yml
+#
+# CI runs them in the monitoring job, with the promtool of the Prometheus
+# image the stack uses.
+rule_files:
+  - ledgerd.rules.yml
+  - replication.rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  # A server that stops answering pages after a minute; one that answers
+  # does not.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="ledgerd",instance="node1:8080"}'
+        values: '1 1 0 0 0'
+      - series: 'up{job="ledgerd",instance="node2:8080"}'
+        values: '1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: LedgerdDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: LedgerdDown
+        exp_alerts:
+          - exp_labels: {severity: page, job: ledgerd, instance: "node1:8080"}
+            exp_annotations:
+              summary: "node1:8080 does not answer scrapes"
+              description: >-
+                Prometheus could not read /metrics for a minute: the process is down, the
+                port is unreachable or the scrape key was refused (see the target's error).
+
+  # 2% of requests answered 503 for 10 minutes pages; 0.5% does not; a
+  # server with no 5xx at all reads 0. Only a route that served requests
+  # has a p99.
+  - interval: 1m
+    input_series:
+      - series: 'ledgerd_http_requests_total{instance="a",route="/v1/transfers",code="201"}'
+        values: '0+980x15'
+      - series: 'ledgerd_http_requests_total{instance="a",route="/v1/transfers",code="503"}'
+        values: '0+20x15'
+      - series: 'ledgerd_http_requests_total{instance="b",route="/v1/transfers",code="201"}'
+        values: '0+995x15'
+      - series: 'ledgerd_http_requests_total{instance="b",route="/v1/transfers",code="503"}'
+        values: '0+5x15'
+      - series: 'ledgerd_http_requests_total{instance="c",route="/v1/transfers",code="201"}'
+        values: '0+100x15'
+      - series: 'ledgerd_http_request_duration_seconds_bucket{instance="c",route="/v1/transfers",le="0.25"}'
+        values: '0+98x15'
+      - series: 'ledgerd_http_request_duration_seconds_bucket{instance="c",route="/v1/transfers",le="0.5"}'
+        values: '0+100x15'
+      - series: 'ledgerd_http_request_duration_seconds_bucket{instance="c",route="/v1/transfers",le="+Inf"}'
+        values: '0+100x15'
+      - series: 'ledgerd_http_request_duration_seconds_count{instance="c",route="/v1/transfers"}'
+        values: '0+100x15'
+      - series: 'ledgerd_http_request_duration_seconds_bucket{instance="c",route="/v1/accounts",le="0.01"}'
+        values: '0x15'
+      - series: 'ledgerd_http_request_duration_seconds_bucket{instance="c",route="/v1/accounts",le="+Inf"}'
+        values: '0x15'
+      - series: 'ledgerd_http_request_duration_seconds_count{instance="c",route="/v1/accounts"}'
+        values: '0x15'
+    promql_expr_test:
+      - expr: ledgerd:http_errors:ratio_rate5m
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ledgerd:http_errors:ratio_rate5m{instance="a"}'
+            value: 0.02
+          - labels: 'ledgerd:http_errors:ratio_rate5m{instance="b"}'
+            value: 0.005
+          - labels: 'ledgerd:http_errors:ratio_rate5m{instance="c"}'
+            value: 0
+      # Rounded: the rates the quantile comes from are not exact in binary.
+      - expr: round(ledgerd:http_request_seconds:p99_5m, 0.001)
+        eval_time: 10m
+        exp_samples:
+          - labels: '{instance="c",route="/v1/transfers"}'
+            value: 0.375
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LedgerdHighErrorRate
+        exp_alerts:
+          - exp_labels: {severity: page, instance: a}
+            exp_annotations:
+              summary: "a answers 2% of requests with 5xx"
+              description: >-
+                More than 1% of requests failed on the server's side for 5 minutes. The request
+                logs give the error code and trace of each; /readyz fails after a storage error.
+
+  # Every fsync lands in the 0.1s bucket for 15 minutes: the p99 is over
+  # 50ms and the warning fires after its 10 minutes; queueing stays fast.
+  - interval: 1m
+    input_series:
+      - series: 'ledgerd_write_stage_seconds_bucket{instance="a",stage="fsync",le="0.05"}'
+        values: '0x20'
+      - series: 'ledgerd_write_stage_seconds_bucket{instance="a",stage="fsync",le="0.1"}'
+        values: '0+60x20'
+      - series: 'ledgerd_write_stage_seconds_bucket{instance="a",stage="fsync",le="+Inf"}'
+        values: '0+60x20'
+      - series: 'ledgerd_write_stage_seconds_bucket{instance="a",stage="queue",le="0.001"}'
+        values: '0+60x20'
+      - series: 'ledgerd_write_stage_seconds_bucket{instance="a",stage="queue",le="+Inf"}'
+        values: '0+60x20'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: LedgerdSlowFsync
+        exp_alerts: []
+      - eval_time: 18m
+        alertname: LedgerdSlowFsync
+        exp_alerts:
+          - exp_labels: {severity: warn, instance: a, stage: fsync}
+            exp_annotations:
+              summary: "Log syncs on a take 99.5ms (p99)"
+              description: >-
+                Every write waits for its batch's fsync. A disk this slow caps throughput and
+                raises every write's latency; exemplars on the dashboard link to slow writes.
+      - eval_time: 18m
+        alertname: LedgerdWritesQueueing
+        exp_alerts: []
+    promql_expr_test:
+      - expr: ledgerd:log_records_per_batch:ratio_rate5m
+        eval_time: 0m
+        exp_samples: []
+
+  # Group commit: 4 records per fsync.
+  - interval: 1m
+    input_series:
+      - series: 'ledgerd_log_records_total{instance="a"}'
+        values: '0+400x10'
+      - series: 'ledgerd_log_batches_total{instance="a"}'
+        values: '0+100x10'
+    promql_expr_test:
+      - expr: ledgerd:log_records_per_batch:ratio_rate5m
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ledgerd:log_records_per_batch:ratio_rate5m{instance="a"}'
+            value: 4
+
+  # A fenced old leader pages at once.
+  - interval: 1m
+    input_series:
+      - series: 'ledgerd_fenced{instance="old"}'
+        values: '0 0 1 1'
+      - series: 'ledgerd_fenced{instance="new"}'
+        values: '0 0 0 0'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: LedgerdFenced
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: LedgerdFenced
+        exp_alerts:
+          - exp_labels: {severity: page, instance: old}
+            exp_annotations:
+              summary: "old was replaced by a promoted follower and refuses every write"
+              description: >-
+                A leader at a higher epoch fenced this server. Point clients at the new leader
+                and restart this one as its follower, or retire it.
+
+  # Backups: a server that backed up daily and then stopped warns once 26
+  # hours pass without one; a server that never backed up stays quiet.
+  - interval: 1h
+    input_series:
+      - series: 'ledgerd_backups_total{instance="daily",result="ok"}'
+        values: '0 1x23 2x30'
+      - series: 'ledgerd_backups_total{instance="never",result="ok"}'
+        values: '0x54'
+    alert_rule_test:
+      - eval_time: 26h
+        alertname: LedgerdNoRecentBackup
+        exp_alerts: []
+      - eval_time: 52h
+        alertname: LedgerdNoRecentBackup
+        exp_alerts:
+          - exp_labels: {severity: warn, instance: daily, result: ok}
+            exp_annotations:
+              summary: "daily has no successful backup in 26 hours"
+              description: >-
+                Daily backups stopped. Check whatever calls POST /v1/admin/backup and the
+                target it writes to.
+
+  # A failed backup warns for the hour after it.
+  - interval: 1m
+    input_series:
+      - series: 'ledgerd_backups_total{instance="daily",result="failed"}'
+        values: '0x9 1x80'
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: LedgerdBackupFailed
+        exp_alerts:
+          - exp_labels: {severity: warn, instance: daily, result: failed}
+            exp_annotations:
+              summary: "An online backup of daily failed"
+              description: >-
+                POST /v1/admin/backup answered an error, which the server also logged. The
+                previous backups are kept; the next one starts afresh.
+      - eval_time: 75m
+        alertname: LedgerdBackupFailed
+        exp_alerts: []
+
+  # A key expiring in 3 days warns; one in 30 days does not. time() is
+  # 0 at the start of a test, so the expiry is given in seconds from it.
+  - interval: 1m
+    input_series:
+      - series: 'ledgerd_api_key_expiry_timestamp_seconds{instance="a",key="reports"}'
+        values: '259200x5'
+      - series: 'ledgerd_api_key_expiry_timestamp_seconds{instance="a",key="ops"}'
+        values: '2592000x5'
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: LedgerdAPIKeyExpiringSoon
+        exp_alerts:
+          - exp_labels: {severity: warn, instance: a, key: reports}
+            exp_annotations:
+              summary: "API key reports on a expires in 3d 0h 0m 0s"
+              description: >-
+                Rotate it: add a new key to the key file, reload, move the client over, then
+                remove the old one.
+
+  # Webhooks: a dead letter warns; a backlog over 1,000 for 15 minutes warns.
+  - interval: 1m
+    input_series:
+      - series: 'ledgerd_webhook_dead_letters_total{instance="a"}'
+        values: '0 0 0 1 1 1'
+      - series: 'ledgerd_webhook_backlog_entries{instance="a"}'
+        values: '5000x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: LedgerdWebhookDeadLetters
+        exp_alerts:
+          - exp_labels: {severity: warn, instance: a}
+            exp_annotations:
+              summary: "a gave up on webhook deliveries"
+              description: >-
+                A receiver failed every attempt. Fix it and replay its dead letters with
+                POST /v1/webhooks/{id}/replay.
+      - eval_time: 10m
+        alertname: LedgerdWebhookBacklog
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: LedgerdWebhookBacklog
+        exp_alerts:
+          - exp_labels: {severity: warn, instance: a}
+            exp_annotations:
+              summary: "5000 journal entries wait for webhook delivery on a"
+              description: >-
+                Receivers are slower than the ledger writes, or failing and being retried.
+                ledgerd_webhook_attempts_total by result shows which.
+
+  # Capacity refusals are reported per cap.
+  - interval: 1m
+    input_series:
+      - series: 'ledgerd_capacity_refusals_total{instance="a",cap="accounts"}'
+        values: '0 0 3 3'
+      - series: 'ledgerd_capacity_refusals_total{instance="a",cap="open_transfers"}'
+        values: '0 0 0 0'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: LedgerdCapacityRefusals
+        exp_alerts:
+          - exp_labels: {severity: warn, instance: a, cap: accounts}
+            exp_annotations:
+              summary: "a refused commands at its accounts cap"
+              description: >-
+                The ledger reached LEDGERD_MAX_ACCOUNTS, LEDGERD_MAX_OPEN_TRANSFERS or
+                LEDGERD_MAX_IDEMPOTENCY_KEYS and answered 507. Raise the cap if the machine
+                has the memory, or settle open transfers.
+
+  # A follower 45 seconds behind its leader for two minutes pages.
+  - interval: 30s
+    input_series:
+      - series: 'ledgerd_follower_lag_seconds{instance="node2:8080"}'
+        values: '0.01 0.01 45 75 105 135 165 195'
+    alert_rule_test:
+      - eval_time: 1m30s
+        alertname: LedgerdFollowerLagging
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: LedgerdFollowerLagging
+        exp_alerts:
+          - exp_labels: {severity: page, instance: "node2:8080"}
+            exp_annotations:
+              summary: "Follower node2:8080 is 2m 45s behind its leader"
+              description: >-
+                The follower has not held everything its leader had for more than 30 seconds.
+                Reads with min_seq will wait and then answer 503 lagging. Check that the leader
+                answers, the follow key is accepted and the follower's disk keeps up.

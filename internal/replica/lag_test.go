@@ -232,7 +232,7 @@ func TestReplicationLagIsMeasuredAndBounded(t *testing.T) {
 		t.Fatal("no apply times observed")
 	}
 
-	checkRules(t, "../../examples/prometheus/replication.rules.yml", freg, lreg)
+	checkRules(t, "../../deploy/monitoring/prometheus/replication.rules.yml", freg, lreg)
 
 	// A closed follower, such as a promoted one, has no lag to report.
 	f.Close()

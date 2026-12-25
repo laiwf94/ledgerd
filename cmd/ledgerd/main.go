@@ -163,6 +163,9 @@ type config struct {
 	otlpHeader   http.Header
 }
 
+// processStart is when the process started, for process_start_time_seconds.
+var processStart = time.Now()
+
 const maxIdempotencyTTL = 30 * 24 * time.Hour
 
 // maxCap is the largest value LEDGERD_MAX_ACCOUNTS and the other caps take.
@@ -666,6 +669,7 @@ func serve(ctx context.Context, getenv func(string) string, logOut io.Writer, re
 		log.Warn("LEDGERD_DATA_DIR not set; the ledger lives in memory and is lost on exit")
 	}
 	reg := metrics.New()
+	reg.RegisterProcess(processStart)
 	start := time.Now()
 	lopts := ledger.Options{Dir: cfg.dataDir, IdempotencyTTL: cfg.idemTTL, MaxBatch: cfg.maxBatch,
 		SnapshotEvery: cfg.snapEvery, SegmentBytes: cfg.segBytes, MaxAccounts: cfg.maxAccounts, MaxOpenTransfers: cfg.maxOpen,

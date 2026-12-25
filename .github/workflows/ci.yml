@@ -49,6 +49,17 @@ jobs:
       - name: Failover drill
         run: examples/replication/drill.sh
 
+  # The monitoring stack in Docker Compose, built from this commit: promtool
+  # checks the config and runs the rules' unit tests, then Prometheus,
+  # Grafana and Jaeger are checked live against a loaded leader and follower.
+  monitoring-stack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Monitoring stack
+        run: deploy/monitoring/check.sh
+
   # The log syncs differently on macOS (F_FULLFSYNC, no preallocation), so
   # its tests also run there, and the flush cost is measured on both.
   macos:

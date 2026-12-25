@@ -1,0 +1,20 @@
+# Prometheus for the monitoring stack in ../compose.yml: scrapes both ledgerd
+# nodes with a read-only key and evaluates the ledgerd and replication rules.
+# Run it with --enable-feature=exemplar-storage so write latency buckets keep
+# the trace IDs ledgerd attaches to them.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - ledgerd.rules.yml
+  - replication.rules.yml
+
+scrape_configs:
+  - job_name: ledgerd
+    # The key named "prometheus" in ../keys.json: permission read, every
+    # account, as /metrics needs. Its secret is published with this example.
+    authorization:
+      credentials: monitor-scrape-key-0123
+    static_configs:
+      - targets: ["node1:8080", "node2:8080"]

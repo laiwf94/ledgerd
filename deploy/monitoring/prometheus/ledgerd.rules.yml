@@ -1,0 +1,218 @@
+# Prometheus rules for every ledgerd server: request and write-path
+# recording rules the dashboard reads, and alerts on what needs an operator.
+# The replication rules for followers are in replication.rules.yml beside
+# this file. Load both with rule_files: in prometheus.yml.
+#
+# Every metric named here exists on a running leader or follower: that is
+# checked by cmd/ledgerd/monitoring_test.go, and the alerts are tested with
+# promtool (ledgerd.rules.test.yml). Severity is page (wake someone), warn
+# (look today) or info (worth knowing).
+groups:
+  - name: ledgerd-requests
+    rules:
+      - record: ledgerd:http_requests:rate1m
+        expr: sum by (instance, route, code) (rate(ledgerd_http_requests_total[1m]))
+      # Share of requests answered 5xx, 0 while none are. 503 lagging on a
+      # follower counts: a client asked for a write it could not see in time.
+      - record: ledgerd:http_errors:ratio_rate5m
+        expr: >-
+          (
+            sum by (instance) (rate(ledgerd_http_requests_total{code=~"5.."}[5m]))
+            or 0 * sum by (instance) (rate(ledgerd_http_requests_total[5m]))
+          )
+          / sum by (instance) (rate(ledgerd_http_requests_total[5m]))
+      # Only routes that served requests: every route has a histogram from
+      # the start, and an idle one has no quantile.
+      - record: ledgerd:http_request_seconds:p99_5m
+        expr: >-
+          histogram_quantile(0.99, sum by (instance, route, le) (rate(ledgerd_http_request_duration_seconds_bucket[5m])))
+          and on (instance, route) sum by (instance, route) (rate(ledgerd_http_request_duration_seconds_count[5m])) > 0
+
+  - name: ledgerd-writes
+    rules:
+      # Where a write spends its time: queue, apply, fsync and respond.
+      - record: ledgerd:write_stage_seconds:p99_5m
+        expr: histogram_quantile(0.99, sum by (instance, stage, le) (rate(ledgerd_write_stage_seconds_bucket[5m])))
+      - record: ledgerd:write_stage_seconds:p50_5m
+        expr: histogram_quantile(0.5, sum by (instance, stage, le) (rate(ledgerd_write_stage_seconds_bucket[5m])))
+      - record: ledgerd:commit_seconds:p99_5m
+        expr: histogram_quantile(0.99, sum by (instance, le) (rate(ledgerd_commit_duration_seconds_bucket[5m])))
+      - record: ledgerd:commands:rate1m
+        expr: sum by (instance, result) (rate(ledgerd_commands_total[1m]))
+      # Records per fsync: how much group commit is saving.
+      - record: ledgerd:log_records_per_batch:ratio_rate5m
+        expr: rate(ledgerd_log_records_total[5m]) / rate(ledgerd_log_batches_total[5m])
+
+  - name: ledgerd-alerts
+    rules:
+      - alert: LedgerdDown
+        expr: up{job="ledgerd"} == 0
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.instance }} does not answer scrapes"
+          description: >-
+            Prometheus could not read /metrics for a minute: the process is down, the
+            port is unreachable or the scrape key was refused (see the target's error).
+
+      - alert: LedgerdFenced
+        expr: ledgerd_fenced == 1
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.instance }} was replaced by a promoted follower and refuses every write"
+          description: >-
+            A leader at a higher epoch fenced this server. Point clients at the new leader
+            and restart this one as its follower, or retire it.
+
+      - alert: LedgerdHighErrorRate
+        expr: ledgerd:http_errors:ratio_rate5m > 0.01
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.instance }} answers {{ $value | humanizePercentage }} of requests with 5xx"
+          description: >-
+            More than 1% of requests failed on the server's side for 5 minutes. The request
+            logs give the error code and trace of each; /readyz fails after a storage error.
+
+      - alert: LedgerdSlowFsync
+        expr: ledgerd:write_stage_seconds:p99_5m{stage="fsync"} > 0.05
+        for: 10m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Log syncs on {{ $labels.instance }} take {{ $value | humanizeDuration }} (p99)"
+          description: >-
+            Every write waits for its batch's fsync. A disk this slow caps throughput and
+            raises every write's latency; exemplars on the dashboard link to slow writes.
+
+      - alert: LedgerdWritesQueueing
+        expr: ledgerd:write_stage_seconds:p99_5m{stage="queue"} > 0.1
+        for: 10m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Writes on {{ $labels.instance }} wait {{ $value | humanizeDuration }} for the writer (p99)"
+          description: >-
+            The single writer is saturated: offered writes arrive faster than it commits
+            them. Compare ledgerd:commands:rate1m with the fsync time.
+
+      - alert: LedgerdCapacityRefusals
+        expr: increase(ledgerd_capacity_refusals_total[10m]) > 0
+        labels:
+          severity: warn
+        annotations:
+          summary: "{{ $labels.instance }} refused commands at its {{ $labels.cap }} cap"
+          description: >-
+            The ledger reached LEDGERD_MAX_ACCOUNTS, LEDGERD_MAX_OPEN_TRANSFERS or
+            LEDGERD_MAX_IDEMPOTENCY_KEYS and answered 507. Raise the cap if the machine
+            has the memory, or settle open transfers.
+
+      - alert: LedgerdSnapshotFailing
+        expr: increase(ledgerd_snapshots_total{result="failed"}[15m]) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.instance }} failed to write a snapshot"
+          description: >-
+            Without snapshots the log is never trimmed and recovery replays more of it.
+            The server logs the error; check the data directory's free space.
+
+      - alert: LedgerdBackupFailed
+        expr: increase(ledgerd_backups_total{result="failed"}[1h]) > 0
+        labels:
+          severity: warn
+        annotations:
+          summary: "An online backup of {{ $labels.instance }} failed"
+          description: >-
+            POST /v1/admin/backup answered an error, which the server also logged. The
+            previous backups are kept; the next one starts afresh.
+
+      # Fires only on a server that has backed up since it started, so a
+      # server that takes no backups raises nothing.
+      - alert: LedgerdNoRecentBackup
+        expr: >-
+          increase(ledgerd_backups_total{result="ok"}[26h]) == 0
+          and on (instance) ledgerd_backups_total{result="ok"} > 0
+        labels:
+          severity: warn
+        annotations:
+          summary: "{{ $labels.instance }} has no successful backup in 26 hours"
+          description: >-
+            Daily backups stopped. Check whatever calls POST /v1/admin/backup and the
+            target it writes to.
+
+      - alert: LedgerdWebhookDeadLetters
+        expr: increase(ledgerd_webhook_dead_letters_total[15m]) > 0
+        labels:
+          severity: warn
+        annotations:
+          summary: "{{ $labels.instance }} gave up on webhook deliveries"
+          description: >-
+            A receiver failed every attempt. Fix it and replay its dead letters with
+            POST /v1/webhooks/{id}/replay.
+
+      - alert: LedgerdWebhookBacklog
+        expr: ledgerd_webhook_backlog_entries > 1000
+        for: 15m
+        labels:
+          severity: warn
+        annotations:
+          summary: "{{ $value }} journal entries wait for webhook delivery on {{ $labels.instance }}"
+          description: >-
+            Receivers are slower than the ledger writes, or failing and being retried.
+            ledgerd_webhook_attempts_total by result shows which.
+
+      - alert: LedgerdTraceSpansDropped
+        expr: sum by (instance, reason) (increase(ledgerd_otlp_spans_dropped_total[15m])) > 0
+        labels:
+          severity: info
+        annotations:
+          summary: "{{ $labels.instance }} dropped trace spans ({{ $labels.reason }})"
+          description: >-
+            The OTLP collector is unreachable, refusing spans or slower than the sampled
+            traffic. Requests are unaffected; lower LEDGERD_TRACE_SAMPLE or fix the collector.
+
+      - alert: LedgerdAPIKeyExpiringSoon
+        expr: ledgerd_api_key_expiry_timestamp_seconds - time() < 7 * 86400
+        labels:
+          severity: warn
+        annotations:
+          summary: "API key {{ $labels.key }} on {{ $labels.instance }} expires in {{ $value | humanizeDuration }}"
+          description: >-
+            Rotate it: add a new key to the key file, reload, move the client over, then
+            remove the old one.
+
+      - alert: LedgerdClientRateLimited
+        expr: sum by (instance, key) (rate(ledgerd_rate_limit_requests_total{result="limited"}[5m])) > 0
+        for: 15m
+        labels:
+          severity: info
+        annotations:
+          summary: "Key {{ $labels.key }} has been rate limited on {{ $labels.instance }} for 15 minutes"
+          description: >-
+            The client sends more than its token bucket allows and gets 429. Raise its
+            rate_limit in the key file or slow the client.
+
+      - alert: LedgerdEntryStreamSlowConsumers
+        expr: increase(ledgerd_entry_stream_slow_disconnects_total[15m]) > 0
+        labels:
+          severity: info
+        annotations:
+          summary: "{{ $labels.instance }} closed entry streams whose consumers fell behind"
+          description: >-
+            A consumer that does not read in time is disconnected and must resume from its
+            cursor. Frequent disconnects mean the consumer is too slow.
+
+      - alert: LedgerdReconBreaksAged
+        expr: ledgerd_recon_open_breaks{bucket="30+"} > 0
+        for: 1h
+        labels:
+          severity: warn
+        annotations:
+          summary: "{{ $value }} reconciliation breaks on {{ $labels.instance }} are over 30 days old"
+          description: >-
+            Saved reconciliation runs hold unmatched items older than 30 days. Review them
+            with GET /v1/reconciliations/breaks/aging.

@@ -376,6 +376,60 @@ JSON, `BenchmarkEncode`) on the exporter's goroutine, so sampling every
 request would cost a busy server a share of a core; a ratio of 1% or less,
 the usual choice in production, makes it negligible.
 
+### The monitoring stack
+
+`deploy/monitoring` is what an operator needs to watch a deployment, and
+it is tested like code, because a dashboard or alert that names a metric
+the server does not expose fails silently: the panel reads "No data" and
+the alert never fires.
+
+| Part | What it holds |
+|---|---|
+| `prometheus/ledgerd.rules.yml` | recording rules for requests (rate, 5xx share, p99 by route) and the write path (p50 and p99 per stage, commit p99, commands, records per fsync), and 16 alerts |
+| `prometheus/replication.rules.yml` | shipping throughput, follower apply time, and the lag alerts (see Replication lag) |
+| `prometheus/ledgerd.rules.test.yml` | promtool unit tests: each important alert fires when it should and not before, with its labels and text |
+| `grafana/dashboards/ledgerd.json` | one dashboard, every query narrowed by `$instance`, from the datasource variable |
+| `compose.yml`, `keys.json` | a leader and a follower, Prometheus with exemplar storage, Grafana provisioned with the dashboard and both data sources, Jaeger, a load client |
+| `check.sh` | the stack started and checked live, in CI |
+
+Three checks keep them honest. `TestMonitoringStack` reads the rules and
+the dashboard, collects every metric they name and every label value they
+select on (`stage="fsync"`, `result="limited"`, `bucket="30+"`), runs a
+leader and a follower configured as the stack runs them (its `keys.json`,
+a backup directory, traces sent to a collector, plus a key that is rate
+limited and expires so those families have series), writes, backs up and
+reads back through the follower, and scrapes both with the scrape key from
+`prometheus.yml`: every name and selection must be exposed. It also checks
+that every recording rule used is defined once and used somewhere, every
+alert has a severity, summary and description, panels do not overlap, and
+Compose mounts only files that exist. It found the first gap at once:
+`ledgerd_idempotent_replays_total` was created on the first replay, so a
+rate over it had no series on a server that had never replayed; it is now
+registered at start, as every other counter is. The promtool tests pin
+the alerts' arithmetic, including that the 5xx share reads 0, not nothing,
+on a server without errors, and that an idle route has no p99 series
+(every route's histogram exists from the start). `check.sh` then runs
+everything for real: promtool from the image the stack uses, both targets
+up with the read-only key, every rule evaluating, the recording rules
+carrying the load, a backup counted, an exemplar's trace found in Jaeger,
+no `page` or `warn` alert firing, and Grafana answering through its data
+source with the dashboard provisioned.
+
+Some alerts need care to be quiet when nothing is wrong. A counter that
+only some servers move, such as backups, alerts on staleness only where it
+has moved since the server started (`LedgerdNoRecentBackup` is joined with
+`ledgerd_backups_total{result="ok"} > 0`), so a server that takes no
+backups raises nothing. Error shares are 0 rather than absent, so a panel
+shows a flat line rather than "No data" and the alert's expression always
+has a value to compare.
+
+The process series (`process_*`, `go_*`) use the names of Prometheus'
+client libraries, so existing dashboards and alerts recognise them, but
+come from `runtime/metrics`, `getrusage` and `/proc/self/statm` at scrape
+time: no `runtime.ReadMemStats`, which stops the world, and nothing running
+between scrapes. One scrape reads `runtime/metrics` once for all the
+gauges that use it.
+
 ## The log, and recovering from it
 
 The log is a command log. Each line is:
@@ -3952,7 +4006,7 @@ of up to 1 MiB; shipping throughput is the rate of
 `ledgerd_follower_records_applied_total`,
 `ledgerd_follower_bytes_applied_total` and, on the leader,
 `ledgerd_replication_shipped_bytes_total`. The recording rules and alerts
-in `examples/prometheus/replication.rules.yml` are checked against a
+in `deploy/monitoring/prometheus/replication.rules.yml` are checked against a
 running leader and follower by `internal/replica/lag_test.go`, which also
 holds a follower under a steady 2,000 transfers a second to under a
 second of lag (it measures about 10 ms with the race detector), stalls the

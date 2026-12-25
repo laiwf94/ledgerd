@@ -145,6 +145,9 @@ type Server struct {
 
 	readWait                 time.Duration
 	mReadWaits, mReadLagging *metrics.Counter
+	// mReplays counts requests answered from the idempotency store. It is
+	// registered at start, so a rate over it exists before the first replay.
+	mReplays *metrics.Counter
 
 	promoteFn PromoteFunc
 	backups   backups
@@ -214,6 +217,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	s.mReadWaits = s.m.Counter("ledgerd_read_waits_total", "", "Reads with min_seq that waited for the ledger to reach it.")
 	s.mReadLagging = s.m.Counter("ledgerd_read_lagging_total", "", "Reads with min_seq answered 503 lagging because the ledger did not reach it in time.")
+	s.mReplays = s.m.Counter("ledgerd_idempotent_replays_total", "", "Requests answered from the idempotency store.")
 	s.streams = newStreams(cfg, s.m)
 	s.exports = make(chan struct{}, MaxConcurrentExports)
 	s.shipments = make(chan struct{}, MaxConcurrentShipments)
@@ -854,7 +858,7 @@ func (s *Server) do(w http.ResponseWriter, r *http.Request, cmd ledger.Command, 
 	out, err := s.l.Do(ctx, cmd, id)
 	if out.Replayed {
 		w.Header().Set(replayedHeader, "true")
-		s.m.Counter("ledgerd_idempotent_replays_total", "", "Requests answered from the idempotency store.").Inc()
+		s.mReplays.Inc()
 	}
 	return out, err
 }

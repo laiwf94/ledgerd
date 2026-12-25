@@ -1,6 +1,7 @@
 # Prometheus rules for ledgerd followers and the leaders they copy from.
-# Load with rule_files: in prometheus.yml. Every metric named here is checked
-# against a running leader and follower by internal/replica/lag_test.go.
+# Load with rule_files: in prometheus.yml, as the monitoring stack beside it
+# does. Every metric named here is checked against a running leader and
+# follower by internal/replica/lag_test.go and cmd/ledgerd/monitoring_test.go.
 #
 # The lag series exist only on a running follower: a promoted server drops
 # them, so it raises no lag alert. ledgerd_follower_lag_seconds keeps

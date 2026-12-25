@@ -1,0 +1,128 @@
+# A local monitoring stack: a ledgerd leader and its follower, Prometheus
+# with the ledgerd and replication rules, Grafana with the ledgerd
+# dashboard, Jaeger receiving sampled traces over OTLP, and a client writing
+# a steady 200 transfers a second so there is something to look at.
+#
+#   docker compose -f deploy/monitoring/compose.yml up -d --build
+#
+# Then open Grafana at http://127.0.0.1:3000 (dashboard "ledgerd"),
+# Prometheus at http://127.0.0.1:9090 (Alerts lists every rule) and Jaeger at
+# http://127.0.0.1:16686. deploy/monitoring/check.sh starts the stack and
+# checks every part of it, as CI does.
+#
+# The API key, scrape key and admin token are published here, so use them
+# for this example only. Ports are bound to 127.0.0.1. Data lives in volumes
+# until `down -v`.
+
+x-node: &node
+  build:
+    context: ../..
+  image: ledgerd:monitoring-example
+  restart: unless-stopped
+  stop_grace_period: 30s
+
+x-env: &env
+  LEDGERD_API_KEYS: monitor-ops-key-0123456789
+  LEDGERD_KEY_FILE: /etc/ledgerd/keys.json
+  LEDGERD_ADMIN_TOKEN: monitor-admin-token-0123
+  LEDGERD_CURSOR_SECRET: monitor-cursor-secret-0123
+  # One trace in ten is sent to Jaeger and linked from latency exemplars.
+  LEDGERD_OTLP_ENDPOINT: http://jaeger:4318/v1/traces
+  LEDGERD_TRACE_SAMPLE: "0.1"
+  LEDGERD_SNAPSHOT_EVERY: "20000"
+
+services:
+  node1:
+    <<: *node
+    environment:
+      <<: *env
+      LEDGERD_BACKUP_DIR: /backups
+    ports: ["127.0.0.1:${NODE1_PORT:-18091}:8080"]
+    volumes:
+      - ./keys.json:/etc/ledgerd/keys.json:ro
+      - node1-data:/data
+      - node1-backups:/backups
+    depends_on:
+      backups-owner:
+        condition: service_completed_successfully
+      jaeger:
+        condition: service_started
+
+  node2:
+    <<: *node
+    environment:
+      <<: *env
+      LEDGERD_FOLLOW: http://node1:8080
+      LEDGERD_FOLLOW_KEY: monitor-ops-key-0123456789
+    ports: ["127.0.0.1:${NODE2_PORT:-18092}:8080"]
+    volumes:
+      - ./keys.json:/etc/ledgerd/keys.json:ro
+      - node2-data:/data
+    depends_on: [node1, jaeger]
+
+  # The ledgerd image runs as nonroot (65532); a new volume belongs to root.
+  backups-owner:
+    image: busybox:1.36
+    command: ["chown", "65532:65532", "/backups"]
+    volumes: [node1-backups:/backups]
+
+  load:
+    image: golang:1.27-alpine
+    working_dir: /src
+    environment:
+      GOFLAGS: -buildvcs=false
+      LEDGERD_API_KEY: monitor-ops-key-0123456789
+    command:
+      - sh
+      - -c
+      - >-
+        go build -o /usr/local/bin/ledgerbench ./cmd/ledgerbench &&
+        while :; do
+        ledgerbench -url http://node1:8080 -rate 200 -workers 16 -accounts 1000 -warmup 0s -duration 1h;
+        sleep 5;
+        done
+    volumes:
+      - ../..:/src:ro
+    restart: unless-stopped
+    depends_on: [node1]
+
+  prometheus:
+    image: prom/prometheus:v3.4.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --enable-feature=exemplar-storage
+      - --storage.tsdb.retention.time=7d
+    ports: ["127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"]
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:12.0.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_AUTH_DISABLE_LOGIN_FORM: "false"
+      GF_SECURITY_ADMIN_PASSWORD: monitor-grafana-admin
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/ledgerd.json
+    ports: ["127.0.0.1:${GRAFANA_PORT:-3000}:3000"]
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on: [prometheus]
+    restart: unless-stopped
+
+  jaeger:
+    image: jaegertracing/jaeger:2.5.0
+    environment:
+      # Listen for OTLP on every interface, not only the container's loopback.
+      JAEGER_LISTEN_HOST: 0.0.0.0
+    ports: ["127.0.0.1:${JAEGER_PORT:-16686}:16686"]
+    restart: unless-stopped
+
+volumes:
+  node1-data:
+  node1-backups:
+  node2-data:
+  prometheus-data:

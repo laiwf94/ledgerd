@@ -181,6 +181,44 @@ dropped and counted in `ledgerd_otlp_spans_dropped_total{reason=...}`, and
 a refused batch is retried with backoff, honouring `Retry-After`. Spans
 still queued at shutdown are sent before the process exits.
 
+### A monitoring stack
+
+[deploy/monitoring](deploy/monitoring) runs a leader and a follower with
+Prometheus, Grafana and Jaeger, and a client writing 200 transfers a
+second:
+
+```console
+docker compose -f deploy/monitoring/compose.yml up -d --build
+```
+
+Grafana (http://127.0.0.1:3000) opens on the `ledgerd` dashboard:
+requests and their p99 by route, each stage of the write path with
+exemplars that open the trace in Jaeger, commands, group commit, storage,
+snapshots and backups, replication lag and throughput, webhooks, entry
+streams, trace export, rate limits, API key expiry, aged reconciliation
+breaks, and what the process costs (resident memory, Go heap, CPU,
+goroutines). Prometheus scrapes with a read-only key and loads
+[ledgerd.rules.yml](deploy/monitoring/prometheus/ledgerd.rules.yml) and
+[replication.rules.yml](deploy/monitoring/prometheus/replication.rules.yml):
+recording rules for the dashboard, and alerts labelled `page`, `warn` or
+`info` for a server that is down or fenced, 5xx above 1%, slow fsyncs,
+writes queueing, refusals at a cap, failed snapshots, failed or missing
+backups, webhook dead letters and backlog, dropped spans, keys about to
+expire, rate-limited clients, slow stream consumers, breaks over 30 days
+old, and a lagging follower. The files work without Compose too: point
+`prometheus.yml`'s targets at your servers and import the dashboard JSON.
+
+`/metrics` also exposes `process_start_time_seconds`,
+`process_cpu_seconds_total`, `process_resident_memory_bytes` (Linux),
+`go_goroutines`, `go_memstats_heap_inuse_bytes`, `go_memstats_sys_bytes` and
+`go_gc_cycles_total`, under the names Prometheus' client libraries use, read
+at scrape time without stopping the world.
+`cmd/ledgerd/monitoring_test.go` checks that every metric and label value
+the rules and the dashboard name is exposed by a running leader or
+follower, `promtool test rules` runs the alerts' unit tests, and
+`deploy/monitoring/check.sh` (CI's `monitoring-stack` job) starts the
+stack and checks it end to end.
+
 ## Getting started
 
 ```console
@@ -308,7 +346,7 @@ follower is promoted. `ledgerd_follower_apply_seconds` times each piece of
 shipped log it makes durable and applies, and the
 `ledgerd_follower_{records,bytes}_applied_total` and leader-side
 `ledgerd_replication_shipped_bytes_total` counters give shipping
-throughput. [examples/prometheus/replication.rules.yml](examples/prometheus/replication.rules.yml)
+throughput. [deploy/monitoring/prometheus/replication.rules.yml](deploy/monitoring/prometheus/replication.rules.yml)
 has recording rules for the throughput and alerts for a lagging follower,
 failing fetches, slow applies and reads answered `lagging`. See
 [docs/DESIGN.md](docs/DESIGN.md#replication-lag).

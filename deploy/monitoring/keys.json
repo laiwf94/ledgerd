@@ -1,0 +1,3 @@
+{"keys": [
+  {"id": "prometheus", "secret_sha256": "aaf7e23188ff5d7fb039b35d989156af4aa6b2fdac4bc8593a436beaa2d08237", "permissions": ["read"]}
+]}

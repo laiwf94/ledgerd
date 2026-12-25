@@ -241,6 +241,10 @@ func TestEndToEndCardPayment(t *testing.T) {
 func TestIdempotencyOverHTTP(t *testing.T) {
 	f := newFixture(t, nil)
 	f.accounts()
+	// The replay counter exists before the first replay, so a rate over it does.
+	if m := f.call("GET", "/metrics", ""); !strings.Contains(string(m.body), "\nledgerd_idempotent_replays_total 0\n") {
+		t.Fatalf("metrics before any replay:\n%s", m.body)
+	}
 	body := `{"currency":"USD","postings":[{"account":"bank","direction":"debit","amount":100},{"account":"alice","direction":"credit","amount":100}]}`
 	first := f.call("POST", "/v1/transfers", body, "Idempotency-Key", "pay-1")
 	if first.status != 201 || first.header.Get(replayedHeader) != "" {
@@ -252,6 +256,9 @@ func TestIdempotencyOverHTTP(t *testing.T) {
 	again := f.call("POST", "/v1/transfers", reordered, "Idempotency-Key", "pay-1")
 	if again.status != 201 || again.header.Get(replayedHeader) != "true" || !bytes.Equal(again.body, first.body) {
 		t.Fatalf("retry: %d %s %s", again.status, again.header, again.body)
+	}
+	if m := f.call("GET", "/metrics", ""); !strings.Contains(string(m.body), "\nledgerd_idempotent_replays_total 1\n") {
+		t.Fatalf("metrics after one replay:\n%s", m.body)
 	}
 	// Same key, different request.
 	r := f.call("POST", "/v1/transfers", strings.Replace(body, "100", "200", 2), "Idempotency-Key", "pay-1")

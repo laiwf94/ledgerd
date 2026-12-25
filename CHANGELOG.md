@@ -30,7 +30,7 @@ current formats.
   leader had; it keeps growing while the leader does not answer) and
   `ledgerd_follower_leader_seq`, removed once it is promoted, plus the
   histogram `ledgerd_follower_apply_seconds`. New
-  `examples/prometheus/replication.rules.yml` records shipping throughput
+  `deploy/monitoring/prometheus/replication.rules.yml` records shipping throughput
   and alerts on a lagging follower, failing fetches, slow applies and
   reads answered `lagging`; a test checks every metric it names. In Go:
   `replica.Follower.Lag`.
