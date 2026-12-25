@@ -59,6 +59,15 @@
 //	LEDGERD_BACKUP_TOKEN     bearer token sent with every upload (https, or http to a loopback address)
 //	LEDGERD_BACKUP_CHUNK     bytes per upload request; larger files are uploaded resumably (default 8388608,
 //	                         65536 to 1073741824; 0 sends each file in one PUT, for servers without ranges)
+//	LEDGERD_TRACE_SAMPLE     fraction of the traces that start at this server to record, 0 to 1 (default 0); a
+//	                         request with a traceparent keeps its caller's sampled flag. Sampled requests are
+//	                         the exemplars on /metrics and the spans sent to LEDGERD_OTLP_ENDPOINT
+//	LEDGERD_OTLP_ENDPOINT    OTLP/HTTP traces URL of an OpenTelemetry collector, such as
+//	                         http://collector:4318/v1/traces: sampled requests and their write stages are
+//	                         sent there as JSON in batches; when unset no spans are sent
+//	LEDGERD_OTLP_HEADERS     headers sent with every export, as name=value pairs separated by commas, values
+//	                         percent-encoded, such as Authorization=Bearer%20abc (https, or http to a loopback
+//	                         address)
 //	LEDGERD_LOG_LEVEL        debug, info, warn or error (default info)
 package main
 
@@ -75,6 +84,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -86,7 +96,9 @@ import (
 	"github.com/laiwf94/ledgerd/internal/export"
 	"github.com/laiwf94/ledgerd/internal/ledger"
 	"github.com/laiwf94/ledgerd/internal/metrics"
+	"github.com/laiwf94/ledgerd/internal/otlp"
 	"github.com/laiwf94/ledgerd/internal/replica"
+	"github.com/laiwf94/ledgerd/internal/trace"
 	"github.com/laiwf94/ledgerd/internal/webhook"
 )
 
@@ -143,6 +155,12 @@ type config struct {
 	// there, with backupToken as a bearer token, in chunks of backupChunk.
 	backupDir, backupURL, backupToken string
 	backupChunk                       int64
+
+	// sampler picks the traces started here that are recorded; with
+	// otlpEndpoint their spans are sent there, with otlpHeader.
+	sampler      trace.Sampler
+	otlpEndpoint string
+	otlpHeader   http.Header
 }
 
 const maxIdempotencyTTL = 30 * 24 * time.Hour
@@ -316,6 +334,9 @@ func loadConfig(getenv func(string) string) (config, error) {
 	if err := backupUpload(&c, getenv); err != nil {
 		return c, err
 	}
+	if err := tracing(&c, getenv); err != nil {
+		return c, err
+	}
 	if v := getenv("LEDGERD_LOG_LEVEL"); v != "" {
 		if err := c.logLevel.UnmarshalText([]byte(v)); err != nil {
 			return c, fmt.Errorf("LEDGERD_LOG_LEVEL: %v", err)
@@ -374,6 +395,109 @@ func backupUpload(c *config, getenv func(string) string) error {
 		c.backupChunk = n
 	}
 	return nil
+}
+
+// tracing reads LEDGERD_TRACE_SAMPLE, LEDGERD_OTLP_ENDPOINT and
+// LEDGERD_OTLP_HEADERS.
+func tracing(c *config, getenv func(string) string) error {
+	if v := getenv("LEDGERD_TRACE_SAMPLE"); v != "" {
+		f, err := strconv.ParseFloat(v, 64)
+		if err == nil {
+			c.sampler, err = trace.NewSampler(f)
+		}
+		if err != nil {
+			return errors.New("LEDGERD_TRACE_SAMPLE must be a fraction from 0 to 1")
+		}
+	}
+	c.otlpEndpoint = getenv("LEDGERD_OTLP_ENDPOINT")
+	headers := getenv("LEDGERD_OTLP_HEADERS")
+	if c.otlpEndpoint == "" {
+		if headers != "" {
+			return errors.New("LEDGERD_OTLP_HEADERS needs LEDGERD_OTLP_ENDPOINT")
+		}
+		return nil
+	}
+	u, err := url.Parse(c.otlpEndpoint)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return errors.New("LEDGERD_OTLP_ENDPOINT must be an http or https URL without credentials, such as http://collector:4318/v1/traces")
+	}
+	if headers == "" {
+		return nil
+	}
+	if c.otlpHeader, err = parseHeaders(headers); err != nil {
+		return fmt.Errorf("LEDGERD_OTLP_HEADERS: %v", err)
+	}
+	if u.Scheme != "https" && !loopbackHost(u.Hostname()) {
+		return errors.New("LEDGERD_OTLP_HEADERS are sent only over https, or plain http to a loopback address")
+	}
+	return nil
+}
+
+// parseHeaders reads name=value pairs separated by commas, each value
+// percent-encoded, as OpenTelemetry's OTEL_EXPORTER_OTLP_HEADERS has them.
+func parseHeaders(s string) (http.Header, error) {
+	h := http.Header{}
+	for _, pair := range strings.Split(s, ",") {
+		if strings.TrimSpace(pair) == "" {
+			continue
+		}
+		name, value, ok := strings.Cut(pair, "=")
+		name = strings.TrimSpace(name)
+		if !ok || !headerToken(name) {
+			return nil, fmt.Errorf("%q is not name=value with a valid header name", strings.TrimSpace(pair))
+		}
+		v, err := url.PathUnescape(strings.TrimSpace(value))
+		if err != nil {
+			return nil, fmt.Errorf("the value of %s is not percent-encoded", name)
+		}
+		for i := 0; i < len(v); i++ {
+			if b := v[i]; (b < 0x20 && b != '\t') || b == 0x7f {
+				return nil, fmt.Errorf("the value of %s has a control character", name)
+			}
+		}
+		if k := http.CanonicalHeaderKey(name); k == "Content-Type" || k == "Content-Length" || k == "Host" {
+			return nil, fmt.Errorf("%s is set by the exporter", k)
+		}
+		h.Add(name, v)
+	}
+	if len(h) == 0 {
+		return nil, errors.New("no headers")
+	}
+	return h, nil
+}
+
+// headerToken reports whether s is an HTTP field name (RFC 9110 token).
+func headerToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if !('a' <= b && b <= 'z' || 'A' <= b && b <= 'Z' || '0' <= b && b <= '9' || strings.IndexByte("!#$%&'*+-.^_`|~", b) >= 0) {
+			return false
+		}
+	}
+	return true
+}
+
+// spanExporter starts the OTLP exporter LEDGERD_OTLP_ENDPOINT asks for, or
+// returns nil without one.
+func spanExporter(cfg config, log *slog.Logger, reg *metrics.Registry) (*otlp.Exporter, error) {
+	if cfg.otlpEndpoint == "" {
+		return nil, nil
+	}
+	host, _ := os.Hostname()
+	version := ""
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "(devel)" {
+		version = bi.Main.Version
+	}
+	e, err := otlp.New(otlp.Config{Endpoint: cfg.otlpEndpoint, Header: cfg.otlpHeader, ServiceVersion: version,
+		InstanceID: host, Logger: log, Metrics: reg})
+	if err != nil {
+		return nil, err
+	}
+	log.Info("exporting spans", "endpoint", cfg.otlpEndpoint)
+	return e, nil
 }
 
 func loopbackHost(h string) bool {
@@ -621,9 +745,24 @@ func serve(ctx context.Context, getenv func(string) string, logOut io.Writer, re
 	if err != nil {
 		return err
 	}
-	srv, err := api.New(api.Config{Ledger: l, APIKeys: cfg.apiKeys, Keys: cfg.keys, LoadKeys: loadKeys, AdminToken: cfg.adminToken,
+	spans, err := spanExporter(cfg, log, reg)
+	if err != nil {
+		return err
+	}
+	acfg := api.Config{Ledger: l, APIKeys: cfg.apiKeys, Keys: cfg.keys, LoadKeys: loadKeys, AdminToken: cfg.adminToken,
 		RateLimit: cfg.rateLimit, CursorSecret: cfg.cursorKey, ExportSigner: signer, Logger: log, Metrics: reg, ReadWait: readWait(cfg.readWait),
-		BackupTarget: target, Promote: promote})
+		BackupTarget: target, Promote: promote, TraceSampler: cfg.sampler}
+	if spans != nil {
+		acfg.Spans = spans
+		defer func() { // after the server stops: the last requests' spans go too
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := spans.Close(ctx); err != nil {
+				log.Warn("otlp: spans still queued at exit were dropped", "error", err.Error())
+			}
+		}()
+	}
+	srv, err := api.New(acfg)
 	if err != nil {
 		return err
 	}

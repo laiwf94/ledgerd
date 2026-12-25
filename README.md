@@ -156,6 +156,31 @@ latency bucket's newest exemplar from a sampled trace (`traceparent` flags
 ledgerd_write_stage_seconds_bucket{stage="fsync",le="0.005"} 1734 # {trace_id="4bf92f3577b34da6a3ce929d0e0e4736",span_id="9b1c2d0e5f6a7b8c"} 0.00148 1798163200.123
 ```
 
+Sampled requests can also be sent to an OpenTelemetry collector as traces,
+over OTLP/HTTP with JSON bodies. Each request is a server span named for
+its route (`POST /v1/transfers`), with its method, route, status and request
+ID, under the caller's span when it sent a `traceparent`; a write adds a
+child span for each stage it went through (`ledger.queue`, `ledger.apply`,
+`ledger.fsync`, `ledger.respond`), so the trace shows where its time went.
+
+```console
+LEDGERD_OTLP_ENDPOINT=http://collector:4318/v1/traces \
+LEDGERD_TRACE_SAMPLE=0.01 \
+ledgerd
+```
+
+A request continuing a caller's trace is sampled when the caller sampled it
+(`traceparent` flags `01`); `LEDGERD_TRACE_SAMPLE` picks the fraction of the
+traces that start at ledgerd (default 0), from the trace ID as
+OpenTelemetry's ratio sampler does. `LEDGERD_OTLP_HEADERS` adds headers to
+every export, such as `Authorization=Bearer%20<token>` (values
+percent-encoded; https, or plain http to a loopback collector). Spans wait
+in a bounded queue and go out in batches every second; a collector that is
+slow or down never slows a request: when the queue is full spans are
+dropped and counted in `ledgerd_otlp_spans_dropped_total{reason=...}`, and
+a refused batch is retried with backoff, honouring `Retry-After`. Spans
+still queued at shutdown are sent before the process exits.
+
 ## Getting started
 
 ```console
@@ -774,7 +799,8 @@ internal/replica   follower: copies the leader's log over HTTP, applies it and m
 internal/webhook   webhook dispatcher: signed deliveries, retries with backoff, dead letters
 internal/api       HTTP API, auth, errors, logging, metrics wiring
 internal/metrics   Prometheus text and OpenMetrics exposition, with exemplars
-internal/trace     W3C traceparent, server spans and the writer's stages
+internal/trace     W3C traceparent, server spans, sampling and the writer's stages
+internal/otlp      OTLP/HTTP JSON trace exporter: bounded queue, batches, retries
 examples/demo.sh   walkthrough against a running server
 examples/webhook   webhook receiver: verifies signatures, applies each entry once across crashes
 examples/prometheus recording rules and alerts for replication lag and throughput

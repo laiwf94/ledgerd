@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 	"github.com/laiwf94/ledgerd/internal/backup"
 	"github.com/laiwf94/ledgerd/internal/ledger"
 	"github.com/laiwf94/ledgerd/internal/replica"
+	"github.com/laiwf94/ledgerd/internal/trace"
 	"github.com/laiwf94/ledgerd/internal/webhook"
 )
 
@@ -137,6 +140,18 @@ func TestLoadConfigErrors(t *testing.T) {
 		"LEDGERD_BACKUP_CHUNK must be":                       {"LEDGERD_API_KEYS": "k", "LEDGERD_DATA_DIR": "/d", "LEDGERD_BACKUP_DIR": "/b", "LEDGERD_BACKUP_URL": "https://store/b", "LEDGERD_BACKUP_CHUNK": "1000"},
 		"LEDGERD_BACKUP_CHUNK must be ":                      {"LEDGERD_API_KEYS": "k", "LEDGERD_DATA_DIR": "/d", "LEDGERD_BACKUP_DIR": "/b", "LEDGERD_BACKUP_URL": "https://store/b", "LEDGERD_BACKUP_CHUNK": "8MiB"},
 		"LEDGERD_BACKUP_TOKEN and LEDGERD_BACKUP_CHUNK need": {"LEDGERD_API_KEYS": "k", "LEDGERD_DATA_DIR": "/d", "LEDGERD_BACKUP_DIR": "/b", "LEDGERD_BACKUP_TOKEN": "t"},
+		"LEDGERD_TRACE_SAMPLE must be":                       {"LEDGERD_API_KEYS": "k", "LEDGERD_TRACE_SAMPLE": "1.5"},
+		"LEDGERD_TRACE_SAMPLE must be ":                      {"LEDGERD_API_KEYS": "k", "LEDGERD_TRACE_SAMPLE": "half"},
+		"LEDGERD_OTLP_HEADERS needs LEDGERD_OTLP_ENDPOINT":   {"LEDGERD_API_KEYS": "k", "LEDGERD_OTLP_HEADERS": "a=b"},
+		"LEDGERD_OTLP_ENDPOINT must be":                      {"LEDGERD_API_KEYS": "k", "LEDGERD_OTLP_ENDPOINT": "collector:4318"},
+		"LEDGERD_OTLP_ENDPOINT must be ":                     {"LEDGERD_API_KEYS": "k", "LEDGERD_OTLP_ENDPOINT": "https://u:p@collector/v1/traces"},
+		"LEDGERD_OTLP_HEADERS are sent only over https":      {"LEDGERD_API_KEYS": "k", "LEDGERD_OTLP_ENDPOINT": "http://collector:4318/v1/traces", "LEDGERD_OTLP_HEADERS": "a=b"},
+		"LEDGERD_OTLP_HEADERS: \"novalue\" is not":           {"LEDGERD_API_KEYS": "k", "LEDGERD_OTLP_ENDPOINT": "https://c/v1/traces", "LEDGERD_OTLP_HEADERS": "novalue"},
+		"LEDGERD_OTLP_HEADERS: \"bad name=v\" is not":        {"LEDGERD_API_KEYS": "k", "LEDGERD_OTLP_ENDPOINT": "https://c/v1/traces", "LEDGERD_OTLP_HEADERS": "bad name=v"},
+		"LEDGERD_OTLP_HEADERS: the value of a is not":        {"LEDGERD_API_KEYS": "k", "LEDGERD_OTLP_ENDPOINT": "https://c/v1/traces", "LEDGERD_OTLP_HEADERS": "a=%zz"},
+		"LEDGERD_OTLP_HEADERS: the value of a has":           {"LEDGERD_API_KEYS": "k", "LEDGERD_OTLP_ENDPOINT": "https://c/v1/traces", "LEDGERD_OTLP_HEADERS": "a=x%0d%0aInjected: 1"},
+		"LEDGERD_OTLP_HEADERS: Content-Type is set":          {"LEDGERD_API_KEYS": "k", "LEDGERD_OTLP_ENDPOINT": "https://c/v1/traces", "LEDGERD_OTLP_HEADERS": "content-type=text/plain"},
+		"LEDGERD_OTLP_HEADERS: no headers":                   {"LEDGERD_API_KEYS": "k", "LEDGERD_OTLP_ENDPOINT": "https://c/v1/traces", "LEDGERD_OTLP_HEADERS": " , "},
 	}
 	for want, e := range cases {
 		if _, err := loadConfig(env(e)); err == nil || !strings.Contains(err.Error(), strings.TrimSpace(want)) {
@@ -447,5 +462,75 @@ func TestRunWithRateLimits(t *testing.T) {
 	}
 	if err := stop(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// LEDGERD_TRACE_SAMPLE, LEDGERD_OTLP_ENDPOINT and LEDGERD_OTLP_HEADERS
+// configure sampling and the exporter.
+func TestLoadConfigTracing(t *testing.T) {
+	c, err := loadConfig(env(map[string]string{"LEDGERD_API_KEYS": "k", "LEDGERD_TRACE_SAMPLE": "1",
+		"LEDGERD_OTLP_ENDPOINT": "https://collector.example:4318/v1/traces",
+		"LEDGERD_OTLP_HEADERS":  "Authorization=Bearer%20abc%3D, x-tenant = blue ,"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.sampler.Sample(trace.TraceID{15: 1}) || c.otlpEndpoint != "https://collector.example:4318/v1/traces" ||
+		c.otlpHeader.Get("Authorization") != "Bearer abc=" || c.otlpHeader.Get("X-Tenant") != "blue" {
+		t.Fatalf("config: %+v", c)
+	}
+	// Headers over plain http to a loopback collector are allowed.
+	if _, err := loadConfig(env(map[string]string{"LEDGERD_API_KEYS": "k", "LEDGERD_OTLP_ENDPOINT": "http://127.0.0.1:4318/v1/traces",
+		"LEDGERD_OTLP_HEADERS": "a=b"})); err != nil {
+		t.Fatal(err)
+	}
+	// By default nothing started here is sampled and nothing is exported.
+	c, err = loadConfig(env(map[string]string{"LEDGERD_API_KEYS": "k"}))
+	if err != nil || c.sampler.Sample(trace.TraceID{8: 0, 15: 1}) || c.otlpEndpoint != "" {
+		t.Fatalf("defaults: %+v %v", c, err)
+	}
+}
+
+// The server sends its sampled requests to the collector, each write with
+// its stages, and the spans of the last requests go out at shutdown.
+func TestRunExportsSpans(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []string
+	var auth []string
+	col := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(b))
+		auth = append(auth, r.Header.Get("Authorization"))
+		mu.Unlock()
+	}))
+	defer col.Close()
+	addr, stop, _ := start(t, map[string]string{"LEDGERD_ADDR": "127.0.0.1:0", "LEDGERD_API_KEYS": key, "LEDGERD_DATA_DIR": t.TempDir(),
+		"LEDGERD_TRACE_SAMPLE": "1", "LEDGERD_OTLP_ENDPOINT": col.URL + "/v1/traces", "LEDGERD_OTLP_HEADERS": "Authorization=Bearer%20collector-token"})
+	base := "http://" + addr
+	for _, a := range []string{`{"id":"cash","currency":"EUR","normal_balance":"debit"}`, `{"id":"owner","currency":"EUR","normal_balance":"credit"}`} {
+		if code, body := call(t, "POST", base+"/v1/accounts", a); code != 201 {
+			t.Fatalf("create: %d %s", code, body)
+		}
+	}
+	if code, body := call(t, "POST", base+"/v1/transfers", `{"currency":"EUR","postings":[{"account":"cash","direction":"debit","amount":250},{"account":"owner","direction":"credit","amount":250}]}`); code != 201 {
+		t.Fatalf("transfer: %d %s", code, body)
+	}
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	all := strings.Join(bodies, "\n")
+	for _, want := range []string{`"key":"service.name","value":{"stringValue":"ledgerd"}`, `"name":"POST /v1/transfers"`,
+		`"name":"POST /v1/accounts"`, `"name":"ledger.queue"`, `"name":"ledger.apply"`, `"name":"ledger.fsync"`, `"name":"ledger.respond"`,
+		`"key":"http.response.status_code","value":{"intValue":"201"}`} {
+		if !strings.Contains(all, want) {
+			t.Errorf("the collector never got %s", want)
+		}
+	}
+	for _, a := range auth {
+		if a != "Bearer collector-token" {
+			t.Fatalf("export sent Authorization %q", a)
+		}
 	}
 }

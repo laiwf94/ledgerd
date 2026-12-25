@@ -784,6 +784,7 @@ func (l *Ledger) observeRespond(sp *trace.Span, enq time.Time, bt *batchTimes) {
 		st.D[trace.StageFsync] = bt.synced.Sub(bt.applied)
 	}
 	st.D[trace.StageRespond] = d
+	st.End = now
 	sp.Write, sp.Wrote = st, true
 }
 

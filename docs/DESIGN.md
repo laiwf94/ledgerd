@@ -300,7 +300,8 @@ should: version `ff`, a version `00` header that is not exactly 55
 characters, uppercase or non-hex fields, and all-zero IDs are invalid, and
 a later version is read as far as version 00's fields. A valid header is
 continued: the server's span joins its trace with the caller's span as its
-parent and keeps its flags. Otherwise a trace starts here, unsampled. Each
+parent and keeps its flags. Otherwise a trace starts here, sampled as
+`LEDGERD_TRACE_SAMPLE` says (by default not at all). Each
 request's span gets a fresh random 64-bit ID. The span lives in the
 router's per-request state, which is already in the request's context, so
 it costs no allocation or context of its own: the ledger finds it under
@@ -321,6 +322,59 @@ place for them. In OpenMetrics a counter's family is named without its
 `_total` suffix, `HELP` also escapes double quotes, and the exposition
 ends with `# EOF`. Every series of a family is written together, sorted by
 name and then labels, which both formats require.
+
+**Sampling.** A trace that starts here is sampled when its trace ID's
+last 8 bytes, read as a big-endian number, fall below the ratio times
+2^64, the rule of OpenTelemetry's `TraceIdRatioBased` sampler and of W3C
+Trace Context level 2, which makes those bytes random. The decision is a
+function of the ID alone, so every service using the rule agrees on it,
+and a lower ratio samples a subset of what a higher one does
+(`TestSampler`). A continued trace keeps its caller's flag whatever the
+ratio: the caller decided for the whole trace. Sampling decides three
+things together: the exemplars on `/metrics`, the spans exported, and the
+`01` flag on any call ledgerd makes for the request.
+
+**Sending traces.** With `LEDGERD_OTLP_ENDPOINT` set, every sampled
+request is sent to an OpenTelemetry collector over OTLP/HTTP with JSON
+bodies (`internal/otlp`, on `net/http` and `encoding/json`, no new
+dependency). The protocol's JSON mapping differs from plain protobuf JSON
+in ways a collector checks: trace and span IDs are hex, not base64;
+64-bit integers (times, `intValue`) are decimal strings; enums (span kind,
+status code) are numbers; and field names are lowerCamelCase.
+
+| Span | Kind | Parent | Name and attributes |
+|---|---|---|---|
+| the request | server | the caller's span, flagged remote, or none | `POST /v1/transfers`; `http.request.method`, `http.route`, `http.response.status_code`, `ledgerd.request_id`; status error and `error.type` for a 5xx only, as semantic conventions ask of a server span |
+| each stage of its write | internal | the request's span | `ledger.queue`, `ledger.apply`, `ledger.fsync` (only when the batch reached the log), `ledger.respond` |
+
+The stages run back to back, so the caller records the time it had the
+reply (`Stages.End`) beside the four durations, and each stage's start
+follows from them: the stage spans tile the write exactly
+(`TestExportEncodesServerAndStageSpans`). Their IDs are drawn when the
+batch is encoded, off the request's goroutine.
+
+The request's goroutine only copies a finished span (about 250 bytes)
+into a buffered channel after the reply is written, or, when the channel
+is full, drops it and counts `ledgerd_otlp_spans_dropped_total{reason="queue_full"}`:
+it never blocks, whatever the collector does (`TestExportNeverBlocks`
+exports 10,000 spans in well under its 2-second bound with the collector
+hung). One goroutine batches the queue, up to 512 requests or one second,
+and posts each batch. A 429, 502, 503 or 504, or a request that cannot
+reach the collector, is retried up to five attempts, waiting 0.5 s and
+doubling to 10 s, or as long as `Retry-After` asks, capped at 10 s so one
+collector cannot stall the queue for long; any other status is permanent,
+and the batch is dropped and counted (`reason="export_failed"`). Spans a
+collector reports rejected in a partial success are counted as
+`reason="rejected"`. At shutdown the server stops taking requests first,
+then gives the exporter up to 5 seconds to send what is queued.
+
+What it costs, on a 4-vCPU 2.3 GHz Xeon VM: handing a span over is 17 to
+29 ns and no allocation (`BenchmarkExport`), and only sampled requests
+pay it; an unsampled request pays one comparison of the trace ID. Encoding
+is about 5 µs per write (its server span and four stages, about 1.6 KB of
+JSON, `BenchmarkEncode`) on the exporter's goroutine, so sampling every
+request would cost a busy server a share of a core; a ratio of 1% or less,
+the usual choice in production, makes it negligible.
 
 ## The log, and recovering from it
 

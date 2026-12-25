@@ -112,6 +112,13 @@ type Config struct {
 	// BackupTarget is where backups are kept; when it and BackupDir are
 	// both unset the endpoint is refused.
 	BackupTarget backup.Target
+	// TraceSampler picks which traces that start at this server are
+	// recorded; a request continuing a caller's trace keeps the caller's
+	// sampled flag. The zero value samples none of them.
+	TraceSampler trace.Sampler
+	// Spans, when set, gets every sampled request's span once its reply is
+	// written, such as an OTLP exporter (otlp.Exporter).
+	Spans trace.Sink
 }
 
 // Server is the HTTP API.
@@ -144,6 +151,9 @@ type Server struct {
 
 	shipments                          chan struct{}
 	mShipReads, mShipBytes, mShipSnaps *metrics.Counter
+
+	sampler trace.Sampler
+	spans   trace.Sink
 }
 
 // CheckSecrets reports whether the API keys, scoped keys and admin token
@@ -169,7 +179,7 @@ func New(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("api: the cursor secret must be at least %d characters", minSecretLength)
 	}
 	s := &Server{l: cfg.Ledger, log: cfg.Logger, m: cfg.Metrics, timeout: cfg.Timeout, recon: make(chan struct{}, MaxConcurrentReconciles),
-		cursors: newCursorCodec(cfg.CursorSecret, secretsOf(keys))}
+		cursors: newCursorCodec(cfg.CursorSecret, secretsOf(keys)), sampler: cfg.TraceSampler, spans: cfg.Spans}
 	clock := cfg.Clock
 	if clock == nil {
 		clock = time.Now
@@ -422,6 +432,7 @@ func (s *Server) route(pattern string, h handler, mode authMode, bodyLimit ...in
 		id := requestID(r)
 		sw := &statusWriter{ResponseWriter: w, info: reqInfo{id: id,
 			span: trace.Start(r.Header.Get("Traceparent"), r.Header.Get("Tracestate"), start)}}
+		s.sampler.Root(&sw.info.span)
 		sw.idHdr[0] = id
 		hdr := sw.Header()
 		hdr[requestIDHeader] = sw.idHdr[:]
@@ -456,6 +467,9 @@ func (s *Server) route(pattern string, h handler, mode authMode, bodyLimit ...in
 			}
 			if s.log.Enabled(ctx, lvl) {
 				s.logRequest(ctx, lvl, r.Method, path, keyID, code, sw, end.Sub(start))
+			}
+			if s.spans != nil && sp.Sampled() {
+				s.spans.Export(trace.Record{Span: *sp, Method: r.Method, Route: path, Status: code, RequestID: id, End: end})
 			}
 		}()
 		switch mode {

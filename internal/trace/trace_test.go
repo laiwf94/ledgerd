@@ -2,6 +2,7 @@ package trace
 
 import (
 	"context"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -137,5 +138,81 @@ func TestStageNames(t *testing.T) {
 	}
 	if Stage(-1).String() != "unknown" || NumStages.String() != "unknown" {
 		t.Error("an out-of-range stage has a name")
+	}
+}
+
+// The sampler keeps the fraction of root traces asked for, decides from
+// the trace ID alone, and never overrides a caller's decision.
+func TestSampler(t *testing.T) {
+	for _, bad := range []float64{-0.1, 1.01, math.NaN(), math.Inf(1)} {
+		if _, err := NewSampler(bad); err == nil {
+			t.Errorf("ratio %v accepted", bad)
+		}
+	}
+	none, _ := NewSampler(0)
+	all, _ := NewSampler(1)
+	quarter, _ := NewSampler(0.25)
+	half, _ := NewSampler(0.5)
+	var top TraceID
+	for i := range top {
+		top[i] = 0xff
+	}
+	if none.Sample(top) || !all.Sample(top) || (Sampler{}).Sample(TraceID{15: 1}) {
+		t.Fatal("ratio 0 or 1 did not sample none or all")
+	}
+	const n = 200000
+	var q, h int
+	for range n {
+		sp := Start("", "", time.Now())
+		qs, hs := quarter.Sample(sp.TraceID), half.Sample(sp.TraceID)
+		if qs && !hs {
+			t.Fatal("a trace the lower ratio samples is not sampled by the higher")
+		}
+		if qs != quarter.Sample(sp.TraceID) {
+			t.Fatal("the decision is not a function of the trace ID")
+		}
+		if qs {
+			q++
+		}
+		if hs {
+			h++
+		}
+	}
+	// Binomial standard deviations are about 194 and 224; allow 5.
+	if d := q - n/4; d < -1000 || d > 1000 {
+		t.Errorf("ratio 0.25 sampled %d of %d", q, n)
+	}
+	if d := h - n/2; d < -1200 || d > 1200 {
+		t.Errorf("ratio 0.5 sampled %d of %d", h, n)
+	}
+
+	// Root marks a root span the sampler picks, and leaves a continued one.
+	root := Start("", "", time.Now())
+	all.Root(&root)
+	if !root.Sampled() || root.Traceparent()[53:] != "01" {
+		t.Fatal("a root span the sampler picked is not sampled")
+	}
+	cont := Start("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00", "", time.Now())
+	all.Root(&cont)
+	if cont.Sampled() {
+		t.Fatal("the sampler overrode the caller's decision not to sample")
+	}
+	cont = Start("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "", time.Now())
+	none.Root(&cont)
+	if !cont.Sampled() {
+		t.Fatal("the sampler overrode the caller's decision to sample")
+	}
+}
+
+// The stages run back to back and end at End.
+func TestStageStart(t *testing.T) {
+	end := time.Unix(1000, 0)
+	s := Stages{End: end, Synced: true}
+	s.D = [NumStages]time.Duration{4 * time.Millisecond, time.Millisecond, 3 * time.Millisecond, 2 * time.Millisecond}
+	want := []time.Time{end.Add(-10 * time.Millisecond), end.Add(-6 * time.Millisecond), end.Add(-5 * time.Millisecond), end.Add(-2 * time.Millisecond)}
+	for st := range NumStages {
+		if got := s.StageStart(st); !got.Equal(want[st]) {
+			t.Errorf("%s starts at %v, want %v", st, got, want[st])
+		}
 	}
 }

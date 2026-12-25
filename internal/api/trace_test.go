@@ -6,10 +6,13 @@ import (
 	"log/slog"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/laiwf94/ledgerd/internal/ledger"
 	"github.com/laiwf94/ledgerd/internal/metrics"
+	"github.com/laiwf94/ledgerd/internal/trace"
 )
 
 // requestLogs returns the request log lines, decoded.
@@ -122,5 +125,83 @@ func TestTraceparentInLogsAndExemplars(t *testing.T) {
 	if r.header.Get("Content-Type") != metrics.TextContentType || strings.Contains(string(r.body), "trace_id") ||
 		!strings.Contains(string(r.body), `ledgerd_write_stage_seconds_count{stage="fsync"}`) {
 		t.Fatalf("text scrape: %v\n%s", r.header, r.body)
+	}
+}
+
+// spanSink keeps the spans the server hands it.
+type spanSink struct {
+	mu   sync.Mutex
+	recs []trace.Record
+}
+
+func (s *spanSink) Export(r trace.Record) {
+	s.mu.Lock()
+	s.recs = append(s.recs, r)
+	s.mu.Unlock()
+}
+
+func (s *spanSink) all() []trace.Record {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]trace.Record(nil), s.recs...)
+}
+
+// Sampled requests reach the span sink once answered, with their write's
+// stages; a trace started here is sampled as the sampler says, and a
+// continued one as its caller said.
+func TestSampledSpansReachTheSink(t *testing.T) {
+	for _, ratio := range []float64{0, 1} {
+		sink := &spanSink{}
+		f := newFixture(t, func(o *ledger.Options, c *Config) {
+			s, err := trace.NewSampler(ratio)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.TraceSampler, c.Spans = s, sink
+		})
+		f.accounts() // unsampled traces at ratio 0
+		before := len(sink.all())
+		const tid, parent = "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7"
+		transfer := `{"currency":"USD","postings":[
+			{"account":"bank","direction":"debit","amount":100},{"account":"alice","direction":"credit","amount":100}]}`
+		r := f.call("POST", "/v1/transfers", transfer, "Traceparent", "00-"+tid+"-"+parent+"-01", "Tracestate", "v=1")
+		if r.status != 201 {
+			t.Fatalf("transfer: %d %s", r.status, r.body)
+		}
+		f.must(201, "POST", "/v1/transfers", transfer, "Traceparent", "00-"+tid+"-"+parent+"-00") // the caller did not sample
+		f.must(404, "GET", "/v1/accounts/nobody", "")
+
+		want := 1 // the sampled caller's write
+		if ratio == 1 {
+			want = 2 // and the read, whose trace started here
+		}
+		// A span is handed over after its reply is written, so the client
+		// can have the reply a moment before.
+		recs := sink.all()
+		for deadline := time.Now().Add(5 * time.Second); len(recs) < before+want && time.Now().Before(deadline); recs = sink.all() {
+			time.Sleep(time.Millisecond)
+		}
+		if ratio == 0 && before != 0 {
+			t.Fatalf("ratio 0 exported %d spans of traces started here", before)
+		}
+		got := recs[before:]
+		if len(got) != want {
+			t.Fatalf("ratio %v: %d spans exported, want %d: %+v", ratio, len(got), want, got)
+		}
+		w := got[0]
+		if w.Span.TraceID.String() != tid || w.Span.Parent.String() != parent || w.Span.State != "v=1" ||
+			w.Method != "POST" || w.Route != "/v1/transfers" || w.Status != 201 || w.RequestID != r.header.Get("X-Request-Id") {
+			t.Fatalf("the write's record: %+v", w)
+		}
+		if !w.Span.Wrote || !w.Span.Write.Synced || w.Span.Write.End.IsZero() || w.End.Before(w.Span.Write.End) ||
+			w.Span.Write.StageStart(trace.StageQueue).Before(w.Span.Start) {
+			t.Fatalf("the write's stages do not sit inside its span: %+v", w.Span)
+		}
+		if ratio == 1 {
+			rd := got[1]
+			if rd.Span.Parent.IsValid() || !rd.Span.Sampled() || rd.Status != 404 || rd.Route != "/v1/accounts/{id}" || rd.Span.Wrote {
+				t.Fatalf("the read's record: %+v", rd)
+			}
+		}
 	}
 }

@@ -8,7 +8,10 @@ package trace
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
+	"errors"
+	"math"
 	"time"
 )
 
@@ -68,6 +71,20 @@ type Stages struct {
 	// measured; a ledger without a log, or a batch with nothing to write,
 	// has no fsync stage.
 	Synced bool
+	// End is when the caller had the reply, the end of the respond stage;
+	// the stages ran back to back before it, so each one's start follows
+	// from End and the durations.
+	End time.Time
+}
+
+// StageStart is when stage st began: the stages run back to back and the
+// last ends at End.
+func (s *Stages) StageStart(st Stage) time.Time {
+	t := s.End
+	for i := NumStages - 1; i >= st; i-- {
+		t = t.Add(-s.D[i])
+	}
+	return t
 }
 
 // Span is the server's span for one request: its place in the caller's
@@ -216,3 +233,66 @@ func FromContext(ctx context.Context) *Span {
 	}
 	return nil
 }
+
+// Sampler decides whether a trace that starts at this server is recorded.
+// A trace continued from a caller keeps the caller's decision, its
+// sampled flag, so every service in it agrees; only a root span asks the
+// sampler. The zero Sampler samples nothing.
+type Sampler struct {
+	// threshold is compared with the trace ID's last 8 bytes: a trace is
+	// sampled when they are below it. all samples every trace, which no
+	// threshold can say.
+	threshold uint64
+	all       bool
+}
+
+// NewSampler returns a sampler that records the given fraction of the
+// traces that start here, 0 (none) to 1 (all). Like OpenTelemetry's
+// TraceIdRatioBased sampler it decides from the trace ID alone, its last
+// 8 bytes as a big-endian number, which W3C Trace Context level 2 makes
+// random: the decision is the same wherever the ID is seen, and a lower
+// ratio samples a subset of the traces a higher one does.
+func NewSampler(ratio float64) (Sampler, error) {
+	switch {
+	case !(ratio >= 0 && ratio <= 1):
+		return Sampler{}, errors.New("trace: the sample ratio must be from 0 to 1")
+	case ratio == 1:
+		return Sampler{all: true}, nil
+	}
+	return Sampler{threshold: uint64(ratio * math.MaxUint64)}, nil
+}
+
+// Sample reports whether a trace started here with ID t is recorded.
+func (s Sampler) Sample(t TraceID) bool {
+	return s.all || binary.BigEndian.Uint64(t[8:]) < s.threshold
+}
+
+// Root applies the sampler to a span: a span that starts its trace here
+// gets the sampled flag when the sampler picks its trace. A continued span
+// is left as its caller decided.
+func (s Sampler) Root(sp *Span) {
+	if !sp.Parent.IsValid() && s.Sample(sp.TraceID) {
+		sp.Flags |= FlagSampled
+	}
+}
+
+// Record is a finished server span: the request's span and what the
+// server learned serving it, handed to a Sink once the reply is written.
+type Record struct {
+	Span Span
+	// Method and Route are the request's HTTP method and the route
+	// pattern that served it, such as /v1/transfers/{id}.
+	Method, Route string
+	// Status is the HTTP status code of the reply.
+	Status int
+	// RequestID is the X-Request-Id the reply carried.
+	RequestID string
+	// End is when the reply was written.
+	End time.Time
+}
+
+// Sink takes finished sampled spans, such as an exporter that sends them
+// to a collector. Export is called on the request's goroutine after its
+// reply, so it must not block; the record is passed by value and is the
+// sink's to keep.
+type Sink interface{ Export(r Record) }
