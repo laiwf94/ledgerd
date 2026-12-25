@@ -131,11 +131,14 @@ groups:
             previous backups are kept; the next one starts afresh.
 
       # Fires only on a server that has backed up since it started, so a
-      # server that takes no backups raises nothing.
+      # server that takes no backups raises nothing, and only once its
+      # counter has been watched for the whole 26 hours: a counter first
+      # scraped after a backup shows no increase until then.
       - alert: LedgerdNoRecentBackup
         expr: >-
           increase(ledgerd_backups_total{result="ok"}[26h]) == 0
           and on (instance) ledgerd_backups_total{result="ok"} > 0
+          and on (instance) ledgerd_backups_total{result="ok"} offset 26h
         labels:
           severity: warn
         annotations:

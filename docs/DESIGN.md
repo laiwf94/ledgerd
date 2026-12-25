@@ -419,7 +419,10 @@ Some alerts need care to be quiet when nothing is wrong. A counter that
 only some servers move, such as backups, alerts on staleness only where it
 has moved since the server started (`LedgerdNoRecentBackup` is joined with
 `ledgerd_backups_total{result="ok"} > 0`), so a server that takes no
-backups raises nothing. Error shares are 0 rather than absent, so a panel
+backups raises nothing, and only once the counter has been watched for the
+whole window (joined with the same series `offset 26h`): a counter first
+scraped just after a backup is already 1 in every sample, shows no
+increase, and fired at once without it, as the stack check found. Error shares are 0 rather than absent, so a panel
 shows a flat line rather than "No data" and the alert's expression always
 has a value to compare.
 

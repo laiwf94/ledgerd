@@ -160,15 +160,22 @@ tests:
                 and restart this one as its follower, or retire it.
 
   # Backups: a server that backed up daily and then stopped warns once 26
-  # hours pass without one; a server that never backed up stays quiet.
+  # hours pass without one; a server that never backed up stays quiet; one
+  # that backed up before its first scrape is quiet until it has been
+  # watched for 26 hours, then warns if no backup followed.
   - interval: 1h
     input_series:
       - series: 'ledgerd_backups_total{instance="daily",result="ok"}'
         values: '0 1x23 2x30'
       - series: 'ledgerd_backups_total{instance="never",result="ok"}'
         values: '0x54'
+      - series: 'ledgerd_backups_total{instance="early",result="ok"}'
+        values: '_x20 1x34'
     alert_rule_test:
       - eval_time: 26h
+        alertname: LedgerdNoRecentBackup
+        exp_alerts: []
+      - eval_time: 40h
         alertname: LedgerdNoRecentBackup
         exp_alerts: []
       - eval_time: 52h
@@ -177,6 +184,12 @@ tests:
           - exp_labels: {severity: warn, instance: daily, result: ok}
             exp_annotations:
               summary: "daily has no successful backup in 26 hours"
+              description: >-
+                Daily backups stopped. Check whatever calls POST /v1/admin/backup and the
+                target it writes to.
+          - exp_labels: {severity: warn, instance: early, result: ok}
+            exp_annotations:
+              summary: "early has no successful backup in 26 hours"
               description: >-
                 Daily backups stopped. Check whatever calls POST /v1/admin/backup and the
                 target it writes to.
