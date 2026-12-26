@@ -3284,6 +3284,56 @@ and 13.5 s instead of 10.0 s at 5 million. Loading the snapshot got faster,
 so startup is the same at 1 million (4.9 s) and 8% slower at 5 million
 (28.5 s against 26.3 s).
 
+## The OpenAPI contract
+
+`api/openapi.yaml` is the API in OpenAPI 3.1: 49 operations, every
+request and response schema, the query parameters of each, and the
+`ErrorCode` enum. It is maintained by hand. Tests in `internal/api`
+(`openapi_test.go`) fail when it and the server disagree, in five ways.
+
+- **Routes.** The spec's operations must be exactly the patterns the
+  server registers, with the permission each needs as `x-permission`, a
+  required path parameter for each wildcard, and `security: []` on the
+  routes that need no key.
+- **Error codes.** `ErrorCode` must be exactly the codes the server can
+  send. The test reads them from the source with `go/ast`: the ledger's
+  `Code` constants, and the code of every `apiError` literal, `writeError`
+  call and `"code"` map key in the API package. A code that is not a
+  literal or a ledger constant fails the test, so none can hide behind a
+  variable.
+- **Fields.** A corpus of requests (`openapi_corpus_test.go`) calls every
+  route at least once with success and a few with errors. The server
+  tells a test observer the Go value of every body it decodes and every
+  JSON response it writes, with the route. The observer is a field no
+  production caller sets, checked with one nil test. Request types are
+  compared with their schema field by field through reflection, both ways:
+  a field the spec lacks fails, and so does a property the server would
+  refuse as unknown. Response values are compared the same way, structs by
+  type, so a field left out by `omitempty` still counts, and maps by the
+  keys they hold. Each response is also validated against its schema
+  (types, required properties, enums, formats, no extra properties). NDJSON
+  export lines, CSV headers and stream events are validated too.
+- **Query parameters.** The handlers read query strings in many ways,
+  which reflection cannot see, so the test probes. It takes every string
+  literal in the package's source as a candidate name and sends it to each
+  route twice, with `~!` and with `1`. If the answer changes against a name
+  the route cannot know, with the name masked in error messages, the route
+  reads it and the spec must declare it. Every declared parameter must
+  change the answer the same way. About 20,000 probes take under a second
+  in process. The few names a route reads only to refuse them, such as
+  `cursor` on the feeds, are listed in the test, which checks the refusal.
+- **Well-formedness.** Every `$ref` resolves, every object schema sets
+  `additionalProperties`, every operation has an ID, a summary, a tag and a
+  success response.
+
+The module has no dependencies, so the test reads the YAML with a small
+reader of its own (`yaml_test.go`). It accepts block mappings and
+sequences, quoted and block scalars, and one-line flow collections. It
+refuses what lies outside that subset, and plain scalars that YAML 1.1
+readers take differently (`yes`, dates, octal), so every reader sees the
+same document. Its result equals PyYAML's on the spec, and the spec passes
+`openapi-spec-validator`.
+
 ## API keys and scopes
 
 A key (`internal/api/keys.go`) is an ID, a secret, a set of permissions

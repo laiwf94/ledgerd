@@ -406,6 +406,10 @@ Configuration is environment variables, listed in
 All `/v1` endpoints take `Authorization: Bearer <key>`. Write endpoints take
 JSON bodies and an optional `Idempotency-Key` header.
 
+[api/openapi.yaml](api/openapi.yaml) describes every endpoint, field,
+query parameter and error code in OpenAPI 3.1. A test holds it to the
+server, so it cannot fall behind ([docs/DESIGN.md](docs/DESIGN.md#the-openapi-contract)).
+
 ### API keys and scopes
 
 Keys in `LEDGERD_API_KEYS` can do everything. For anything narrower, put

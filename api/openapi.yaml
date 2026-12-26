@@ -1,0 +1,2481 @@
+# The ledgerd HTTP API, OpenAPI 3.1.
+#
+# internal/api/openapi_test.go holds this file to the server: every route
+# is an operation here and every operation a route; every field a route
+# decodes or writes is a property here, checked by reflection over the Go
+# types and by validating real responses; every query parameter a route
+# reads is declared, found by probing; and ErrorCode lists exactly the
+# codes the server can send. Change the server and this file together.
+#
+# The file is written in a plain subset of YAML (no anchors, tags or
+# ambiguous plain scalars) that the test reads without a YAML library.
+openapi: "3.1.1"
+info:
+  title: ledgerd
+  version: "1.0"
+  summary: A double-entry ledger server.
+  description: >-
+    ledgerd keeps accounts and the transfers between them as an append-only
+    journal of balanced entries. Every write goes through one log and is
+    durable before it is answered.
+
+
+    Amounts are integers in the minor unit of their currency (cents for USD,
+    yen for JPY); an account's exponent says how to show them. Writes take an
+    Idempotency-Key header and answer a retry with the stored result. Every
+    keyed response carries Ledger-Seq, the journal position it reflects;
+    pass it as min_seq to a follower to read your own writes.
+
+
+    Errors are a JSON object with a stable code (see ErrorCode), a message
+    for people and the request ID.
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+servers:
+  - url: http://localhost:8080
+    description: A server started with the defaults.
+tags:
+  - name: health
+    description: Liveness, readiness and metrics.
+  - name: accounts
+    description: Accounts, their balances, limits, status and statements.
+  - name: transfers
+    description: Transfers, two-phase holds and reversals.
+  - name: journal
+    description: The journal of entries, as pages, a live stream and signed exports.
+  - name: monitors
+    description: Balance monitors and the alerts they raise.
+  - name: reconciliation
+    description: Matching bank statements against the ledger, and reviewing the result.
+  - name: webhooks
+    description: Delivery of the journal to HTTP endpoints.
+  - name: replication
+    description: What followers read from their leader.
+  - name: admin
+    description: Operator endpoints under /v1/admin.
+security:
+  - bearerAuth: []
+paths:
+  /healthz:
+    get:
+      operationId: getHealth
+      summary: Liveness
+      description: Answers as long as the process serves HTTP.
+      tags: [health]
+      x-permission: none
+      security: []
+      responses:
+        "200":
+          description: The process is alive.
+          headers:
+            X-Request-Id: {$ref: "#/components/headers/RequestId"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Health"}
+  /readyz:
+    get:
+      operationId: getReadiness
+      summary: Readiness
+      description: >-
+        Ready while the ledger accepts what its role allows. A leader that
+        has been fenced, or a ledger stopped by a storage error, answers 503
+        so a load balancer takes it out of rotation.
+      tags: [health]
+      x-permission: none
+      security: []
+      responses:
+        "200":
+          description: Ready, with the role and journal position.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Ready"}
+        "503":
+          description: >-
+            Not ready. A fenced leader's error also says its role (fenced),
+            head, seq, epoch and fenced_at.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+  /metrics:
+    get:
+      operationId: getMetrics
+      summary: Prometheus metrics
+      description: >-
+        The server's metrics in the Prometheus text format, or OpenMetrics
+        when the Accept header asks for it (which carries exemplars).
+      tags: [health]
+      x-permission: read
+      parameters:
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          description: The metrics.
+          content:
+            text/plain:
+              schema: {type: string}
+            application/openmetrics-text:
+              schema: {type: string}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/accounts:
+    post:
+      operationId: createAccount
+      summary: Open an account
+      tags: [accounts]
+      x-permission: write
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/AccountRequest"}
+      responses:
+        "201":
+          $ref: "#/components/responses/Account"
+        default: {$ref: "#/components/responses/Error"}
+    get:
+      operationId: listAccounts
+      summary: List accounts
+      description: >-
+        Accounts in ID order, a page at a time. A key scoped to some accounts
+        must give a prefix within its scope.
+      tags: [accounts]
+      x-permission: read
+      parameters:
+        - name: currency
+          in: query
+          description: Only accounts in this currency.
+          schema: {type: string}
+        - name: prefix
+          in: query
+          description: Only accounts whose ID starts with this.
+          schema: {type: string}
+        - $ref: "#/components/parameters/MetadataFilter"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          description: A page of accounts.
+          headers:
+            Ledger-Seq: {$ref: "#/components/headers/LedgerSeq"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AccountPage"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/accounts/{id}:
+    parameters:
+      - $ref: "#/components/parameters/AccountId"
+    get:
+      operationId: getAccount
+      summary: Read an account
+      tags: [accounts]
+      x-permission: read
+      parameters:
+        - name: as_of_seq
+          in: query
+          description: The account as of this journal position, rather than now.
+          schema: {type: integer, minimum: 0}
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          $ref: "#/components/responses/Account"
+        default: {$ref: "#/components/responses/Error"}
+  /v1/accounts/{id}/statement:
+    parameters:
+      - $ref: "#/components/parameters/AccountId"
+    get:
+      operationId: getStatement
+      summary: An account's statement
+      description: The account's journal lines with the balance after each, oldest first.
+      tags: [accounts]
+      x-permission: read
+      parameters:
+        - name: after_seq
+          in: query
+          description: Only lines after this journal position.
+          schema: {type: integer, minimum: 0}
+        - name: limit
+          in: query
+          description: The most lines to return.
+          schema: {type: integer, minimum: 1, maximum: 1000}
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          description: A page of the statement.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Statement"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/accounts/{id}/reconcile:
+    parameters:
+      - $ref: "#/components/parameters/AccountId"
+    post:
+      operationId: reconcileAccount
+      summary: Reconcile a bank statement
+      description: >-
+        Matches the lines of a statement, CSV or ISO 20022 camt.053, against
+        the account's posted movements over the statement's period. With
+        save=true the run is kept for review and its breaks age until they
+        are resolved.
+      tags: [reconciliation]
+      x-permission: reconcile
+      parameters:
+        - name: save
+          in: query
+          description: Keep the run (answered 201) so its matches can be confirmed.
+          schema: {type: string, enum: ["true", "false"]}
+        - name: id
+          in: query
+          description: The saved run's ID; generated when save=true is given without it.
+          schema: {$ref: "#/components/schemas/Id"}
+        - name: window_days
+          in: query
+          description: How many days apart a line and a movement may be and still match.
+          schema: {type: integer, minimum: 0, default: 3}
+        - name: from
+          in: query
+          description: The first day of the period; the statement's first line's date by default.
+          schema: {type: string, format: date}
+        - name: to
+          in: query
+          description: The last day of the period; the statement's last line's date by default.
+          schema: {type: string, format: date}
+        - name: tolerance
+          in: query
+          description: >-
+            How far apart in amount a near match may be, as a decimal amount in
+            the account's currency (0.50).
+          schema: {type: string}
+        - name: tolerance_pct
+          in: query
+          description: How far apart in amount a near match may be, as a percentage of the line, up to 10.
+          schema: {type: string}
+        - name: statement_account
+          in: query
+          description: Which statement of a camt.053 file to reconcile, by its account.
+          schema: {type: string}
+      requestBody:
+        required: true
+        description: >-
+          A CSV statement with the header external_id,date,amount,currency,reference
+          or a camt.053 document.
+        content:
+          text/csv:
+            schema: {type: string}
+          application/xml:
+            schema: {type: string}
+          text/xml:
+            schema: {type: string}
+      responses:
+        "200":
+          description: The reconciliation report.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ReconcileReport"}
+        "201":
+          description: The report of a saved run, which it names.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ReconcileReport"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/accounts/{id}/freeze:
+    parameters:
+      - $ref: "#/components/parameters/AccountId"
+    post:
+      operationId: freezeAccount
+      summary: Freeze an account
+      description: No money moves through a frozen account until it is unfrozen.
+      tags: [accounts]
+      x-permission: write
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        $ref: "#/components/requestBodies/StatusChange"
+      responses:
+        "200":
+          $ref: "#/components/responses/Account"
+        default: {$ref: "#/components/responses/Error"}
+  /v1/accounts/{id}/unfreeze:
+    parameters:
+      - $ref: "#/components/parameters/AccountId"
+    post:
+      operationId: unfreezeAccount
+      summary: Unfreeze an account
+      tags: [accounts]
+      x-permission: write
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        $ref: "#/components/requestBodies/StatusChange"
+      responses:
+        "200":
+          $ref: "#/components/responses/Account"
+        default: {$ref: "#/components/responses/Error"}
+  /v1/accounts/{id}/close:
+    parameters:
+      - $ref: "#/components/parameters/AccountId"
+    post:
+      operationId: closeAccount
+      summary: Close an account
+      description: Closing is final, and needs a zero balance and no open holds.
+      tags: [accounts]
+      x-permission: write
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        $ref: "#/components/requestBodies/StatusChange"
+      responses:
+        "200":
+          $ref: "#/components/responses/Account"
+        default: {$ref: "#/components/responses/Error"}
+  /v1/accounts/{id}/limits:
+    parameters:
+      - $ref: "#/components/parameters/AccountId"
+    post:
+      operationId: setLimit
+      summary: Set a balance limit
+      description: >-
+        Sets or removes the overdraft limit (how far below zero the available
+        balance may go) or the credit limit (how high the balance may go).
+        The change governs every entry after it.
+      tags: [accounts]
+      x-permission: write
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/LimitRequest"}
+      responses:
+        "200":
+          $ref: "#/components/responses/Account"
+        default: {$ref: "#/components/responses/Error"}
+    get:
+      operationId: getLimits
+      summary: An account's limits and their history
+      tags: [accounts]
+      x-permission: read
+      parameters:
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          description: The limits in force and every change to them.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/LimitHistory"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/transfers:
+    post:
+      operationId: createTransfer
+      summary: Create a transfer
+      description: >-
+        Moves money between accounts in one balanced entry, or reserves it
+        when pending is set. A transfer between two currencies converts
+        through exchange accounts at the rate in fx.
+      tags: [transfers]
+      x-permission: write
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/TransferRequest"}
+      responses:
+        "201":
+          $ref: "#/components/responses/Transfer"
+        default: {$ref: "#/components/responses/Error"}
+    get:
+      operationId: listTransfers
+      summary: List transfers
+      tags: [transfers]
+      x-permission: read
+      parameters:
+        - name: account
+          in: query
+          description: Only transfers with a posting on this account.
+          schema: {$ref: "#/components/schemas/Id"}
+        - name: state
+          in: query
+          description: Only transfers in this state.
+          schema: {$ref: "#/components/schemas/TransferState"}
+        - name: currency
+          in: query
+          description: Only transfers in this currency.
+          schema: {type: string}
+        - name: reference
+          in: query
+          description: Only transfers with this reference.
+          schema: {type: string}
+        - name: order
+          in: query
+          description: Oldest first (asc, the default) or newest first (desc).
+          schema: {type: string, enum: [asc, desc]}
+        - $ref: "#/components/parameters/MetadataFilter"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          description: A page of transfers.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/TransferPage"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/transfers/batch:
+    post:
+      operationId: createTransferBatch
+      summary: Create linked transfers
+      description: >-
+        Creates up to the batch limit of transfers atomically: all of them or
+        none. When one is refused the answer is that transfer's error, whose
+        item names it, and every other result is not_applied.
+      tags: [transfers]
+      x-permission: write
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/BatchRequest"}
+      responses:
+        "201":
+          description: Every transfer was created.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/BatchResult"}
+        default:
+          description: The batch was refused; results say which transfer failed.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/BatchError"}
+  /v1/transfers/{id}:
+    parameters:
+      - $ref: "#/components/parameters/TransferId"
+    get:
+      operationId: getTransfer
+      summary: Read a transfer
+      tags: [transfers]
+      x-permission: read
+      parameters:
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          $ref: "#/components/responses/Transfer"
+        default: {$ref: "#/components/responses/Error"}
+  /v1/transfers/{id}/post:
+    parameters:
+      - $ref: "#/components/parameters/TransferId"
+    post:
+      operationId: postTransfer
+      summary: Post a pending transfer
+      description: Posts all of a hold, or part of it; the rest is released.
+      tags: [transfers]
+      x-permission: write
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/Amounts"}
+      responses:
+        "200":
+          $ref: "#/components/responses/Transfer"
+        default: {$ref: "#/components/responses/Error"}
+  /v1/transfers/{id}/void:
+    parameters:
+      - $ref: "#/components/parameters/TransferId"
+    post:
+      operationId: voidTransfer
+      summary: Void a pending transfer
+      tags: [transfers]
+      x-permission: write
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        $ref: "#/components/requestBodies/Empty"
+      responses:
+        "200":
+          $ref: "#/components/responses/Transfer"
+        default: {$ref: "#/components/responses/Error"}
+  /v1/transfers/{id}/increase:
+    parameters:
+      - $ref: "#/components/parameters/TransferId"
+    post:
+      operationId: increaseTransfer
+      summary: Reserve more on a pending transfer
+      tags: [transfers]
+      x-permission: write
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/Amounts"}
+      responses:
+        "200":
+          $ref: "#/components/responses/Transfer"
+        default: {$ref: "#/components/responses/Error"}
+  /v1/transfers/{id}/extend:
+    parameters:
+      - $ref: "#/components/parameters/TransferId"
+    post:
+      operationId: extendTransfer
+      summary: Move a pending transfer's timeout
+      tags: [transfers]
+      x-permission: write
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ExtendRequest"}
+      responses:
+        "200":
+          $ref: "#/components/responses/Transfer"
+        default: {$ref: "#/components/responses/Error"}
+  /v1/transfers/{id}/reverse:
+    parameters:
+      - $ref: "#/components/parameters/TransferId"
+    post:
+      operationId: reverseTransfer
+      summary: Reverse a posted transfer
+      description: >-
+        Sends posted amounts back in a new transfer that names the one it
+        reverses: all of it, or part.
+      tags: [transfers]
+      x-permission: write
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ReverseRequest"}
+      responses:
+        "201":
+          $ref: "#/components/responses/Transfer"
+        default: {$ref: "#/components/responses/Error"}
+  /v1/entries:
+    get:
+      operationId: listEntries
+      summary: Read the journal
+      description: Journal entries in order after a position, filtered, a page at a time.
+      tags: [journal]
+      x-permission: read
+      parameters:
+        - $ref: "#/components/parameters/AfterSeq"
+        - $ref: "#/components/parameters/EntryAccount"
+        - $ref: "#/components/parameters/EntryKinds"
+        - $ref: "#/components/parameters/EntryCurrency"
+        - $ref: "#/components/parameters/Alerts"
+        - $ref: "#/components/parameters/AlertMonitor"
+        - $ref: "#/components/parameters/AlertAccount"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          description: A page of entries.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/EntryPage"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/entries/stream:
+    get:
+      operationId: streamEntries
+      summary: Follow the journal live
+      description: >-
+        The journal as Server-Sent Events: an entry event per entry, its
+        sequence as the event ID, and heartbeats while nothing matches.
+        Reconnect with Last-Event-ID to resume after the last event seen.
+      tags: [journal]
+      x-permission: read
+      parameters:
+        - $ref: "#/components/parameters/AfterSeq"
+        - $ref: "#/components/parameters/EntryAccount"
+        - $ref: "#/components/parameters/EntryKinds"
+        - $ref: "#/components/parameters/EntryCurrency"
+        - $ref: "#/components/parameters/Alerts"
+        - $ref: "#/components/parameters/AlertMonitor"
+        - $ref: "#/components/parameters/AlertAccount"
+        - $ref: "#/components/parameters/MinSeq"
+        - name: Last-Event-ID
+          in: header
+          description: Resume after this entry; takes the place of after_seq.
+          schema: {type: string}
+      responses:
+        "200":
+          description: The stream, which runs until the client leaves.
+          content:
+            text/event-stream:
+              schema: {type: string}
+              x-events:
+                entry: {$ref: "#/components/schemas/FeedEntry"}
+                heartbeat: {$ref: "#/components/schemas/Heartbeat"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/export:
+    get:
+      operationId: exportJournal
+      summary: Export the journal
+      description: >-
+        Every entry of a period, as NDJSON or CSV, ending in a manifest line
+        signed with the server's export key. A file without its manifest is
+        incomplete. ledgerd export verify checks one.
+      tags: [journal]
+      x-permission: read
+      parameters:
+        - name: format
+          in: query
+          description: ndjson (the default) or csv.
+          schema: {type: string, enum: [ndjson, csv]}
+        - name: from
+          in: query
+          description: The start of the period, a date or an RFC 3339 time, inclusive.
+          schema: {type: string}
+        - name: to
+          in: query
+          description: The end of the period, a date or an RFC 3339 time, exclusive.
+          schema: {type: string}
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          description: The export.
+          headers:
+            Ledgerd-Export-Head-Seq:
+              description: The newest journal entry when the export began.
+              required: true
+              schema: {type: integer}
+          content:
+            application/x-ndjson:
+              schema: {type: string}
+              x-item-schema: {$ref: "#/components/schemas/ExportLine"}
+            text/csv:
+              schema: {type: string}
+              x-csv-header: seq,time,kind,transfer_id,entry_currency,line,account,direction,currency,posted,pending,expires_at,fx_base,fx_quote,fx_rate,fx_source,fx_quoted_at
+        default: {$ref: "#/components/responses/Error"}
+  /v1/export/key:
+    get:
+      operationId: getExportKey
+      summary: The export signing key
+      tags: [journal]
+      x-permission: read
+      parameters:
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          description: The public key that verifies export manifests.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ExportKey"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/webhooks:
+    post:
+      operationId: createWebhook
+      summary: Add a webhook endpoint
+      description: >-
+        Starts delivering the journal to a URL in signed batches, from the
+        head or from after_seq. The answer shows the secret, generated when
+        not given.
+      tags: [webhooks]
+      x-permission: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/WebhookRequest"}
+      responses:
+        "201":
+          $ref: "#/components/responses/Webhook"
+        default: {$ref: "#/components/responses/Error"}
+    get:
+      operationId: listWebhooks
+      summary: List webhook endpoints
+      tags: [webhooks]
+      x-permission: admin
+      parameters:
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          description: Every endpoint, without secrets.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WebhookList"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/webhooks/{id}:
+    parameters:
+      - $ref: "#/components/parameters/WebhookId"
+    get:
+      operationId: getWebhook
+      summary: Read a webhook endpoint
+      tags: [webhooks]
+      x-permission: admin
+      parameters:
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          $ref: "#/components/responses/Webhook"
+        default: {$ref: "#/components/responses/Error"}
+    delete:
+      operationId: deleteWebhook
+      summary: Remove a webhook endpoint
+      tags: [webhooks]
+      x-permission: admin
+      responses:
+        "200":
+          $ref: "#/components/responses/Deleted"
+        default: {$ref: "#/components/responses/Error"}
+  /v1/webhooks/{id}/replay:
+    parameters:
+      - $ref: "#/components/parameters/WebhookId"
+    post:
+      operationId: replayWebhook
+      summary: Redeliver to a webhook endpoint
+      description: Moves delivery back to after_seq, or retries dead letters.
+      tags: [webhooks]
+      x-permission: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ReplayRequest"}
+      responses:
+        "200":
+          $ref: "#/components/responses/Webhook"
+        default: {$ref: "#/components/responses/Error"}
+  /v1/balance-monitors:
+    post:
+      operationId: createMonitor
+      summary: Add a balance monitor
+      description: >-
+        Watches an account's balance and raises an alert each time the
+        condition becomes true (triggered) or false (cleared).
+      tags: [monitors]
+      x-permission: write
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/MonitorRequest"}
+      responses:
+        "201":
+          description: The monitor.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Monitor"}
+        default: {$ref: "#/components/responses/Error"}
+    get:
+      operationId: listMonitors
+      summary: List balance monitors
+      tags: [monitors]
+      x-permission: read
+      parameters:
+        - name: account
+          in: query
+          description: Only the monitors of this account.
+          schema: {$ref: "#/components/schemas/Id"}
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          description: Every monitor, with the newest alert's sequence.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/MonitorList"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/balance-monitors/{id}:
+    parameters:
+      - $ref: "#/components/parameters/MonitorId"
+    get:
+      operationId: getMonitor
+      summary: Read a balance monitor
+      tags: [monitors]
+      x-permission: read
+      parameters:
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          description: The monitor.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Monitor"}
+        default: {$ref: "#/components/responses/Error"}
+    delete:
+      operationId: deleteMonitor
+      summary: Remove a balance monitor
+      tags: [monitors]
+      x-permission: write
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          $ref: "#/components/responses/Deleted"
+        default: {$ref: "#/components/responses/Error"}
+  /v1/balance-alerts:
+    get:
+      operationId: listAlerts
+      summary: Read balance alerts
+      tags: [monitors]
+      x-permission: read
+      parameters:
+        - name: after_seq
+          in: query
+          description: Only alerts after this alert sequence.
+          schema: {type: integer, minimum: 0}
+        - name: monitor
+          in: query
+          description: Only the alerts of this monitor.
+          schema: {$ref: "#/components/schemas/Id"}
+        - name: account
+          in: query
+          description: Only the alerts of this account's monitors.
+          schema: {$ref: "#/components/schemas/Id"}
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          description: A page of alerts.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AlertPage"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/reconciliations:
+    get:
+      operationId: listReconciliations
+      summary: List saved reconciliation runs
+      tags: [reconciliation]
+      x-permission: read
+      parameters:
+        - name: account
+          in: query
+          description: Only the runs of this account.
+          schema: {$ref: "#/components/schemas/Id"}
+        - name: after
+          in: query
+          description: Only runs numbered after this.
+          schema: {type: integer, minimum: 0}
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          description: A page of runs, without their matches and breaks.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ReconciliationPage"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/reconciliations/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ReconciliationId"
+    get:
+      operationId: getReconciliation
+      summary: Read a saved run
+      tags: [reconciliation]
+      x-permission: read
+      parameters:
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          description: The run with its matches and breaks.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Reconciliation"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/reconciliations/breaks/aging:
+    get:
+      operationId: getBreakAging
+      summary: Age the open breaks
+      description: The saved runs' open breaks in age buckets, as of a day.
+      tags: [reconciliation]
+      x-permission: read
+      parameters:
+        - name: account
+          in: query
+          description: Only this account's breaks.
+          schema: {$ref: "#/components/schemas/Id"}
+        - name: as_of
+          in: query
+          description: The day to age the breaks to; today in UTC by default.
+          schema: {type: string, format: date}
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          description: The aging report.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgingReport"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/reconciliations/{id}/confirm:
+    parameters:
+      - $ref: "#/components/parameters/ReconciliationId"
+    post:
+      operationId: confirmMatches
+      summary: Confirm a run's matches
+      tags: [reconciliation]
+      x-permission: reconcile
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        $ref: "#/components/requestBodies/Review"
+      responses:
+        "200":
+          $ref: "#/components/responses/Review"
+        default: {$ref: "#/components/responses/Error"}
+  /v1/reconciliations/{id}/reopen:
+    parameters:
+      - $ref: "#/components/parameters/ReconciliationId"
+    post:
+      operationId: reopenMatches
+      summary: Reopen a run's matches
+      description: Undoes matches; their lines and movements become breaks again.
+      tags: [reconciliation]
+      x-permission: reconcile
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        $ref: "#/components/requestBodies/Review"
+      responses:
+        "200":
+          $ref: "#/components/responses/Review"
+        default: {$ref: "#/components/responses/Error"}
+  /v1/replication/segments:
+    get:
+      operationId: listSegments
+      summary: List log segments
+      description: The leader's log segments, which followers copy.
+      tags: [replication]
+      x-permission: admin
+      parameters:
+        - $ref: "#/components/parameters/MinSeq"
+        - $ref: "#/components/parameters/LeaderEpoch"
+      responses:
+        "200":
+          description: The segments.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SegmentList"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/replication/segments/{first}:
+    parameters:
+      - name: first
+        in: path
+        required: true
+        description: The segment, named by the index of its first record.
+        schema: {type: integer, minimum: 1}
+    get:
+      operationId: getSegment
+      summary: Read a log segment
+      description: The segment's bytes from offset, as they are on the leader's disk.
+      tags: [replication]
+      x-permission: admin
+      parameters:
+        - name: offset
+          in: query
+          description: The byte to start at.
+          schema: {type: integer, minimum: 0}
+        - $ref: "#/components/parameters/MinSeq"
+        - $ref: "#/components/parameters/LeaderEpoch"
+      responses:
+        "200":
+          description: The bytes; headers describe the segment.
+          headers:
+            Ledgerd-Segment-First: {$ref: "#/components/headers/Integer"}
+            Ledgerd-Segment-Records: {$ref: "#/components/headers/Integer"}
+            Ledgerd-Segment-Offset: {$ref: "#/components/headers/Integer"}
+            Ledgerd-Segment-End: {$ref: "#/components/headers/Integer"}
+            Ledgerd-Segment-Sealed: {$ref: "#/components/headers/Boolean"}
+            Ledgerd-Segment-Crc32c: {$ref: "#/components/headers/Text"}
+          content:
+            application/octet-stream:
+              schema: {type: string, contentMediaType: application/octet-stream}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/replication/snapshot:
+    get:
+      operationId: getSnapshot
+      summary: Read the newest snapshot
+      description: The newest state snapshot, which seeds a follower whose log is behind the oldest segment.
+      tags: [replication]
+      x-permission: admin
+      parameters:
+        - $ref: "#/components/parameters/MinSeq"
+        - $ref: "#/components/parameters/LeaderEpoch"
+      responses:
+        "200":
+          description: The snapshot file; headers describe it.
+          headers:
+            Ledgerd-Snapshot: {$ref: "#/components/headers/Integer"}
+            Ledgerd-Snapshot-Record: {$ref: "#/components/headers/Integer"}
+            Ledgerd-Snapshot-Segment: {$ref: "#/components/headers/Integer"}
+            Ledgerd-Snapshot-Crc32c: {$ref: "#/components/headers/Text"}
+          content:
+            application/octet-stream:
+              schema: {type: string, contentMediaType: application/octet-stream}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/replication/fence:
+    post:
+      operationId: fenceLeader
+      summary: Fence this leader
+      description: >-
+        Tells a leader that a follower was promoted at epoch: from then on it
+        refuses every write, and leaves the load balancer's rotation.
+      tags: [replication]
+      x-permission: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/FenceRequest"}
+      responses:
+        "200":
+          description: The leader's fence.
+          headers:
+            Ledger-Epoch: {$ref: "#/components/headers/Integer"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Fence"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/admin/promote:
+    post:
+      operationId: promote
+      summary: Promote this follower
+      description: >-
+        Makes a follower the leader at the next epoch, after fencing the old
+        leader and copying the rest of its log when it can be reached.
+      tags: [admin]
+      x-permission: admin
+      requestBody:
+        $ref: "#/components/requestBodies/Empty"
+      responses:
+        "200":
+          description: The promotion.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Promotion"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/admin/backup:
+    post:
+      operationId: backup
+      summary: Take a backup
+      description: >-
+        Copies the newest snapshot and the log after it to the backup target,
+        with a manifest of checksums. ledgerd restore reads it back.
+      tags: [admin]
+      x-permission: admin
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/BackupRequest"}
+      responses:
+        "201":
+          description: The backup.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Backup"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/admin/invariants:
+    get:
+      operationId: checkInvariants
+      summary: Check the ledger's invariants
+      description: >-
+        Recomputes every balance from the journal and checks it, and every
+        transfer, against what the ledger holds.
+      tags: [admin]
+      x-permission: admin
+      parameters:
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          description: The audit; ok is false when anything is wrong.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Invariants"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/admin/keys/reload:
+    post:
+      operationId: reloadKeys
+      summary: Reload the API key file
+      tags: [admin]
+      x-permission: admin
+      x-no-body: true
+      responses:
+        "200":
+          description: What the reload changed.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/KeyReload"}
+        default: {$ref: "#/components/responses/Error"}
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: >-
+        An API key. Each key holds some of the permissions read, write,
+        reconcile and admin, and may be limited to accounts with given
+        prefixes. /v1/admin takes the admin token instead when the server
+        has one; without one it is served only on loopback, to an unscoped
+        key with the admin permission.
+  headers:
+    RequestId:
+      description: The request's ID, the caller's X-Request-Id when it sent a valid one.
+      schema: {type: string}
+    LedgerSeq:
+      description: The journal position the response reflects.
+      schema: {type: integer}
+    Integer:
+      schema: {type: integer}
+    Boolean:
+      schema: {type: boolean}
+    Text:
+      schema: {type: string}
+  parameters:
+    AccountId:
+      name: id
+      in: path
+      required: true
+      description: The account's ID.
+      schema: {$ref: "#/components/schemas/Id"}
+    TransferId:
+      name: id
+      in: path
+      required: true
+      description: The transfer's ID.
+      schema: {$ref: "#/components/schemas/Id"}
+    WebhookId:
+      name: id
+      in: path
+      required: true
+      description: The endpoint's ID.
+      schema: {$ref: "#/components/schemas/Id"}
+    MonitorId:
+      name: id
+      in: path
+      required: true
+      description: The monitor's ID.
+      schema: {$ref: "#/components/schemas/Id"}
+    ReconciliationId:
+      name: id
+      in: path
+      required: true
+      description: The saved run's ID.
+      schema: {$ref: "#/components/schemas/Id"}
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      description: >-
+        Makes the write safe to retry. A retry with the same key and the same
+        request gets the stored result, marked Idempotent-Replayed; the same
+        key with a different request is refused.
+      schema: {type: string, maxLength: 128}
+    MinSeq:
+      name: min_seq
+      in: query
+      description: >-
+        Answer only once the server has applied the journal up to this
+        position, waiting briefly; 503 lagging if it does not get there.
+      schema: {type: integer, minimum: 0}
+    Limit:
+      name: limit
+      in: query
+      description: The most items to return; 100 by default.
+      schema: {type: integer, minimum: 1, maximum: 1000}
+    Cursor:
+      name: cursor
+      in: query
+      description: The next_cursor of the previous page, with the same filters.
+      schema: {type: string}
+    MetadataFilter:
+      name: metadata
+      in: query
+      style: deepObject
+      explode: true
+      description: Only objects whose metadata has these values, as metadata[key]=value.
+      schema: {$ref: "#/components/schemas/Metadata"}
+    AfterSeq:
+      name: after_seq
+      in: query
+      description: Only entries after this journal position.
+      schema: {type: integer, minimum: 0}
+    EntryAccount:
+      name: account
+      in: query
+      description: Only entries with a line on this account.
+      schema: {$ref: "#/components/schemas/Id"}
+    EntryKinds:
+      name: kind
+      in: query
+      description: Only entries of these kinds, comma-separated.
+      schema: {type: string}
+    EntryCurrency:
+      name: currency
+      in: query
+      description: Only entries in this currency.
+      schema: {type: string}
+    Alerts:
+      name: alerts
+      in: query
+      description: >-
+        include carries the balance alerts each entry raised; only keeps
+        just the entries that raised one.
+      schema: {type: string, enum: [include, only]}
+    AlertMonitor:
+      name: alert_monitor
+      in: query
+      description: With alerts, only this monitor's alerts.
+      schema: {$ref: "#/components/schemas/Id"}
+    AlertAccount:
+      name: alert_account
+      in: query
+      description: With alerts, only the alerts of this account's monitors.
+      schema: {$ref: "#/components/schemas/Id"}
+    LeaderEpoch:
+      name: Ledger-Epoch
+      in: header
+      description: The follower's epoch; a leader at an older epoch refuses it.
+      schema: {type: integer}
+  requestBodies:
+    Empty:
+      required: false
+      description: An empty body, or an empty object.
+      content:
+        application/json:
+          schema: {type: object, additionalProperties: false}
+    StatusChange:
+      required: false
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/StatusRequest"}
+    Review:
+      required: true
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ReviewRequest"}
+  responses:
+    Error:
+      description: >-
+        The request failed. Statuses 400 (invalid_argument), 401, 403, 404,
+        409, 412, 413, 415, 421 (read_only, fenced), 422, 429 (with
+        Retry-After), 499, 500, 503 and 504.
+      headers:
+        X-Request-Id: {$ref: "#/components/headers/RequestId"}
+        Retry-After:
+          description: Seconds to wait before retrying, on 429 and 503.
+          schema: {type: integer}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    Account:
+      description: The account.
+      headers:
+        Ledger-Seq: {$ref: "#/components/headers/LedgerSeq"}
+        Idempotent-Replayed:
+          description: true when the answer is a stored result.
+          schema: {type: string}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Account"}
+    Transfer:
+      description: The transfer.
+      headers:
+        Ledger-Seq: {$ref: "#/components/headers/LedgerSeq"}
+        Idempotent-Replayed:
+          description: true when the answer is a stored result.
+          schema: {type: string}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Transfer"}
+    Webhook:
+      description: The endpoint, with its secret and dead letters.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Webhook"}
+    Deleted:
+      description: The object was removed.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Deleted"}
+    Review:
+      description: How many matches changed, and the run.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ReviewResult"}
+  schemas:
+    ErrorCode:
+      type: string
+      description: A stable, machine-readable error code.
+      enum:
+        - invalid_argument
+        - not_found
+        - already_exists
+        - currency_mismatch
+        - limit_exceeded
+        - overflow
+        - invalid_state
+        - transfer_expired
+        - failed_precondition
+        - idempotency_key_reused
+        - idempotency_in_progress
+        - unavailable
+        - account_frozen
+        - account_closed
+        - resource_exhausted
+        - read_only
+        - fenced
+        - unauthenticated
+        - key_expired
+        - permission_denied
+        - rate_limited
+        - lagging
+        - deadline_exceeded
+        - canceled
+        - internal
+        - backups_disabled
+        - backup_in_progress
+        - backup_target_failed
+        - no_key_file
+        - invalid_key_file
+        - out_of_range
+        - segment_dropped
+    Error:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error: {$ref: "#/components/schemas/ErrorDetail"}
+    ErrorDetail:
+      type: object
+      additionalProperties: false
+      required: [code, message, request_id]
+      properties:
+        code: {$ref: "#/components/schemas/ErrorCode"}
+        message: {type: string}
+        request_id: {type: string}
+        item:
+          type: integer
+          description: In a refused batch, the index of the transfer that failed.
+        seq:
+          type: integer
+          description: With lagging, the position this server has reached; with fenced, its position.
+        min_seq:
+          type: integer
+          description: With lagging, the min_seq asked for.
+        lag_records:
+          type: integer
+          description: With lagging, how far short the server is.
+        role:
+          type: string
+          description: From /readyz on a fenced leader, fenced.
+        head: {type: integer}
+        epoch: {type: integer}
+        fenced_at:
+          type: integer
+          description: The journal position at which the leader was fenced.
+    Id:
+      type: string
+      description: "1 to 128 letters, digits and the characters _ . - :"
+      pattern: "^[A-Za-z0-9_.:-]{1,128}$"
+    Metadata:
+      type: object
+      description: String keys and values the server keeps but does not interpret.
+      additionalProperties: {type: string}
+    Direction:
+      type: string
+      enum: [debit, credit]
+    Health:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: {type: string, const: ok}
+    Ready:
+      type: object
+      additionalProperties: false
+      required: [status, head, seq, role, epoch]
+      properties:
+        status: {type: string, const: ready}
+        head: {type: integer, description: "The newest journal entry."}
+        seq: {type: integer, description: "The newest log record applied."}
+        role: {type: string, enum: [leader, follower]}
+        epoch: {type: integer}
+    AccountRequest:
+      type: object
+      additionalProperties: false
+      required: [id, currency, normal_balance]
+      properties:
+        id: {$ref: "#/components/schemas/Id"}
+        currency:
+          type: string
+          description: An ISO 4217 code, or a custom currency the server knows.
+        normal_balance: {$ref: "#/components/schemas/Direction"}
+        non_negative:
+          type: boolean
+          description: The balance on the normal side may not go below zero, pending amounts counted.
+        non_positive:
+          type: boolean
+          description: The balance on the normal side may not go above zero, pending amounts counted.
+        exchange:
+          type: boolean
+          description: A currency exchange account, which multi-currency transfers convert through.
+        metadata: {$ref: "#/components/schemas/Metadata"}
+    Account:
+      type: object
+      additionalProperties: false
+      required: [id, currency, exponent, normal_balance, non_negative, non_positive, created_at, version, balance, status, limits, as_of_seq]
+      properties:
+        id: {$ref: "#/components/schemas/Id"}
+        currency: {type: string}
+        exponent:
+          type: integer
+          description: The currency's minor-unit exponent; 1234 with exponent 2 is 12.34.
+        normal_balance: {$ref: "#/components/schemas/Direction"}
+        non_negative: {type: boolean}
+        non_positive: {type: boolean}
+        exchange: {type: boolean}
+        metadata: {$ref: "#/components/schemas/Metadata"}
+        created_at: {type: string, format: date-time}
+        version:
+          type: integer
+          description: How many journal entries touched the account; a transfer precondition.
+        balance: {$ref: "#/components/schemas/Balance"}
+        status: {type: string, enum: [open, frozen, closed]}
+        status_reason: {type: string}
+        status_changed_at: {type: string, format: date-time}
+        limits: {$ref: "#/components/schemas/Limits"}
+        as_of_seq:
+          type: integer
+          description: The journal position the balance reflects.
+    Balance:
+      type: object
+      additionalProperties: false
+      description: >-
+        The four running totals and the balances derived from them, signed so
+        that positive is more on the account's normal side.
+      required: [debits_posted, credits_posted, debits_pending, credits_pending, posted, pending, available]
+      properties:
+        debits_posted: {type: integer}
+        credits_posted: {type: integer}
+        debits_pending: {type: integer}
+        credits_pending: {type: integer}
+        posted: {type: integer, description: "The settled balance."}
+        pending: {type: integer, description: "The net amount of open holds."}
+        available:
+          type: integer
+          description: What can still be spent, posted less holds that would reduce it.
+    Limits:
+      type: object
+      additionalProperties: false
+      required: [overdraft, credit]
+      properties:
+        overdraft:
+          type: [integer, "null"]
+          description: How far below zero the available balance may go; null when unlimited.
+        credit:
+          type: [integer, "null"]
+          description: How high the balance with incoming holds may go; null when unlimited.
+        effective_seq:
+          type: integer
+          description: The first entry the newest change governs; absent while unchanged.
+    LimitRequest:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind: {type: string, enum: [overdraft, credit]}
+        amount: {type: integer, minimum: 0}
+        unlimited:
+          type: boolean
+          description: Remove the limit; not with amount.
+        reason: {type: string}
+    LimitChange:
+      type: object
+      additionalProperties: false
+      required: [kind, amount, effective_seq, time]
+      properties:
+        kind: {type: string, enum: [overdraft, credit]}
+        amount: {type: [integer, "null"], description: "The new limit; null when removed."}
+        effective_seq: {type: integer}
+        time: {type: string, format: date-time}
+        reason: {type: string}
+    LimitHistory:
+      type: object
+      additionalProperties: false
+      required: [account, limits, changes]
+      properties:
+        account: {$ref: "#/components/schemas/Id"}
+        limits: {$ref: "#/components/schemas/Limits"}
+        changes:
+          type: [array, "null"]
+          items: {$ref: "#/components/schemas/LimitChange"}
+    StatusRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason: {type: string}
+    AccountPage:
+      type: object
+      additionalProperties: false
+      required: [accounts, has_more, as_of_seq]
+      properties:
+        accounts:
+          type: array
+          items: {$ref: "#/components/schemas/Account"}
+        has_more: {type: boolean}
+        next_cursor: {type: string}
+        as_of_seq: {type: integer}
+    StatementLine:
+      type: object
+      additionalProperties: false
+      required: [seq, time, kind, transfer_id, direction, posted_change, pending_change, balance]
+      properties:
+        seq: {type: integer}
+        time: {type: string, format: date-time}
+        kind: {$ref: "#/components/schemas/EntryKind"}
+        transfer_id: {type: string}
+        direction: {$ref: "#/components/schemas/Direction"}
+        posted_change: {type: integer, description: "Signed in the account's normal-balance sense."}
+        pending_change: {type: integer}
+        balance: {$ref: "#/components/schemas/Balance"}
+    Statement:
+      type: object
+      additionalProperties: false
+      required: [account, lines, has_more]
+      properties:
+        account: {$ref: "#/components/schemas/Id"}
+        lines:
+          type: array
+          items: {$ref: "#/components/schemas/StatementLine"}
+        has_more: {type: boolean}
+        next_after_seq: {type: integer, description: "The after_seq of the next page."}
+    PostingRequest:
+      type: object
+      additionalProperties: false
+      required: [account, direction, amount]
+      properties:
+        account: {$ref: "#/components/schemas/Id"}
+        direction: {$ref: "#/components/schemas/Direction"}
+        amount: {type: integer, minimum: 1}
+        currency:
+          type: string
+          description: The posting's currency when it is not the transfer's.
+    FXRequest:
+      type: object
+      additionalProperties: false
+      required: [rate, source, quoted_at]
+      properties:
+        rate:
+          type: string
+          description: Major units of the other currency one major unit of the transfer's buys, as a decimal.
+        source: {type: string}
+        quoted_at: {type: string, format: date-time}
+    Precondition:
+      type: object
+      additionalProperties: false
+      required: [account]
+      properties:
+        account: {$ref: "#/components/schemas/Id"}
+        version: {type: integer, minimum: 0}
+        posted_balance: {type: integer}
+    TransferRequest:
+      type: object
+      additionalProperties: false
+      required: [currency, postings]
+      properties:
+        currency: {type: string}
+        postings:
+          type: array
+          minItems: 2
+          items: {$ref: "#/components/schemas/PostingRequest"}
+        fx: {$ref: "#/components/schemas/FXRequest"}
+        pending:
+          type: boolean
+          description: Reserve the amounts until the transfer is posted, voided or times out.
+        timeout_seconds: {type: integer, minimum: 0}
+        reference: {type: string}
+        metadata: {$ref: "#/components/schemas/Metadata"}
+        preconditions:
+          type: array
+          description: Refuse the transfer unless each account is as given.
+          items: {$ref: "#/components/schemas/Precondition"}
+        balance_debit:
+          type: boolean
+          description: Move no more than the debit account can give within its limits.
+        balance_credit:
+          type: boolean
+          description: Move no more than the credit account can take within its limits.
+    TransferState:
+      type: string
+      enum: [pending, posted, voided, expired]
+    EntryKind:
+      type: string
+      enum: [posted, pending, post_pending, void_pending, expire_pending, reversal, increase_pending, extend_pending]
+    Posting:
+      type: object
+      additionalProperties: false
+      required: [account, direction, amount, posted, reversed]
+      properties:
+        account: {$ref: "#/components/schemas/Id"}
+        direction: {$ref: "#/components/schemas/Direction"}
+        currency: {type: string}
+        amount: {type: integer, description: "What was asked for; reserved while pending."}
+        posted: {type: integer, description: "What has been posted so far."}
+        reversed: {type: integer, description: "How much of posted reversals sent back."}
+    FX:
+      type: object
+      additionalProperties: false
+      required: [base, quote, rate, source, quoted_at]
+      properties:
+        base: {type: string, description: "The transfer's currency."}
+        quote: {type: string, description: "Its other currency."}
+        rate: {type: string}
+        source: {type: string}
+        quoted_at: {type: string, format: date-time}
+    Balancing:
+      type: object
+      additionalProperties: false
+      required: [requested_amount, amount]
+      properties:
+        balance_debit: {type: boolean}
+        balance_credit: {type: boolean}
+        requested_amount: {type: integer}
+        amount: {type: integer, description: "What moved."}
+    EntryRef:
+      type: object
+      additionalProperties: false
+      required: [seq, kind]
+      properties:
+        seq: {type: integer}
+        kind: {$ref: "#/components/schemas/EntryKind"}
+    Transfer:
+      type: object
+      additionalProperties: false
+      required: [id, state, currency, postings, created_at, entries]
+      properties:
+        id: {type: string}
+        state: {$ref: "#/components/schemas/TransferState"}
+        currency: {type: string}
+        postings:
+          type: array
+          items: {$ref: "#/components/schemas/Posting"}
+        reference: {type: string}
+        metadata: {$ref: "#/components/schemas/Metadata"}
+        created_at: {type: string, format: date-time}
+        expires_at: {type: string, format: date-time, description: "When a hold times out."}
+        reverses: {type: string, description: "The transfer a reversal sends back."}
+        reversals:
+          type: array
+          items: {type: string}
+        balancing: {$ref: "#/components/schemas/Balancing"}
+        fx: {$ref: "#/components/schemas/FX"}
+        entries:
+          type: array
+          description: The journal entries that made the transfer what it is.
+          items: {$ref: "#/components/schemas/EntryRef"}
+    TransferPage:
+      type: object
+      additionalProperties: false
+      required: [transfers, has_more, as_of_seq]
+      properties:
+        transfers:
+          type: array
+          items: {$ref: "#/components/schemas/Transfer"}
+        has_more: {type: boolean}
+        next_cursor: {type: string}
+        as_of_seq: {type: integer}
+    BatchRequest:
+      type: object
+      additionalProperties: false
+      required: [transfers]
+      properties:
+        transfers:
+          type: array
+          minItems: 1
+          items: {$ref: "#/components/schemas/TransferRequest"}
+    ItemError:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code: {$ref: "#/components/schemas/ErrorCode"}
+        message: {type: string}
+        item: {type: integer}
+    BatchItem:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: {type: string, enum: [created, failed, not_applied]}
+        transfer: {$ref: "#/components/schemas/Transfer"}
+        error: {$ref: "#/components/schemas/ItemError"}
+    BatchResult:
+      type: object
+      additionalProperties: false
+      required: [results]
+      properties:
+        results:
+          type: array
+          items: {$ref: "#/components/schemas/BatchItem"}
+    BatchError:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error: {$ref: "#/components/schemas/ErrorDetail"}
+        results:
+          type: array
+          description: Present when one transfer was refused.
+          items: {$ref: "#/components/schemas/BatchItem"}
+    PartialAmount:
+      type: object
+      additionalProperties: false
+      required: [account, amount]
+      properties:
+        account: {$ref: "#/components/schemas/Id"}
+        amount: {type: integer, minimum: 1}
+    Amounts:
+      type: object
+      additionalProperties: false
+      description: >-
+        How much: amount for a two-posting transfer, postings for any. Empty
+        means all of it.
+      properties:
+        amount: {type: integer, minimum: 1}
+        postings:
+          type: array
+          items: {$ref: "#/components/schemas/PartialAmount"}
+    ExtendRequest:
+      type: object
+      additionalProperties: false
+      required: [timeout_seconds]
+      properties:
+        timeout_seconds: {type: integer, minimum: 1, description: "The new timeout, from now."}
+    ReverseRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        amount: {type: integer, minimum: 1}
+        postings:
+          type: array
+          items: {$ref: "#/components/schemas/PartialAmount"}
+        reference: {type: string}
+        metadata: {$ref: "#/components/schemas/Metadata"}
+    Line:
+      type: object
+      additionalProperties: false
+      required: [account, direction, posted, pending]
+      properties:
+        account: {$ref: "#/components/schemas/Id"}
+        direction: {$ref: "#/components/schemas/Direction"}
+        currency: {type: string}
+        posted: {type: integer}
+        pending: {type: integer, description: "May be negative, when a hold is released."}
+    Entry:
+      type: object
+      additionalProperties: false
+      description: An immutable journal entry; debits equal credits in each currency.
+      required: [seq, time, kind, transfer_id, currency, lines]
+      properties:
+        seq: {type: integer}
+        time: {type: string, format: date-time}
+        kind: {$ref: "#/components/schemas/EntryKind"}
+        transfer_id: {type: string}
+        currency: {type: string}
+        lines:
+          type: [array, "null"]
+          description: Null on an extend_pending entry, which moves no money.
+          items: {$ref: "#/components/schemas/Line"}
+        expires_at: {type: string, format: date-time, description: "The new timeout of an extend_pending entry."}
+        fx: {$ref: "#/components/schemas/FX"}
+    FeedEntry:
+      type: object
+      additionalProperties: false
+      description: A journal entry, with the balance alerts it raised when they were asked for.
+      required: [seq, time, kind, transfer_id, currency, lines]
+      properties:
+        seq: {type: integer}
+        time: {type: string, format: date-time}
+        kind: {$ref: "#/components/schemas/EntryKind"}
+        transfer_id: {type: string}
+        currency: {type: string}
+        lines:
+          type: [array, "null"]
+          description: Null on an extend_pending entry, which moves no money.
+          items: {$ref: "#/components/schemas/Line"}
+        expires_at: {type: string, format: date-time}
+        fx: {$ref: "#/components/schemas/FX"}
+        alerts:
+          type: array
+          items: {$ref: "#/components/schemas/BalanceAlert"}
+    EntryPage:
+      type: object
+      additionalProperties: false
+      required: [entries, has_more, next_after_seq, head_seq]
+      properties:
+        entries:
+          type: array
+          items: {$ref: "#/components/schemas/FeedEntry"}
+        has_more: {type: boolean}
+        next_after_seq: {type: integer}
+        head_seq: {type: integer}
+    Heartbeat:
+      type: object
+      additionalProperties: false
+      required: [head_seq]
+      properties:
+        head_seq: {type: integer}
+    Condition:
+      type: object
+      additionalProperties: false
+      required: [field, operator, value]
+      properties:
+        field: {type: string, enum: [posted, pending, available]}
+        operator:
+          type: string
+          enum: [less_than, less_than_or_equals, equals, not_equals, greater_than_or_equals, greater_than]
+        value: {type: integer}
+    MonitorRequest:
+      type: object
+      additionalProperties: false
+      required: [id, account, condition]
+      properties:
+        id: {$ref: "#/components/schemas/Id"}
+        account: {$ref: "#/components/schemas/Id"}
+        condition: {$ref: "#/components/schemas/Condition"}
+        description: {type: string}
+    Monitor:
+      type: object
+      additionalProperties: false
+      required: [id, account, condition, created_at, from_seq, condition_met, last_alert_seq, alerts]
+      properties:
+        id: {$ref: "#/components/schemas/Id"}
+        account: {$ref: "#/components/schemas/Id"}
+        condition: {$ref: "#/components/schemas/Condition"}
+        description: {type: string}
+        created_at: {type: string, format: date-time}
+        from_seq: {type: integer, description: "The first journal entry it watches."}
+        condition_met: {type: boolean}
+        last_alert_seq: {type: integer}
+        alerts: {type: integer, description: "How many alerts it has raised."}
+    MonitorList:
+      type: object
+      additionalProperties: false
+      required: [monitors, alert_head_seq]
+      properties:
+        monitors:
+          type: array
+          items: {$ref: "#/components/schemas/Monitor"}
+        alert_head_seq: {type: integer}
+    BalanceAlert:
+      type: object
+      additionalProperties: false
+      required: [seq, time, event, monitor, monitor_from_seq, account, currency, condition, entry_seq, transfer_id, balance]
+      properties:
+        seq: {type: integer}
+        time: {type: string, format: date-time}
+        event: {type: string, enum: [triggered, cleared]}
+        monitor: {$ref: "#/components/schemas/Id"}
+        monitor_from_seq: {type: integer}
+        account: {$ref: "#/components/schemas/Id"}
+        currency: {type: string}
+        condition: {$ref: "#/components/schemas/Condition"}
+        entry_seq: {type: integer}
+        transfer_id: {type: string}
+        balance: {$ref: "#/components/schemas/Balance"}
+    AlertPage:
+      type: object
+      additionalProperties: false
+      required: [alerts, has_more, next_after_seq, head_seq]
+      properties:
+        alerts:
+          type: array
+          items: {$ref: "#/components/schemas/BalanceAlert"}
+        has_more: {type: boolean}
+        next_after_seq: {type: integer}
+        head_seq: {type: integer}
+    Deleted:
+      type: object
+      additionalProperties: false
+      required: [id, deleted]
+      properties:
+        id: {$ref: "#/components/schemas/Id"}
+        deleted: {type: boolean, const: true}
+    StatementLineIn:
+      type: object
+      additionalProperties: false
+      description: A statement line no ledger movement matched.
+      required: [row, external_id, date, amount, currency]
+      properties:
+        row: {type: integer}
+        external_id: {type: string}
+        date: {type: string, format: date}
+        amount: {type: integer}
+        currency: {type: string}
+        reference: {type: string}
+    Movement:
+      type: object
+      additionalProperties: false
+      description: A posted change to the account no statement line matched.
+      required: [seq, date, transfer_id, amount]
+      properties:
+        seq: {type: integer}
+        date: {type: string, format: date}
+        transfer_id: {type: string}
+        reference: {type: string}
+        amount: {type: integer, description: "Signed in the account's normal-balance sense."}
+    MovementPart:
+      type: object
+      additionalProperties: false
+      required: [seq, transfer_id, date, amount]
+      properties:
+        seq: {type: integer}
+        transfer_id: {type: string}
+        date: {type: string, format: date}
+        amount: {type: integer}
+    MatchedBy:
+      type: string
+      enum: [reference, amount_date, reference_batch, amount_date_batch, reference_near, amount_date_near]
+    Matched:
+      type: object
+      additionalProperties: false
+      required: [external_id, row, amount, matched_by, days_apart]
+      properties:
+        external_id: {type: string}
+        row: {type: integer}
+        transfer_id: {type: string}
+        seq: {type: integer}
+        amount: {type: integer}
+        matched_by: {$ref: "#/components/schemas/MatchedBy"}
+        difference: {type: integer, description: "Line less movements, for a near match."}
+        days_apart: {type: integer}
+        postings:
+          type: array
+          description: The movements of a batch match.
+          items: {$ref: "#/components/schemas/MovementPart"}
+    AmountMismatch:
+      type: object
+      additionalProperties: false
+      required: [external_id, row, transfer_id, seq, statement_amount, ledger_amount]
+      properties:
+        external_id: {type: string}
+        row: {type: integer}
+        transfer_id: {type: string}
+        seq: {type: integer}
+        statement_amount: {type: integer}
+        ledger_amount: {type: integer}
+    ReconcileSummary:
+      type: object
+      additionalProperties: false
+      required: [statement_lines, ledger_postings, matched, amount_mismatches, missing_in_ledger, missing_in_statement, batch_matches, batch_ambiguous, batch_searches_cut, near_matches, near_ambiguous, near_searches_cut]
+      properties:
+        statement_lines: {type: integer}
+        ledger_postings: {type: integer}
+        matched: {type: integer}
+        amount_mismatches: {type: integer}
+        missing_in_ledger: {type: integer}
+        missing_in_statement: {type: integer}
+        batch_matches: {type: integer}
+        batch_ambiguous: {type: integer}
+        batch_searches_cut: {type: integer}
+        near_matches: {type: integer}
+        near_ambiguous: {type: integer}
+        near_searches_cut: {type: integer}
+    CamtStatement:
+      type: object
+      additionalProperties: false
+      required: [id, account, entries, booked, selected]
+      properties:
+        id: {type: string}
+        account: {type: string}
+        currency: {type: string}
+        entries: {type: integer}
+        booked: {type: integer}
+        selected: {type: boolean}
+    CamtSummary:
+      type: object
+      additionalProperties: false
+      required: [statements, skipped_entries]
+      properties:
+        statements:
+          type: array
+          items: {$ref: "#/components/schemas/CamtStatement"}
+        skipped_entries: {type: integer}
+    ReconcileReport:
+      type: object
+      additionalProperties: false
+      required: [account, currency, from, to, window_days, tolerance, tolerance_bp, matched, amount_mismatches, missing_in_ledger, missing_in_statement, summary]
+      properties:
+        account: {$ref: "#/components/schemas/Id"}
+        currency: {type: string}
+        from: {type: string, format: date}
+        to: {type: string, format: date}
+        window_days: {type: integer}
+        tolerance: {type: integer}
+        tolerance_bp: {type: integer}
+        matched:
+          type: [array, "null"]
+          items: {$ref: "#/components/schemas/Matched"}
+        amount_mismatches:
+          type: [array, "null"]
+          items: {$ref: "#/components/schemas/AmountMismatch"}
+        missing_in_ledger:
+          type: [array, "null"]
+          items: {$ref: "#/components/schemas/StatementLineIn"}
+        missing_in_statement:
+          type: [array, "null"]
+          items: {$ref: "#/components/schemas/Movement"}
+        summary: {$ref: "#/components/schemas/ReconcileSummary"}
+        camt053: {$ref: "#/components/schemas/CamtSummary"}
+        reconciliation: {$ref: "#/components/schemas/Reconciliation"}
+    ReconLine:
+      type: object
+      additionalProperties: false
+      required: [row, external_id, date, amount]
+      properties:
+        row: {type: integer}
+        external_id: {type: string}
+        date: {type: string, format: date}
+        amount: {type: integer}
+        reference: {type: string}
+    ReconMatch:
+      type: object
+      additionalProperties: false
+      required: [id, line, postings, matched_by, days_apart, status]
+      properties:
+        id: {type: integer}
+        line: {$ref: "#/components/schemas/ReconLine"}
+        postings:
+          type: array
+          items: {$ref: "#/components/schemas/MovementPart"}
+        matched_by: {$ref: "#/components/schemas/MatchedBy"}
+        difference: {type: integer}
+        days_apart: {type: integer}
+        status: {type: string, enum: [proposed, confirmed, reopened]}
+        status_changed_at: {type: string, format: date-time}
+        note: {type: string}
+    ReconBreak:
+      type: object
+      additionalProperties: false
+      required: [id, kind]
+      properties:
+        id: {type: integer}
+        kind: {type: string, enum: [amount_mismatch, missing_in_ledger, missing_in_statement]}
+        line: {$ref: "#/components/schemas/ReconLine"}
+        posting: {$ref: "#/components/schemas/MovementPart"}
+    ReconCounts:
+      type: object
+      additionalProperties: false
+      required: [statement_lines, ledger_postings, matches, near_matches, proposed, confirmed, reopened, breaks, amount_mismatches, missing_in_ledger, missing_in_statement]
+      properties:
+        statement_lines: {type: integer}
+        ledger_postings: {type: integer}
+        matches: {type: integer}
+        near_matches: {type: integer}
+        proposed: {type: integer}
+        confirmed: {type: integer}
+        reopened: {type: integer}
+        breaks: {type: integer}
+        amount_mismatches: {type: integer}
+        missing_in_ledger: {type: integer}
+        missing_in_statement: {type: integer}
+    Reconciliation:
+      type: object
+      additionalProperties: false
+      description: A saved run. Listings leave out its matches and breaks.
+      required: [id, number, account, currency, from, to, window_days, tolerance, tolerance_bp, as_of_seq, created_at, summary]
+      properties:
+        id: {$ref: "#/components/schemas/Id"}
+        number: {type: integer}
+        account: {$ref: "#/components/schemas/Id"}
+        currency: {type: string}
+        from: {type: string, format: date}
+        to: {type: string, format: date}
+        window_days: {type: integer}
+        tolerance: {type: integer}
+        tolerance_bp: {type: integer}
+        as_of_seq: {type: integer}
+        created_at: {type: string, format: date-time}
+        summary: {$ref: "#/components/schemas/ReconCounts"}
+        matches:
+          type: array
+          items: {$ref: "#/components/schemas/ReconMatch"}
+        breaks:
+          type: array
+          items: {$ref: "#/components/schemas/ReconBreak"}
+    ReconciliationPage:
+      type: object
+      additionalProperties: false
+      required: [reconciliations, has_more, next_after]
+      properties:
+        reconciliations:
+          type: [array, "null"]
+          items: {$ref: "#/components/schemas/Reconciliation"}
+        has_more: {type: boolean}
+        next_after: {type: integer}
+    ReviewRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        matches:
+          type: array
+          description: The IDs of the matches to change.
+          items: {type: integer}
+        all: {type: boolean, description: "Every match the change applies to."}
+        note: {type: string}
+    ReviewResult:
+      type: object
+      additionalProperties: false
+      required: [changed, reconciliation]
+      properties:
+        changed: {type: integer}
+        reconciliation: {$ref: "#/components/schemas/Reconciliation"}
+    AgingAmount:
+      type: object
+      additionalProperties: false
+      required: [currency, amount]
+      properties:
+        currency: {type: string}
+        amount: {type: string, description: "A decimal in major units."}
+    AgingBucket:
+      type: object
+      additionalProperties: false
+      required: [bucket, min_days, max_days, open_breaks, amount_mismatches, missing_in_ledger, missing_in_statement, reopened_matches, amounts]
+      properties:
+        bucket: {type: string}
+        min_days: {type: integer}
+        max_days: {type: [integer, "null"], description: "Null for the last, open-ended bucket."}
+        open_breaks: {type: integer}
+        amount_mismatches: {type: integer}
+        missing_in_ledger: {type: integer}
+        missing_in_statement: {type: integer}
+        reopened_matches: {type: integer}
+        amounts:
+          type: array
+          items: {$ref: "#/components/schemas/AgingAmount"}
+        oldest: {type: string, format: date}
+    AgingReport:
+      type: object
+      additionalProperties: false
+      required: [as_of, open_breaks, buckets]
+      properties:
+        as_of: {type: string, format: date}
+        account: {$ref: "#/components/schemas/Id"}
+        open_breaks: {type: integer}
+        buckets:
+          type: array
+          items: {$ref: "#/components/schemas/AgingBucket"}
+    WebhookRequest:
+      type: object
+      additionalProperties: false
+      required: [id, url]
+      properties:
+        id: {$ref: "#/components/schemas/Id"}
+        url: {type: string, format: uri}
+        secret:
+          type: string
+          description: 24 to 256 printable characters; generated when absent.
+        account: {$ref: "#/components/schemas/Id"}
+        kinds:
+          type: array
+          items: {$ref: "#/components/schemas/EntryKind"}
+        currency: {type: string}
+        alerts: {type: string, enum: [include, only]}
+        alert_monitor: {$ref: "#/components/schemas/Id"}
+        alert_account: {$ref: "#/components/schemas/Id"}
+        max_batch: {type: integer, minimum: 1, description: "The most entries in one delivery."}
+        after_seq: {type: integer, minimum: 0, description: "Deliver from after this position; the head by default."}
+    DeadLetter:
+      type: object
+      additionalProperties: false
+      required: [id, after_seq, through_seq, entries, attempts, error, failed_at, replaying]
+      properties:
+        id: {type: integer}
+        after_seq: {type: integer}
+        through_seq: {type: integer}
+        entries: {type: integer}
+        attempts: {type: integer}
+        error: {type: string}
+        failed_at: {type: string, format: date-time}
+        replaying: {type: boolean}
+    Webhook:
+      type: object
+      additionalProperties: false
+      required: [id, url, max_batch, created_at, version, delivered_through_seq, dead_letters, head_seq]
+      properties:
+        id: {$ref: "#/components/schemas/Id"}
+        url: {type: string}
+        secret: {type: string}
+        account: {$ref: "#/components/schemas/Id"}
+        kinds:
+          type: array
+          items: {$ref: "#/components/schemas/EntryKind"}
+        currency: {type: string}
+        alerts: {type: string, enum: [include, only]}
+        alert_monitor: {$ref: "#/components/schemas/Id"}
+        alert_account: {$ref: "#/components/schemas/Id"}
+        max_batch: {type: integer}
+        created_at: {type: string, format: date-time}
+        version: {type: integer}
+        delivered_through_seq: {type: integer}
+        dead_letters:
+          type: array
+          items: {$ref: "#/components/schemas/DeadLetter"}
+        head_seq: {type: integer}
+    WebhookSummary:
+      type: object
+      additionalProperties: false
+      required: [id, url, max_batch, created_at, version, delivered_through_seq, dead_letter_count]
+      properties:
+        id: {$ref: "#/components/schemas/Id"}
+        url: {type: string}
+        account: {$ref: "#/components/schemas/Id"}
+        kinds:
+          type: array
+          items: {$ref: "#/components/schemas/EntryKind"}
+        currency: {type: string}
+        alerts: {type: string, enum: [include, only]}
+        alert_monitor: {$ref: "#/components/schemas/Id"}
+        alert_account: {$ref: "#/components/schemas/Id"}
+        max_batch: {type: integer}
+        created_at: {type: string, format: date-time}
+        version: {type: integer}
+        delivered_through_seq: {type: integer}
+        dead_letter_count: {type: integer}
+    WebhookList:
+      type: object
+      additionalProperties: false
+      required: [webhooks, head_seq]
+      properties:
+        webhooks:
+          type: array
+          items: {$ref: "#/components/schemas/WebhookSummary"}
+        head_seq: {type: integer}
+    ReplayRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        after_seq: {type: integer, minimum: 0}
+        dead_letters:
+          type: array
+          items: {type: integer}
+        all_dead_letters: {type: boolean}
+    Checkpoint:
+      type: object
+      additionalProperties: false
+      required: [entries, seq, bytes, sha256]
+      properties:
+        entries: {type: integer}
+        seq: {type: integer}
+        bytes: {type: integer}
+        sha256: {type: string}
+    ExportManifest:
+      type: object
+      additionalProperties: false
+      required: [version, format, head_seq, entries, rows, bytes, sha256, checkpoints, created_at, key_id]
+      properties:
+        version: {type: integer, const: 1}
+        format: {type: string, enum: [ndjson, csv]}
+        from: {type: string, format: date-time}
+        to: {type: string, format: date-time}
+        head_seq: {type: integer}
+        entries: {type: integer}
+        rows: {type: integer}
+        first_seq: {type: integer}
+        last_seq: {type: integer}
+        bytes: {type: integer}
+        sha256: {type: string}
+        checkpoints:
+          type: [array, "null"]
+          items: {$ref: "#/components/schemas/Checkpoint"}
+        created_at: {type: string, format: date-time}
+        key_id: {type: string}
+    ExportManifestLine:
+      type: object
+      additionalProperties: false
+      required: [manifest, signature]
+      properties:
+        manifest: {$ref: "#/components/schemas/ExportManifest"}
+        signature: {type: string, description: "Ed25519 over the manifest's exact bytes, base64."}
+    ExportLine:
+      description: One line of an NDJSON export, an entry or, last, the manifest.
+      oneOf:
+        - $ref: "#/components/schemas/Entry"
+        - $ref: "#/components/schemas/ExportManifestLine"
+    ExportKey:
+      type: object
+      additionalProperties: false
+      required: [algorithm, key_id, public_key]
+      properties:
+        algorithm: {type: string, const: ed25519}
+        key_id: {type: string}
+        public_key: {type: string, description: "Base64."}
+    Segment:
+      type: object
+      additionalProperties: false
+      required: [first, records, bytes, crc32c, sealed]
+      properties:
+        first: {type: integer}
+        records: {type: integer}
+        bytes: {type: integer}
+        crc32c: {type: string}
+        sealed: {type: boolean}
+    SegmentList:
+      type: object
+      additionalProperties: false
+      required: [first_index, next_index, head, segments]
+      properties:
+        first_index: {type: integer}
+        next_index: {type: integer}
+        head: {type: string}
+        segments:
+          type: array
+          items: {$ref: "#/components/schemas/Segment"}
+    FenceRequest:
+      type: object
+      additionalProperties: false
+      required: [epoch]
+      properties:
+        epoch: {type: integer, minimum: 1, description: "The new leader's epoch."}
+    Fence:
+      type: object
+      additionalProperties: false
+      required: [epoch, fenced_at, fenced]
+      properties:
+        epoch: {type: integer}
+        fenced_at: {type: integer}
+        fenced: {type: boolean}
+    OldLeader:
+      type: object
+      additionalProperties: false
+      required: [url, fenced, caught_up, records_copied]
+      properties:
+        url: {type: string}
+        fenced: {type: boolean}
+        caught_up: {type: boolean}
+        records_copied: {type: integer}
+        error: {type: string}
+    Promotion:
+      type: object
+      additionalProperties: false
+      required: [role, epoch, seq]
+      properties:
+        role: {type: string, const: leader}
+        epoch: {type: integer}
+        seq: {type: integer}
+        old_leader: {$ref: "#/components/schemas/OldLeader"}
+    BackupRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          description: 1 to 128 letters, digits, dots, dashes and underscores; a timestamp by default.
+    BackupFile:
+      type: object
+      additionalProperties: false
+      required: [path, bytes, crc32c, sha256]
+      properties:
+        path: {type: string}
+        bytes: {type: integer}
+        crc32c: {type: string}
+        sha256: {type: string}
+    BackupSnapshot:
+      type: object
+      additionalProperties: false
+      required: [path, bytes, crc32c, sha256, number, record]
+      properties:
+        path: {type: string}
+        bytes: {type: integer}
+        crc32c: {type: string}
+        sha256: {type: string}
+        number: {type: integer}
+        record: {type: integer}
+    BackupSegment:
+      type: object
+      additionalProperties: false
+      required: [path, bytes, crc32c, sha256, first, records, sealed]
+      properties:
+        path: {type: string}
+        bytes: {type: integer}
+        crc32c: {type: string}
+        sha256: {type: string}
+        first: {type: integer}
+        records: {type: integer}
+        sealed: {type: boolean}
+    BackupManifest:
+      type: object
+      additionalProperties: false
+      required: [format, started_at, finished_at, snapshot, first_record, last_record, segments, epoch, bytes]
+      properties:
+        format: {type: string}
+        started_at: {type: string, format: date-time}
+        finished_at: {type: string, format: date-time}
+        snapshot:
+          oneOf:
+            - $ref: "#/components/schemas/BackupSnapshot"
+            - type: "null"
+        first_record: {type: integer}
+        last_record: {type: integer}
+        segments:
+          type: array
+          items: {$ref: "#/components/schemas/BackupSegment"}
+        epoch: {type: integer}
+        bytes: {type: integer}
+    Backup:
+      type: object
+      additionalProperties: false
+      required: [name, path, duration_ms, manifest]
+      properties:
+        name: {type: string}
+        path: {type: string}
+        duration_ms: {type: integer}
+        manifest: {$ref: "#/components/schemas/BackupManifest"}
+    Stats:
+      type: object
+      additionalProperties: false
+      required: [head, accounts, transfers, open_pending, idempotency_keys, log_bytes, log_syncs, log_segments]
+      properties:
+        head: {type: integer}
+        accounts: {type: integer}
+        transfers: {type: integer}
+        open_pending: {type: integer}
+        idempotency_keys: {type: integer}
+        log_bytes: {type: integer}
+        log_syncs: {type: integer}
+        log_segments: {type: integer}
+    Invariants:
+      type: object
+      additionalProperties: false
+      required: [ok, violations, checked_through_seq, stats, duration_ms]
+      properties:
+        ok: {type: boolean}
+        violations:
+          type: array
+          items: {type: string}
+        checked_through_seq: {type: integer}
+        stats: {$ref: "#/components/schemas/Stats"}
+        duration_ms: {type: number}
+    KeyReload:
+      type: object
+      additionalProperties: false
+      required: [generation, keys, added, removed, changed, expired]
+      properties:
+        generation: {type: integer}
+        keys: {type: integer}
+        added:
+          type: [array, "null"]
+          items: {type: string}
+        removed:
+          type: [array, "null"]
+          items: {type: string}
+        changed:
+          type: [array, "null"]
+          items: {type: string}
+        expired:
+          type: [array, "null"]
+          items: {type: string}

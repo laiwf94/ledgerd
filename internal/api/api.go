@@ -157,7 +157,17 @@ type Server struct {
 
 	sampler trace.Sampler
 	spans   trace.Sink
+
+	// observe, when set, is told of every JSON body a route decodes and
+	// every JSON response it writes. Only tests set it: the OpenAPI test
+	// checks the fields of each value against api/openapi.yaml.
+	observe observer
 }
+
+// observer receives a value a route decoded from a request body (request
+// true, status 0) or wrote as a JSON response with its status. pattern is
+// the route's pattern, as in Server.routes.
+type observer func(pattern string, request bool, status int, v any)
 
 // CheckSecrets reports whether the API keys, scoped keys and admin token
 // are acceptable to New. Callers can run it before opening storage so a bad
@@ -336,6 +346,9 @@ type reqInfo struct {
 	id   string     // the request ID
 	p    *principal // the API key that made it, once authenticated
 	span trace.Span // the server's span, under the caller's traceparent
+	// obs and pattern are set only while a test observes the server.
+	obs     observer
+	pattern string
 }
 
 // TraceSpan makes a *reqInfo a trace.Carrier.
@@ -437,6 +450,9 @@ func (s *Server) route(pattern string, h handler, mode authMode, bodyLimit ...in
 		sw := &statusWriter{ResponseWriter: w, info: reqInfo{id: id,
 			span: trace.Start(r.Header.Get("Traceparent"), r.Header.Get("Tracestate"), start)}}
 		s.sampler.Root(&sw.info.span)
+		if s.observe != nil {
+			sw.info.obs, sw.info.pattern = s.observe, pattern
+		}
 		sw.idHdr[0] = id
 		hdr := sw.Header()
 		hdr[requestIDHeader] = sw.idHdr[:]
@@ -727,6 +743,9 @@ func writeError(w http.ResponseWriter, r *http.Request, status int, code, msg st
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	if sw, ok := w.(*statusWriter); ok && sw.info.obs != nil {
+		sw.info.obs(sw.info.pattern, false, status, v)
+	}
 	w.Header()["Content-Type"] = jsonValue
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
@@ -792,6 +811,9 @@ func (bb *bodyBuf) put() {
 // decode reads a strict JSON body: one object, no unknown fields, nothing
 // after it. With optional set, an empty body counts as {}.
 func decode(r *http.Request, v any, optional bool) error {
+	if i := infoOf(r); i != nil && i.obs != nil {
+		i.obs(i.pattern, true, 0, v)
+	}
 	bb := bodyBufs.Get().(*bodyBuf)
 	defer bb.put()
 	_, err := bb.buf.ReadFrom(r.Body)
