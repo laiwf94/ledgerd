@@ -264,6 +264,34 @@ func TestRunErrors(t *testing.T) {
 	stop()
 }
 
+// A backup directory that does not exist yet is made at start, and one
+// that cannot be made stops the server before it serves.
+func TestBackupDirCreatedAtStart(t *testing.T) {
+	backups := filepath.Join(t.TempDir(), "not", "yet")
+	addr, stop, _ := start(t, map[string]string{"LEDGERD_ADDR": "127.0.0.1:0", "LEDGERD_API_KEYS": key,
+		"LEDGERD_DATA_DIR": t.TempDir(), "LEDGERD_BACKUP_DIR": backups})
+	if code, body := call(t, "POST", "http://"+addr+"/v1/admin/backup", `{"name":"first"}`); code != 201 {
+		t.Fatalf("backup into a new directory: %d %s", code, body)
+	}
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(filepath.Join(backups, "first", "backup.json")); err != nil || fi.Size() == 0 {
+		t.Fatalf("backup.json: %v", err)
+	}
+	if fi, err := os.Stat(backups); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("backup directory: %v %v", fi.Mode(), err)
+	}
+
+	file := filepath.Join(t.TempDir(), "file")
+	os.WriteFile(file, nil, 0o600)
+	err := run(context.Background(), env(map[string]string{"LEDGERD_ADDR": "127.0.0.1:0", "LEDGERD_API_KEYS": key,
+		"LEDGERD_DATA_DIR": t.TempDir(), "LEDGERD_BACKUP_DIR": filepath.Join(file, "backups")}), io.Discard, nil)
+	if err == nil || !strings.Contains(err.Error(), "LEDGERD_BACKUP_DIR") {
+		t.Fatalf("a backup directory under a file: %v", err)
+	}
+}
+
 func TestBadSecretsFailBeforeStorageIsTouched(t *testing.T) {
 	cases := map[string]map[string]string{
 		"short key":   {"LEDGERD_API_KEYS": "short"},

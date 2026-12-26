@@ -52,7 +52,7 @@
 //	                         before it answers 503 lagging (default 2s, 0 to 1m; 0 answers at once)
 //	LEDGERD_BACKUP_DIR       absolute directory, outside the data dir, where POST /v1/admin/backup writes each
 //	                         backup in a directory of its own while the server keeps serving; needs
-//	                         LEDGERD_DATA_DIR. When unset the endpoint is refused
+//	                         LEDGERD_DATA_DIR, and is created at start if missing. When unset the endpoint is refused
 //	LEDGERD_BACKUP_URL       http or https base URL: each backup is staged under LEDGERD_BACKUP_DIR, then every
 //	                         file is uploaded with PUT to <url>/<name>/<path>, backup.json last, with SHA-256
 //	                         digests, retries and resumable chunked uploads, and the staged copy removed
@@ -513,8 +513,15 @@ func loopbackHost(h string) bool {
 
 // backupTarget is where POST /v1/admin/backup keeps backups: uploaded to
 // LEDGERD_BACKUP_URL when it is set, else under LEDGERD_BACKUP_DIR; nil
-// refuses backups.
+// refuses backups. LEDGERD_BACKUP_DIR is created if it does not exist, so
+// a directory that cannot be made stops the server at start rather than
+// failing the first backup.
 func backupTarget(cfg config, log *slog.Logger) (backup.Target, error) {
+	if cfg.backupDir != "" {
+		if err := os.MkdirAll(cfg.backupDir, 0o700); err != nil {
+			return nil, fmt.Errorf("LEDGERD_BACKUP_DIR: %w", err)
+		}
+	}
 	switch {
 	case cfg.backupURL != "":
 		t, err := backup.NewHTTPTarget(cfg.backupURL, cfg.backupDir)

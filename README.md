@@ -255,7 +255,8 @@ consistent copy. The file formats are documented in
 [docs/DESIGN.md](docs/DESIGN.md#on-disk-formats).
 
 To back up a running server, start it with `LEDGERD_BACKUP_DIR` (an
-absolute directory outside the data directory) and ask for a backup:
+absolute directory outside the data directory, created at start if it does
+not exist) and ask for a backup:
 
 ```console
 $ curl -s -X POST localhost:8080/v1/admin/backup -H "$ADMIN" -d '{"name":"nightly-1"}'

@@ -1054,7 +1054,9 @@ after some acknowledged batch, never a mix. The steps:
 The server writes backups only under `LEDGERD_BACKUP_DIR`, which must be
 absolute and outside the data directory (or uploads them from there to
 `LEDGERD_BACKUP_URL`, see [backup targets](#backup-targets)), and takes a
-name rather than a path, so the admin token cannot write elsewhere. A backup is made under
+name rather than a path, so the admin token cannot write elsewhere. The
+directory is created (mode 0700) at start when it is missing, so one that
+cannot be made stops the server instead of failing the first backup. A backup is made under
 `.<name>.partial` and renamed to `<name>` once its manifest is synced (and
 the directory fsynced), so a directory with a backup's name is always a
 finished one; a failed backup removes its partial copy, and one left by a
