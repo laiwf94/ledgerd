@@ -1239,6 +1239,36 @@ admin API, `ledgerd restore -to-seq` the `Ledger-Seq` of its fifteenth
 transfer gives a directory that verifies, and a server started on it
 answers with exactly fifteen transfers at that `Ledger-Seq`.
 
+The end-to-end test (`TestBackupUnderLoadRestoreCompare`) runs the real
+binary with 4 KiB segments and a snapshot every 500 records. Eight clients
+send transfers, holds, posts, voids and reversals, each with an
+`Idempotency-Key`. Two backups are taken over the admin API, about 1,000
+and 2,000 requests in, while those clients keep writing, and the clients
+then send about 1,000 more. A run on a 4-vCPU machine copied 7 and 14
+segments in 14 and 31 ms, and 62 and 133 requests were answered during
+the copies. `ledgerd restore` then runs against the directory of backups,
+for each backup's snapshot record, its last record, two records chosen
+between them and a time during the second backup. Each restore must come
+from the backup that reaches its point and verify as sound, and a server
+started on it must report that record. Log positions and journal seqs
+differ (opening an account is a record but not an entry), so the
+restored state is compared with the live one at the restored server's
+journal head, the `as_of_seq` its answers carry. At that head:
+
+- Every account's balances, version, status and limits must equal the
+  live server's `GET /v1/accounts/{id}?as_of_seq=` byte for byte.
+- The journal feed must equal the live feed up to that entry, byte for
+  byte.
+- Every balance must equal the clients' own record of answered requests
+  whose entry is at or before the head.
+- Every one of those requests must replay by its key as the same transfer.
+- No transfer created after the head may exist.
+- Every invariant must hold.
+
+The same comparison works by hand: read an account on the restored server,
+then read it on the live one with `?as_of_seq=` set to the `as_of_seq` the
+restored server answered with.
+
 ### Richer transfers across a kill
 
 `TestRicherTransfersSurviveKillNine` (`cmd/ledgerd/richer_e2e_test.go`)

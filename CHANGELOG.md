@@ -8,6 +8,133 @@ current formats.
 
 ## Unreleased
 
+### Backups, point-in-time restore and observability (#32)
+
+#### Added
+
+- Online backups: `POST /v1/admin/backup` (body `{"name": ...}`, optional)
+  copies the running ledger into `LEDGERD_BACKUP_DIR/<name>` without
+  pausing writes (`Ledger.Backup`). The log is pinned so no needed segment
+  is dropped. A leader takes a fresh snapshot between two batches. The
+  backup then copies the snapshot and the segments from the one holding its
+  record on, each up to its length when opened, with lengths and CRC-32C
+  checked. The result is a data directory that `Open` and `ledgerd verify`
+  accept as it is. Its `backup.json` (`ledgerd-backup 1`) lists every
+  file's length, CRC-32C and SHA-256. The copy is built under
+  `.<name>.partial` and renamed into place when complete. Followers and
+  ledgers with snapshots off can be backed up too. The answer is 201 with
+  `name`, `path`, `duration_ms` and the manifest. It is 409
+  `backups_disabled`, `already_exists` or `backup_in_progress` when it
+  cannot run, and 502 `backup_target_failed` when an upload fails. Metrics
+  `ledgerd_backups_total{result}` and `ledgerd_backup_bytes_total`.
+- Point-in-time restore: `ledgerd restore [-to-seq N | -to-time T] [-json]
+  <backup or directory of backups> <new dir>` (`ledger.Restore`). It
+  checks the manifest's layout and every file's length, CRC-32C and
+  SHA-256. From a directory of backups it uses the one that reaches the
+  point with the least log to replay. It copies the snapshot and the log
+  cut just after the chosen record, without re-encoding anything, and keeps
+  the new directory only when it verifies as sound and ends at that record.
+  `-to-seq` is the `Ledger-Seq` a write answered with. `-to-time` keeps
+  every record written at or before T, and reports `exact: false` when the
+  backup ends first. Exit codes: 0 restored, 1 damaged or unsound
+  (directory removed), 3 could not run. `wal.ScanRecords` gives each
+  record's end offset.
+- Backup targets (`internal/backup`): `backup.Target` with a directory
+  target, which renames the staged copy into place, and an HTTP PUT target
+  (`LEDGERD_BACKUP_URL`, `LEDGERD_BACKUP_TOKEN`, `LEDGERD_BACKUP_CHUNK`).
+  The HTTP target stages under `LEDGERD_BACKUP_DIR`, checks each staged
+  file against the manifest, and uploads every file to
+  `<url>/<name>/<path>`, `backup.json` last. Each request carries RFC 9530
+  `Repr-Digest` and `Content-Digest`. Network errors, 408, 425, 429 and 5xx
+  are retried with jittered doubling backoff that honours `Retry-After`.
+  Files over a chunk (8 MiB) go up in `Content-Range` chunks and resume
+  from what the receiver holds. The token is sent only over https or to
+  loopback.
+- Where a write spends its time: the histogram
+  `ledgerd_write_stage_seconds{stage=queue|apply|fsync|respond}`, recorded
+  by the writer (queue, apply, fsync, once per batch) and the caller
+  (respond). New `internal/trace` parses W3C `traceparent` and
+  `tracestate` and continues the caller's trace under a new server span.
+  Request logs carry `trace_id`, `span_id`, `parent_span_id` and, for a
+  write, `queue_ms`, `apply_ms`, `fsync_ms` and `respond_ms`. `/metrics`
+  serves OpenMetrics 1.0 when the scrape asks for it, with exemplars from
+  sampled traces on the stage and request histograms. The write path still
+  makes 6 allocations.
+- OTLP trace export (`internal/otlp`, on `net/http` and `encoding/json`
+  alone): each sampled request is a server span named for its route, with
+  method, route, status and request ID, and a write adds a child span per
+  stage. Spans go into a bounded queue, never blocking a request. They are
+  sent in batches of 512 or every second, retried with backoff and
+  `Retry-After`, and flushed at shutdown. `LEDGERD_OTLP_ENDPOINT` and
+  `LEDGERD_OTLP_HEADERS` configure the collector. `LEDGERD_TRACE_SAMPLE`
+  (default 0) samples the traces that start at ledgerd by trace ID, as
+  OpenTelemetry's ratio sampler does. Metrics
+  `ledgerd_otlp_spans_exported_total`, `ledgerd_otlp_exports_total`,
+  `ledgerd_otlp_spans_dropped_total{reason}`,
+  `ledgerd_otlp_export_failures_total` and
+  `ledgerd_otlp_export_duration_seconds`. Handing a span over costs 17 to
+  29 ns without allocating, and only sampled requests pay it.
+- A monitoring stack in `deploy/monitoring`:
+  - `ledgerd.rules.yml` has the recording rules the dashboard reads and 16
+    alerts labelled `page`, `warn` or `info`, with promtool unit tests.
+  - A Grafana dashboard covers requests, the write stages with exemplars
+    that open the trace in Jaeger, storage, backups, replication,
+    integrations, reconciliation and process cost.
+  - A Compose stack runs a leader, a follower, Prometheus, Grafana, Jaeger
+    and a load client.
+  - `cmd/ledgerd/monitoring_test.go` checks that every metric and label
+    value they name is exposed by a running leader and follower.
+  - `deploy/monitoring/check.sh` (CI job `monitoring-stack`) starts the
+    stack and checks it live.
+- `/metrics` exposes `process_start_time_seconds`,
+  `process_cpu_seconds_total`, `process_resident_memory_bytes` (Linux),
+  `go_goroutines`, `go_memstats_heap_inuse_bytes`, `go_memstats_sys_bytes`
+  and `go_gc_cycles_total`, read at scrape time without stopping the world.
+
+#### Changed
+
+- The replication alert rules moved from `examples/prometheus` to
+  `deploy/monitoring/prometheus`.
+- `LEDGERD_BACKUP_DIR` is created (mode 0700) at start when it does not
+  exist. A directory that cannot be made stops the server at start (#101).
+
+#### Fixed
+
+- A missing `LEDGERD_BACKUP_DIR` was found only at the first backup, which
+  answered a bare 500 (#101). Found by the end-to-end backup test.
+- `ledgerd_idempotent_replays_total` existed only after the first replay,
+  so a panel showing its rate had no data. It is now registered at start.
+- `LedgerdNoRecentBackup` fired at once on a node backed up before its
+  first scrape. It now waits until the counter has been watched for its
+  whole 26-hour window.
+- `TestBackupUnderLoad` let its writers keep committing while each backup
+  was checked, which ran the ledger package past the test timeout on a slow
+  machine. The writers now pause during those checks.
+
+#### Tests
+
+- `TestBackupUnderLoadRestoreCompare` takes two backups of the real binary
+  over the admin API while 8 clients send keyed transfers, holds, posts,
+  voids and reversals. It restores from the directory of backups to each
+  backup's snapshot record, last record, two records in between and a
+  time. At each restored journal head:
+  - every account and the journal feed must equal the live server's read
+    with `as_of_seq` there, byte for byte;
+  - every balance must equal the clients' answered requests up to that
+    head;
+  - each of those requests must replay by its key as the same transfer;
+  - nothing created later may exist;
+  - every invariant must hold.
+- Backups taken while 4 writers commit, with segment rolls and drops
+  during each copy, must match their manifests, verify, open at their last
+  record and hold a consistent prefix of each writer's transfers. A backup
+  of the whole log is restored to every record and to every command's
+  time, and each restore must equal the live ledger there.
+- A resumable PUT receiver that fails on purpose (503s, 429 with
+  `Retry-After`, cut connections, half-kept chunks, wrong digests). Every
+  upload must arrive byte for byte with `backup.json` last, resume from
+  what is held, and give up after the retry budget or at once on 403.
+
 ### Read replicas and fenced failover (#31)
 
 #### Added
