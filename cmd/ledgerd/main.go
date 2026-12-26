@@ -513,15 +513,8 @@ func loopbackHost(h string) bool {
 
 // backupTarget is where POST /v1/admin/backup keeps backups: uploaded to
 // LEDGERD_BACKUP_URL when it is set, else under LEDGERD_BACKUP_DIR; nil
-// refuses backups. LEDGERD_BACKUP_DIR is created if it does not exist, so
-// a directory that cannot be made stops the server at start rather than
-// failing the first backup.
+// refuses backups.
 func backupTarget(cfg config, log *slog.Logger) (backup.Target, error) {
-	if cfg.backupDir != "" {
-		if err := os.MkdirAll(cfg.backupDir, 0o700); err != nil {
-			return nil, fmt.Errorf("LEDGERD_BACKUP_DIR: %w", err)
-		}
-	}
 	switch {
 	case cfg.backupURL != "":
 		t, err := backup.NewHTTPTarget(cfg.backupURL, cfg.backupDir)
@@ -751,6 +744,14 @@ func serve(ctx context.Context, getenv func(string) string, logOut io.Writer, re
 	var loadKeys func() ([]api.KeySpec, error)
 	if cfg.keyFile != "" {
 		loadKeys = func() ([]api.KeySpec, error) { return api.LoadKeyFile(cfg.keyFile) }
+	}
+	// LEDGERD_BACKUP_DIR is created if it does not exist, so a directory
+	// that cannot be made stops the server here rather than failing the
+	// first backup.
+	if cfg.backupDir != "" {
+		if err := os.MkdirAll(cfg.backupDir, 0o700); err != nil {
+			return fmt.Errorf("LEDGERD_BACKUP_DIR: %w", err)
+		}
 	}
 	target, err := backupTarget(cfg, log)
 	if err != nil {
