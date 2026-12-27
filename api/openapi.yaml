@@ -222,6 +222,7 @@ paths:
       tags: [reconciliation]
       x-permission: reconcile
       parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
         - name: save
           in: query
           description: Keep the run (answered 201) so its matches can be confirmed.
@@ -685,6 +686,8 @@ paths:
         not given.
       tags: [webhooks]
       x-permission: admin
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:
@@ -727,6 +730,8 @@ paths:
       summary: Remove a webhook endpoint
       tags: [webhooks]
       x-permission: admin
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
       responses:
         "200":
           $ref: "#/components/responses/Deleted"
@@ -740,6 +745,8 @@ paths:
       description: Moves delivery back to after_seq, or retries dead letters.
       tags: [webhooks]
       x-permission: admin
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:
