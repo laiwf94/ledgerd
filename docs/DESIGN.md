@@ -3406,6 +3406,65 @@ out exactly once. Unit tests against scripted servers check each retry
 rule, the waits, deadlines, errors that are not JSON, and the stream's
 reconnects.
 
+## The command line
+
+`ledgerctl` (cmd/ledgerctl) is a thin layer over the Go client: each
+command is one or a few client calls, and the client's retry rules apply
+unchanged. A write that times out on the network is retried with its key.
+`-key` gives a key that outlives the process, so an operator can run a
+command again after a lost terminal and get the first run's result back.
+
+**Commands.** `status`; `accounts create|list|get|statement|freeze|
+unfreeze|close|limits|set-limit`; `transfers create|batch|list|get|post|
+void|increase|extend|reverse`; `recon run|list|get|confirm|reopen|aging`;
+`backup`; `replication segments|fence|promote`; `verify`; `export`;
+`keys reload`. Flags may come before, after or among the arguments, and
+`--` ends them. The global `-server`, `-token`, `-o` and `-timeout` go
+before the command or among its flags; `LEDGERD_URL` and `LEDGERD_TOKEN`
+set the first two.
+
+**Output.** `-o json` prints exactly what the API answered: the same
+objects, pages and field names. `-all` walks every page into one page
+with `has_more` false. Tables print the same values. Amounts stay in minor
+units, as the API has them, so no rounding or currency table sits between
+the operator and the ledger. A table that is one page of several says on
+stderr how to fetch the next, so stdout stays a clean table for tools
+like `awk`. A refusal is printed as `code (HTTP status): message`, or in
+JSON mode as `{"status": ..., "error": {...}}` on stderr.
+
+**Exit codes** separate what a script must tell apart:
+
+| Code | Meaning |
+|------|---------|
+| 0 | done |
+| 1 | the server refused (a 4xx or 5xx with an API error code), or a check failed: `verify` found a violation or a damaged or wrongly signed export, a batch was refused (the per-item results are still printed), `status` found the server not ready or fenced |
+| 2 | bad usage: unknown command, missing or conflicting flags, a request file that does not decode (unknown fields are refused, so a misspelt field never silently disappears) |
+| 3 | no answer from the API: the server could not be reached, or something other than ledgerd answered (a proxy's 502) |
+
+**Verification.** `verify` asks the server to recompute every balance
+from the journal (`GET /v1/admin/invariants`). `verify -export F` checks
+an export file offline with the same code as `ledgerd verify-export`,
+trusting the server's `GET /v1/export/key` or a key given with `-key`.
+`export -file F` downloads to a temporary file beside `F` and checks the
+whole file against the server's key. It renames the file to `F` only when
+it verifies, so a cut-short or altered download never takes the name.
+
+**Replication.** `replication promote` is sent to the follower and is
+never retried, like the client's `Promote`. `replication fence -epoch N`
+fences the old leader. `status` shows a fenced leader's role, head and
+fence instead of failing with an error, and exits 1 because the server is
+not ready.
+
+**Tests.** The tests run every command against the real API on a ledger
+on disk, in both output formats. A transfer made twice with one `-key`
+exists once. A refused batch prints each item's status and creates
+nothing. A statement read a page at a time ends at the account's balance.
+A reconciliation is saved, confirmed, reopened and aged. A backup lands
+in the target. An export verifies, and fails with one changed byte or
+another server's key. A follower is promoted and the old leader is fenced
+and reports it. A stub server checks a violation and a non-API answer.
+Each usage error is checked to exit 2.
+
 ## API keys and scopes
 
 A key (`internal/api/keys.go`) is an ID, a secret, a set of permissions

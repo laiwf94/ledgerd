@@ -436,6 +436,39 @@ code, request ID and details such as a batch's item and results. Contract
 tests run it against a real server with the first answer to every request
 lost on the way back ([docs/DESIGN.md](docs/DESIGN.md#the-go-client)).
 
+### ledgerctl
+
+[cmd/ledgerctl](cmd/ledgerctl) is the command line for operators, built on
+the Go client. It covers accounts, transfers, statements, reconciliation,
+backups, replication (segments, fencing, promotion) and verification. It
+prints tables, or the API's JSON with `-o json`:
+
+```sh
+go install github.com/laiwf94/ledgerd/cmd/ledgerctl@latest
+export LEDGERD_URL=http://localhost:8080 LEDGERD_TOKEN=$KEY
+
+ledgerctl accounts create cash -currency USD -normal debit
+ledgerctl accounts create alice -currency USD -normal credit -meta tier=gold
+ledgerctl transfers create -from cash -to alice -amount 5000 -currency USD -key topup-42
+ledgerctl transfers create -from alice -to cash -amount 900 -currency USD -pending -hold-timeout 10m
+ledgerctl transfers post tr_... -amount 700
+ledgerctl accounts statement alice -all
+ledgerctl recon run alice -file bank.csv -save -id march
+ledgerctl recon confirm march -all -note "checked"
+ledgerctl backup -name nightly
+ledgerctl export -file journal.ndjson     # written only if it verifies against the server's key
+ledgerctl verify                          # every invariant, recomputed on the server
+ledgerctl -server http://follower:8080 replication promote
+ledgerctl -server http://old-leader:8080 replication fence -epoch 1
+```
+
+Writes take `-key` to choose the `Idempotency-Key`, so running a command
+again after the process itself was lost moves money once. Amounts are
+integers in the minor unit. Exit status: 0 done, 1 refused by the server
+or a check failed (`verify`, a refused batch, a fenced `status`), 2 bad
+usage, 3 no answer from the API. `ledgerctl help` lists every command
+([docs/DESIGN.md](docs/DESIGN.md#the-command-line)).
+
 ### API keys and scopes
 
 Keys in `LEDGERD_API_KEYS` can do everything. For anything narrower, put
