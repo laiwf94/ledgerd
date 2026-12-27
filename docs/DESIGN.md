@@ -3334,6 +3334,78 @@ readers take differently (`yes`, dates, octal), so every reader sees the
 same document. Its result equals PyYAML's on the spec, and the spec passes
 `openapi-spec-validator`.
 
+## The Go client
+
+`client/go` (package `ledgerd`) wraps every operation of the spec in a
+typed method. It imports only the standard library and nothing of the
+server, so its types are its own: they mirror the schemas, with pointers
+where null or absence means something (`Limits.Overdraft`, a
+precondition's `Version`, a webhook's `AfterSeq`).
+
+**Which calls are retried.** The question is whether a second attempt can
+change the outcome.
+
+- Writes that take an `Idempotency-Key` get one generated (32 random hex
+  digits) unless the caller gives one, and every attempt sends the same
+  key with the same bytes. The server stores the result with the key in
+  the same log record as the effect, so a retry after a lost answer, a
+  timeout (504 `deadline_exceeded`), 500, 502, 503 or a cut connection
+  gets the first run's result, marked `Idempotent-Replayed`, and nothing
+  runs twice. 409 `idempotency_in_progress` (the first request with the
+  key is still running) is retried too. A stored error is final: an
+  overdraft stays an overdraft.
+- Reads are retried on the same answers.
+- Writes without a key (webhook, replication and admin endpoints, and
+  keyed writes when automatic keys are turned off) are retried only when
+  the server cannot have run them: the connection was refused, the answer
+  was 429 `rate_limited` (refused before the body is read), or a 429 or
+  503 carried `Retry-After`. Fencing is retried like a keyed write, since
+  fencing at the same epoch again changes nothing; a promotion never is,
+  as a second one would move the epoch again.
+- 503 `lagging` (a read with `min_seq` ahead of the server) is retried; 421
+  `read_only` and `fenced` are not, as the request belongs on another
+  server.
+
+The keyed operations are exactly those whose spec declares the
+`Idempotency-Key` parameter, which the contract test checks.
+
+**How long it waits.** Retry *n* waits between half and all of
+`BaseDelay · 2^(n-1)`, capped at `MaxDelay` (50 ms and 2 s by default,
+five attempts), and never less than the server's `Retry-After`. If the
+context's deadline would pass before the next attempt, the call returns
+the last error at once rather than sleeping into the deadline. A call
+whose context has no deadline gets one of 30 s, retries included.
+Streams (the entry stream, exports, segments and snapshots) get none.
+
+**Read-your-writes.** The client keeps the highest `Ledger-Seq` it has
+seen. With `WithReadYourWrites` every read sends it as `min_seq` unless
+the call gives its own, so a client reading from followers sees its own
+writes and never goes back in time.
+
+**The live stream.** `StreamEntries` reads the Server-Sent Events and
+remembers the ID of the last event, entry or heartbeat. When the
+connection ends it reconnects with `Last-Event-ID`, backing off while
+connections keep ending before an event arrives, so every entry reaches
+the callback once and in order. An event it cannot read ends the stream
+with an error rather than looping on it.
+
+**Contract tests.** The tests start the real API on a ledger on disk and
+call all 49 operations through the client, which decodes strictly in the
+tests so a field the server sends and a client type lacks fails. A proxy
+in front of the server lets the first request of every write key and read
+URL run and then cuts the connection without an answer. Each keyed write
+must then come back as a replay of its first run, which shows on every
+route that the client keeps its key and the server honours it (the
+unsaved reconciliation, a pure read whose key the server does not keep,
+is the one exception). The test fails if an operation of the spec was not
+called, or if the client and the spec disagree on which operations take
+a key. Writing it found four routes whose spec lacked the header. Another
+test runs eight clients making 320 transfers while every third write's
+answer is lost: every balance, version and the transfer count must come
+out exactly once. Unit tests against scripted servers check each retry
+rule, the waits, deadlines, errors that are not JSON, and the stream's
+reconnects.
+
 ## API keys and scopes
 
 A key (`internal/api/keys.go`) is an ID, a secret, a set of permissions

@@ -410,6 +410,32 @@ JSON bodies and an optional `Idempotency-Key` header.
 query parameter and error code in OpenAPI 3.1. A test holds it to the
 server, so it cannot fall behind ([docs/DESIGN.md](docs/DESIGN.md#the-openapi-contract)).
 
+### Go client
+
+[client/go](client/go) is a typed client for every endpoint, with no
+dependencies beyond the standard library:
+
+```go
+import ledgerd "github.com/laiwf94/ledgerd/client/go"
+
+c, _ := ledgerd.New("http://localhost:8080", ledgerd.WithToken(key), ledgerd.WithReadYourWrites())
+t, err := c.CreateTransfer(ctx, ledgerd.Move("USD", "cash", "alice", 5000))
+if ledgerd.IsCode(err, ledgerd.CodeLimitExceeded) { /* refused, and stays refused on retry */ }
+for a, err := range c.AllAccounts(ctx, ledgerd.ListAccountsParams{Prefix: "wallet:"}) { ... }
+```
+
+Every keyed write gets a generated `Idempotency-Key` (or the caller's,
+with `WithIdempotencyKey`) that every attempt reuses, so a lost answer, a
+timeout or a 5xx is retried without making a transfer twice. Reads are
+retried the same way; the webhook, replication and admin writes only when
+they cannot have run. Retries back off exponentially with jitter, wait at
+least as long as `Retry-After` and stop at the context's deadline (30 s
+for a call without one). `StreamEntries` follows the live journal and
+reconnects with `Last-Event-ID`. Errors are `*ledgerd.Error` with the
+code, request ID and details such as a batch's item and results. Contract
+tests run it against a real server with the first answer to every request
+lost on the way back ([docs/DESIGN.md](docs/DESIGN.md#the-go-client)).
+
 ### API keys and scopes
 
 Keys in `LEDGERD_API_KEYS` can do everything. For anything narrower, put
@@ -837,6 +863,7 @@ out as follows:
 ```text
 cmd/ledgerd        server entry point and configuration
 bench              head-to-head benchmark script, pinned TigerBeetle and Formance images, results and raw reports
+client/go          typed Go client: every endpoint, idempotency keys, retries with backoff, the live stream
 cmd/ledgerbench    HTTP load generator: open-loop arrivals, latency histograms, workloads, ledgerd, Formance and TigerBeetle targets, Docker runs
 internal/money     currency table, checked arithmetic, exact decimal parsing
 internal/wal       checksummed, hash-chained append-only log in sealed segments: batched append, replay, segment drop, shipping and mirroring
