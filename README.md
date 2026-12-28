@@ -678,6 +678,19 @@ $ go run ./examples/webhook -addr 127.0.0.1:9090 -secret "$SECRET" -out entries.
 {"time":"...","level":"INFO","msg":"delivery","delivery":"payouts.13.37","endpoint":"payouts","replay":false,"entries":25,"applied":25,"duplicates":0}
 ```
 
+[`examples/wallet`](examples/wallet/main.go) puts the pieces together in
+one program on the Go client: a marketplace's wallets topped up in an
+atomic batch, orders held, captured in full, in part or voided, merchants
+paid out in a batch of pending transfers the bank settles or rejects, a
+webhook receiver whose own view of every account must equal the ledger's
+balances to the cent, and the bank's statement reconciled until it has no
+breaks. Its tests run it against the real API with the dispatcher
+delivering, including with every other webhook answer lost:
+
+```console
+$ go run ./examples/wallet -server http://localhost:8080 -token "$KEY"
+```
+
 To hear when a balance crosses a line, put a monitor on it. Every journal
 entry that makes the condition true raises a `triggered` alert and every
 entry that makes it false again a `cleared` one, in a feed of their own
@@ -927,6 +940,7 @@ internal/trace     W3C traceparent, server spans, sampling and the writer's stag
 internal/otlp      OTLP/HTTP JSON trace exporter: bounded queue, batches, retries
 examples/demo.sh   walkthrough against a running server
 examples/webhook   webhook receiver: verifies signatures, applies each entry once across crashes
+examples/wallet    wallet and payout application: holds, captures, batches, webhooks and reconciliation
 examples/replication a leader and two followers in Docker Compose, and a failover drill against them
 deploy/monitoring  Prometheus rules and alerts, a Grafana dashboard and a Compose stack with Jaeger
 ```
