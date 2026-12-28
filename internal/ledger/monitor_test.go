@@ -474,7 +474,7 @@ func TestAlertsMatchTheJournal(t *testing.T) {
 	for seed := int64(1); seed <= 4; seed++ {
 		dir := t.TempDir()
 		clock := newClock()
-		l := openAt(t, dir, clock, func(o *Options) { o.SnapshotEvery = 50 })
+		l := openAt(t, dir, clock, func(o *Options) { o.SnapshotEvery, o.NewID = 50, seqIDs() })
 		randomWorkload(t, l, clock, rand.New(rand.NewSource(seed)), 600)
 		waitSnapshots(l)
 		ms := l.Monitors("")
