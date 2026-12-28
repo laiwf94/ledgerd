@@ -745,6 +745,7 @@ also gives `seq`, `min_seq` and `lag_records`.
 | Snapshots | A snapshot plus the log after it must rebuild exactly the state (accounts, history rows, transfers, journal, expiries, idempotency results) that replaying the whole log does, across random workloads, crashes mid-snapshot, concurrent load and dropped log segments. A snapshot cut at every byte or with a flipped bit in any byte is refused, and recovery falls back to an older snapshot or the log. |
 | Segments | Every byte of a sealed segment is cut and bit-flipped and must be refused; a missing, unlisted or out-of-order segment and a damaged manifest stop startup; a crash at each step of sealing, dropping and adopting an old single-file log reopens to exactly the acknowledged records. The reference-model test runs with segments of 256 bytes to 4 KiB, so it rolls and drops segments and crashes across them. |
 | Kill and restore | The real binary is loaded by 8 concurrent clients and killed with `SIGKILL` three times, each time once it has written a snapshot and dropped segments. Its directory is copied, `ledgerd verify` must pass on the copy, and the next server runs on the copy: every acknowledged request resent with its key must replay its original answer, every balance must equal the acknowledged history, and after a clean stop the copy verifies as sound and restarts to the same balances. |
+| History checker | `cmd/histcheck` is a black-box checker: it runs the real binary, drives it over HTTP with concurrent clients making moves, holds, posts, voids and reversals, each with its own `Idempotency-Key` and resent with it after a lost answer, and kills the server with `SIGKILL` at random moments. After a final kill and restart, every acknowledged transfer must exist exactly once under the ID it was acknowledged with, in the state its history allows; an unanswered one at most once; a refused one not at all; no transfer may exist that no client asked for; every balance must equal the sum of its transfers; the server's invariant check must pass; and after a clean stop `ledgerd verify` must find the directory sound. The tests run it against the real binary under kills every 200 to 600 ms, and against a server with no data directory, which it must fail for lost writes. |
 | Richer transfers end to end | Against the real binary: a marketplace payout split in one batch with a balancing sweep of the remainder, and an over-promised payout refused at its third transfer with nothing applied; a hotel hold that grows, is refused an upgrade past the card, is extended and is posted for less at checkout; a USD to EUR conversion with a fee, and the same conversion off the rate refused. The same three run under load from 6 clients (two converting only) while the server is killed with `SIGKILL` twice, with batches and conversions in flight. On each restored copy `ledgerd verify` must pass, every acknowledged request must replay its answer byte for byte, every balance must equal the acknowledged requests, debits must equal credits in each currency, and every conversion through the exchange accounts must be whole: one entry, both currencies, the rate. |
 | Online backups | Backups are taken while four writers commit, with snapshots, segment rolls and drops happening during each copy. Every backup must match its manifest file by file (length, CRC-32C, SHA-256), verify as sound, open at exactly its manifest's last record with every invariant holding, and hold each writer's transfers up to a point: no fewer than the previous backup, no more than had been acknowledged when it finished. Followers, ledgers without snapshots, existing targets, in-memory ledgers and cancelled backups are covered too. |
 | Backup targets | A resumable PUT receiver in the tests fails on purpose (503s, 429 with `Retry-After`, connections cut halfway through a body, chunks half kept). Every upload must arrive byte for byte with `backup.json` last, resume a half-sent file from what the receiver holds, send nothing again for files it holds, replace a different file under the name, wait with capped doubling backoff and read at most a chunk more per failure; it gives up after the retry budget, at once on 403 or a wrong digest, and before sending when a staged file does not match its manifest. A real backup uploaded through a failing receiver verifies and opens at its last record. |
@@ -781,6 +782,21 @@ $ go test -run=^$ -bench=. ./internal/ledger/
 $ go test -run=^$ -bench=Recovery -benchtime=3x ./internal/ledger/   # restart time at 1 million entries
 $ go test -run=^$ -bench=Batch -benchtime=3s ./internal/ledger/ ./internal/api/   # batches of 1, 100 and 8,190
 ```
+
+To check a built server from the outside, with random kills:
+
+```console
+$ go build -o ledgerd ./cmd/ledgerd
+$ go run ./cmd/histcheck -ledgerd ./ledgerd -duration 3m -rate 0 -seed 20261228
+PASS: 631849 operations by seed 20261228 over 3m29.881s, 53 kills (longest recovery 3291 ms)
+  outcomes: 631247 acked, 602 unknown (80 of them applied), 0 refused; 795 retried, 57 answered by replay
+  kinds: 316975 move, 126181 hold, 62693 post, 62434 void, 63566 reverse
+  server: 506330 transfers on 10 accounts; ledgerd verify after a clean stop: true
+```
+
+It exits 0 when the history checks out and 1 when it does not, keeping the
+data directory and listing every violation; see
+[docs/DESIGN.md](docs/DESIGN.md#the-history-checker).
 
 ## Numbers
 
@@ -896,6 +912,7 @@ out as follows:
 ```text
 cmd/ledgerd        server entry point and configuration
 bench              head-to-head benchmark script, pinned TigerBeetle and Formance images, results and raw reports
+cmd/histcheck      black-box history checker: concurrent clients over HTTP, SIGKILL and restart at random, every acknowledged transfer exactly once
 client/go          typed Go client: every endpoint, idempotency keys, retries with backoff, the live stream
 cmd/ledgerbench    HTTP load generator: open-loop arrivals, latency histograms, workloads, ledgerd, Formance and TigerBeetle targets, Docker runs
 internal/money     currency table, checked arithmetic, exact decimal parsing

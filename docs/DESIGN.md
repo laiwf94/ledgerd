@@ -3465,6 +3465,99 @@ another server's key. A follower is promoted and the old leader is fenced
 and reports it. A stub server checks a violation and a non-API answer.
 Each usage error is checked to exit 2.
 
+## The history checker
+
+`histcheck` (cmd/histcheck) checks the server from the outside, as a
+client would see it. It runs a real `ledgerd` binary as a child process
+on a fixed loopback port and data directory and drives it over HTTP
+through the Go client. While the load runs it kills the server with
+`SIGKILL` at random intervals (`-kill-min` to `-kill-max`) and starts it
+again in the same place. The only thing it knows about the server is
+what the API answered.
+
+**The workload.** Each client issues one operation at a time: a move, a
+hold, a post or void of one of its own acknowledged holds, or a reversal
+of one of its acknowledged moves. Every operation has its own
+Idempotency-Key, and every transfer it creates carries the operation's ID
+in its metadata (`hc_op`). When an attempt gets no answer (a reset
+connection, a refused connection, a timeout, a 5xx), the client sends it
+again with the same key, so a retry that crosses a crash must be answered
+with the stored result. With probability `-abandon` it gives up instead,
+which leaves writes the server may or may not have made. An answer with a
+final 4xx is a refusal. After `-duration` no new operations start, and
+operations still without an answer are retried for up to `-drain`.
+
+Each operation ends in one of three outcomes:
+
+| Outcome | Meaning | What the ledger must hold |
+|---|---|---|
+| acked | the server answered with success | the transfer exactly once, under the ID in the answer |
+| unknown | no answer, and the client gave up | the transfer at most once |
+| refused | a final error | nothing; the workload only sends valid requests, so a refusal fails the run |
+
+**The check.** After the load, the server is killed once more and
+restarted, so the state checked is a recovered one. histcheck reads the
+invariant check (`GET /v1/admin/invariants`), every account and every
+transfer, streaming the transfers page by page into the checker so a long
+run does not hold them all in memory. Then:
+
+- every operation that creates a transfer (move, hold, reverse) is found
+  by its `hc_op` as many times as its outcome allows. A second copy of
+  any operation is a doubled write, and a missing acknowledged one is a
+  lost write;
+- each transfer has the two postings, amount and currency of its
+  operation, in any order (a reversal keeps the order of the postings it
+  sends back). A reversal reverses its move's transfer, and the move's
+  postings record the reversed amount only if the reversal exists;
+- each transfer is in the state its history allows. A move or reversal is
+  posted. A hold is pending unless a post or void was acknowledged, which
+  makes it posted (in full) or voided. An unknown post or void allows
+  either. Nothing else may change it;
+- every transfer belongs to an operation that creates one. A transfer
+  with no `hc_op`, an unknown ID or the ID of a post or void is a phantom;
+- every account's four totals equal the sum of the listed transfers
+  (pending amounts of pending transfers, posted amounts of posted ones),
+  every account the run made is listed, and no transfer posts to an
+  account the server does not list;
+- the server's invariant check passes and counts as many transfers as it
+  lists.
+
+Last, the server is stopped with `SIGTERM` and must exit cleanly, and
+`ledgerd verify` must find its directory sound.
+
+**Output.** A summary (or `-json`) with the seed, kills, longest
+recovery, outcomes, retries, answers served by replay, unknown operations
+that were applied, and every violation. `-history` writes each operation
+and its outcome as JSON lines. The data directory is kept when a run
+fails. Exit codes: 0 the history checks out, 1 a check failed, 2 bad
+usage, 3 the run could not finish (ledgerd would not start or exited by
+itself). `-seed` makes the workload and the kill times repeatable. The
+moments the kills land relative to requests depend on scheduling, so a
+seed narrows a failure down rather than replaying it exactly.
+
+**Tests.** The checker's unit tests start from a hand-built history with
+every kind and outcome a correct server allows. They break it in 23 ways a
+faulty server could: a lost, doubled or phantom transfer, a refused write
+that was applied, another transfer ID, a wrong amount, direction or
+currency, a lost post or void, a hold posted unasked, half a post, an
+unrecorded reversal, a reversal of the wrong transfer, a balance off by
+one, a missing account, and invariant failures. Each must be named. The
+end-to-end test builds `ledgerd` from the tree and runs histcheck for 6
+seconds at full speed with 6 clients, killing the server every 200 to
+600 ms, with small segments and frequent snapshots. It must pass, and the
+history file must hold every operation. A server run with no data
+directory loses everything at the first kill, and histcheck must fail it
+for lost writes, missing accounts, refusals and an unsound directory. A
+3-minute local run at full speed (8 clients, seed 20261228) made 631,849
+operations through 53 kills and passed: 602 operations went unanswered
+and were given up, 80 of which the server had applied (once each), 795
+needed more than one attempt, and 57 acknowledged answers were replays of
+a result stored before a kill. Recovery took at most 3.3 s, with half a
+million transfers in the ledger. Memory grows with the history (about 350
+MB of histcheck's own at that size), so long runs should set `-rate`; the
+default of 200 operations a second keeps a 30-minute run near 360,000
+operations.
+
 ## API keys and scopes
 
 A key (`internal/api/keys.go`) is an ID, a secret, a set of permissions
