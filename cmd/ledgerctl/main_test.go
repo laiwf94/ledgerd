@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -609,4 +610,117 @@ func TestUsage(t *testing.T) {
 	}
 	r = fails(t, s.url, exitRefused, "", "accounts", "list", "-token", "wrong")
 	has(t, r.stderr, `unauthenticated`)
+}
+
+// proxy forwards to target and lets edit change the answer to /v1/export:
+// it gets the real body and the response's headers, and returns the body
+// to send and, when cut is set, how many bytes of it to actually write
+// before the connection is dropped.
+func proxy(t *testing.T, target string, edit func(body []byte) (out []byte, cut int)) string {
+	t.Helper()
+	p := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		req, err := http.NewRequestWithContext(r.Context(), r.Method, target+r.URL.RequestURI(), nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		req.Header = r.Header.Clone()
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer res.Body.Close()
+		body, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		for k, v := range res.Header {
+			w.Header()[k] = v
+		}
+		if r.URL.Path != "/v1/export" {
+			w.WriteHeader(res.StatusCode)
+			w.Write(body)
+			return
+		}
+		out, cut := edit(body)
+		if cut > 0 {
+			w.Header().Set("Content-Length", strconv.Itoa(len(out)))
+			w.WriteHeader(res.StatusCode)
+			w.Write(out[:cut])
+			return
+		}
+		w.Header().Del("Content-Length")
+		w.WriteHeader(res.StatusCode)
+		w.Write(out)
+	}))
+	t.Cleanup(p.Close)
+	return p.URL
+}
+
+// A download that is damaged, cut short or has nowhere to go is never
+// given the file's name, and a file already there is left as it was.
+func TestExportKeepsBadDownloadsOut(t *testing.T) {
+	s := newServer(t, false)
+	ok(t, s.url, "accounts", "create", "cash", "-currency", "USD", "-normal", "debit")
+	ok(t, s.url, "accounts", "create", "alice", "-currency", "USD", "-normal", "credit")
+	for range 5 {
+		ok(t, s.url, "transfers", "create", "-from", "cash", "-to", "alice", "-amount", "100", "-currency", "USD")
+	}
+	names := func(dir string) []string {
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var n []string
+		for _, e := range ents {
+			n = append(n, e.Name())
+		}
+		return n
+	}
+
+	damaged := proxy(t, s.url, func(b []byte) ([]byte, int) {
+		out := bytes.Replace(b, []byte("100"), []byte("900"), 1)
+		if bytes.Equal(out, b) {
+			t.Error("the export has no 100 to change")
+		}
+		return out, 0
+	})
+	dir := t.TempDir()
+	file := filepath.Join(dir, "journal.ndjson")
+	r := fails(t, damaged, exitRefused, "", "export", "-file", file)
+	has(t, r.stdout, `export:\s+damaged`, `problem:`)
+	has(t, r.stderr, `the export did not verify; `+regexp.QuoteMeta(file)+` was not written`)
+	if n := names(dir); len(n) != 0 {
+		t.Fatalf("a damaged download left %v", n)
+	}
+
+	// The file from an earlier run survives a later download that fails.
+	if err := os.WriteFile(file, []byte("earlier export\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fails(t, damaged, exitRefused, "", "export", "-file", file)
+	if b, err := os.ReadFile(file); err != nil || string(b) != "earlier export\n" {
+		t.Fatalf("the earlier export is now %q, %v", b, err)
+	}
+	if n := names(dir); len(n) != 1 {
+		t.Fatalf("directory holds %v", n)
+	}
+
+	cut := proxy(t, s.url, func(b []byte) ([]byte, int) { return b, len(b) / 2 })
+	r = fails(t, cut, exitTransport, "", "export", "-file", filepath.Join(dir, "cut.ndjson"))
+	has(t, r.stderr, `downloading the export:`)
+	if n := names(dir); len(n) != 1 {
+		t.Fatalf("a cut-short download left %v", n)
+	}
+
+	r = fails(t, s.url, exitTransport, "", "export", "-file", filepath.Join(dir, "missing", "journal.ndjson"))
+	has(t, r.stderr, `ledgerctl: .*missing`)
+
+	// With the same bytes unharmed the file is written and replaces the old one.
+	ok(t, s.url, "export", "-file", file)
+	if b, err := os.ReadFile(file); err != nil || !bytes.Contains(b, []byte("100")) || bytes.Contains(b, []byte("earlier")) {
+		t.Fatalf("the verified export was not written: %v", err)
+	}
 }
