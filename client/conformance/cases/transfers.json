@@ -1,0 +1,1401 @@
+{
+  "name": "transfers",
+  "description": "Transfers: idempotent retries, refusals, preconditions, balancing, reversals, listings and the journal.",
+  "steps": [
+    {
+      "name": "open cash",
+      "operation": "createAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts",
+        "headers": {
+          "Idempotency-Key": "open-cash"
+        },
+        "body": {
+          "currency": "USD",
+          "id": "cash",
+          "normal_balance": "debit"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "2"
+        },
+        "body": {
+          "as_of_seq": 0,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "cash",
+          "limits": {
+            "credit": null,
+            "overdraft": null
+          },
+          "non_negative": false,
+          "non_positive": false,
+          "normal_balance": "debit",
+          "status": "open",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "open alice",
+      "operation": "createAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts",
+        "headers": {
+          "Idempotency-Key": "open-alice"
+        },
+        "body": {
+          "currency": "USD",
+          "id": "alice",
+          "non_negative": true,
+          "normal_balance": "credit"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "3"
+        },
+        "body": {
+          "as_of_seq": 0,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "alice",
+          "limits": {
+            "credit": null,
+            "overdraft": 0
+          },
+          "non_negative": true,
+          "non_positive": false,
+          "normal_balance": "credit",
+          "status": "open",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "open shop",
+      "operation": "createAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts",
+        "headers": {
+          "Idempotency-Key": "open-shop"
+        },
+        "body": {
+          "currency": "USD",
+          "id": "shop",
+          "normal_balance": "credit"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "4"
+        },
+        "body": {
+          "as_of_seq": 0,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "shop",
+          "limits": {
+            "credit": null,
+            "overdraft": null
+          },
+          "non_negative": false,
+          "non_positive": false,
+          "normal_balance": "credit",
+          "status": "open",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "open eur:alice",
+      "operation": "createAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts",
+        "headers": {
+          "Idempotency-Key": "open-eur-alice"
+        },
+        "body": {
+          "currency": "EUR",
+          "id": "eur:alice",
+          "normal_balance": "credit"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "5"
+        },
+        "body": {
+          "as_of_seq": 0,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "EUR",
+          "exponent": 2,
+          "id": "eur:alice",
+          "limits": {
+            "credit": null,
+            "overdraft": null
+          },
+          "non_negative": false,
+          "non_positive": false,
+          "normal_balance": "credit",
+          "status": "open",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "a top-up",
+      "operation": "createTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers",
+        "headers": {
+          "Idempotency-Key": "top-up-1"
+        },
+        "body": {
+          "currency": "USD",
+          "metadata": {
+            "channel": "card"
+          },
+          "postings": [
+            {
+              "account": "cash",
+              "amount": 10000,
+              "direction": "debit"
+            },
+            {
+              "account": "alice",
+              "amount": 10000,
+              "direction": "credit"
+            }
+          ],
+          "reference": "top-up-1"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "6"
+        },
+        "body": {
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "entries": [
+            {
+              "kind": "posted",
+              "seq": 1
+            }
+          ],
+          "id": "tr_8345aa3d95fe802f01f6e8f6",
+          "metadata": {
+            "channel": "card"
+          },
+          "postings": [
+            {
+              "account": "cash",
+              "amount": 10000,
+              "direction": "debit",
+              "posted": 10000,
+              "reversed": 0
+            },
+            {
+              "account": "alice",
+              "amount": 10000,
+              "direction": "credit",
+              "posted": 10000,
+              "reversed": 0
+            }
+          ],
+          "reference": "top-up-1",
+          "state": "posted"
+        }
+      },
+      "capture": {
+        "top": "/id"
+      },
+      "vary": [
+        "/created_at",
+        "/id"
+      ]
+    },
+    {
+      "name": "a retry with the same key replays the first answer",
+      "operation": "createTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers",
+        "headers": {
+          "Idempotency-Key": "top-up-1"
+        },
+        "body": {
+          "currency": "USD",
+          "metadata": {
+            "channel": "card"
+          },
+          "postings": [
+            {
+              "account": "cash",
+              "amount": 10000,
+              "direction": "debit"
+            },
+            {
+              "account": "alice",
+              "amount": 10000,
+              "direction": "credit"
+            }
+          ],
+          "reference": "top-up-1"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Idempotent-Replayed": "true",
+          "Ledger-Seq": "6"
+        },
+        "body": {
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "entries": [
+            {
+              "kind": "posted",
+              "seq": 1
+            }
+          ],
+          "id": "{{top}}",
+          "metadata": {
+            "channel": "card"
+          },
+          "postings": [
+            {
+              "account": "cash",
+              "amount": 10000,
+              "direction": "debit",
+              "posted": 10000,
+              "reversed": 0
+            },
+            {
+              "account": "alice",
+              "amount": 10000,
+              "direction": "credit",
+              "posted": 10000,
+              "reversed": 0
+            }
+          ],
+          "reference": "top-up-1",
+          "state": "posted"
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "the same key with a different request",
+      "operation": "createTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers",
+        "headers": {
+          "Idempotency-Key": "top-up-1"
+        },
+        "body": {
+          "currency": "USD",
+          "metadata": {
+            "channel": "card"
+          },
+          "postings": [
+            {
+              "account": "cash",
+              "amount": 20000,
+              "direction": "debit"
+            },
+            {
+              "account": "alice",
+              "amount": 20000,
+              "direction": "credit"
+            }
+          ],
+          "reference": "top-up-1"
+        }
+      },
+      "response": {
+        "status": 422,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "6"
+        },
+        "body": {
+          "error": {
+            "code": "idempotency_key_reused",
+            "message": "this idempotency key was already used for a different request",
+            "request_id": "06ca064023d7b7ab24d3159e"
+          }
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    },
+    {
+      "name": "more than the wallet holds",
+      "operation": "createTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers",
+        "headers": {
+          "Idempotency-Key": "buy-too-much"
+        },
+        "body": {
+          "currency": "USD",
+          "postings": [
+            {
+              "account": "alice",
+              "amount": 50000,
+              "direction": "debit"
+            },
+            {
+              "account": "shop",
+              "amount": 50000,
+              "direction": "credit"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 422,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "7"
+        },
+        "body": {
+          "error": {
+            "code": "limit_exceeded",
+            "message": "account alice may not go negative: available balance would be -40000",
+            "request_id": "377fd6359ce7c10e959bd132"
+          }
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    },
+    {
+      "name": "postings in another currency",
+      "operation": "createTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers",
+        "headers": {
+          "Idempotency-Key": "cross-currency"
+        },
+        "body": {
+          "currency": "USD",
+          "postings": [
+            {
+              "account": "alice",
+              "amount": 100,
+              "direction": "debit"
+            },
+            {
+              "account": "eur:alice",
+              "amount": 100,
+              "direction": "credit"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 422,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "8"
+        },
+        "body": {
+          "error": {
+            "code": "currency_mismatch",
+            "message": "account eur:alice holds EUR, not USD",
+            "request_id": "589e89e31e2888886e96d212"
+          }
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    },
+    {
+      "name": "debits must equal credits",
+      "operation": "createTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers",
+        "headers": {
+          "Idempotency-Key": "unbalanced"
+        },
+        "body": {
+          "currency": "USD",
+          "postings": [
+            {
+              "account": "alice",
+              "amount": 100,
+              "direction": "debit"
+            },
+            {
+              "account": "shop",
+              "amount": 99,
+              "direction": "credit"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 400,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "8"
+        },
+        "body": {
+          "error": {
+            "code": "invalid_argument",
+            "message": "debits (100) must equal credits (99)",
+            "request_id": "dfab051239707712ea961851"
+          }
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    },
+    {
+      "name": "a stale version precondition",
+      "operation": "createTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers",
+        "headers": {
+          "Idempotency-Key": "stale"
+        },
+        "body": {
+          "currency": "USD",
+          "postings": [
+            {
+              "account": "alice",
+              "amount": 100,
+              "direction": "debit"
+            },
+            {
+              "account": "shop",
+              "amount": 100,
+              "direction": "credit"
+            }
+          ],
+          "preconditions": [
+            {
+              "account": "alice",
+              "version": 0
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 412,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "9"
+        },
+        "body": {
+          "error": {
+            "code": "failed_precondition",
+            "message": "account alice is at version 1, not 0",
+            "request_id": "d3ff55e536680efb9f62273f"
+          }
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    },
+    {
+      "name": "an amount that would overflow a balance",
+      "operation": "createTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers",
+        "headers": {
+          "Idempotency-Key": "overflow"
+        },
+        "body": {
+          "currency": "USD",
+          "postings": [
+            {
+              "account": "cash",
+              "amount": 9223372036854775807,
+              "direction": "debit"
+            },
+            {
+              "account": "alice",
+              "amount": 9223372036854775807,
+              "direction": "credit"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 422,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "10"
+        },
+        "body": {
+          "error": {
+            "code": "overflow",
+            "message": "account cash: debit total would exceed 9223372036854775807",
+            "request_id": "57a4c6d2e46b83cf6949dd1c"
+          }
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    },
+    {
+      "name": "read a transfer",
+      "operation": "getTransfer",
+      "request": {
+        "method": "GET",
+        "path": "/v1/transfers/{{top}}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "10"
+        },
+        "body": {
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "entries": [
+            {
+              "kind": "posted",
+              "seq": 1
+            }
+          ],
+          "id": "{{top}}",
+          "metadata": {
+            "channel": "card"
+          },
+          "postings": [
+            {
+              "account": "cash",
+              "amount": 10000,
+              "direction": "debit",
+              "posted": 10000,
+              "reversed": 0
+            },
+            {
+              "account": "alice",
+              "amount": 10000,
+              "direction": "credit",
+              "posted": 10000,
+              "reversed": 0
+            }
+          ],
+          "reference": "top-up-1",
+          "state": "posted"
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "a transfer that does not exist",
+      "operation": "getTransfer",
+      "request": {
+        "method": "GET",
+        "path": "/v1/transfers/tr_missing"
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "10"
+        },
+        "body": {
+          "error": {
+            "code": "not_found",
+            "message": "transfer tr_missing does not exist",
+            "request_id": "5af13efbef118fb1ef3219bb"
+          }
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    },
+    {
+      "name": "a purchase",
+      "operation": "createTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers",
+        "headers": {
+          "Idempotency-Key": "buy-1"
+        },
+        "body": {
+          "currency": "USD",
+          "postings": [
+            {
+              "account": "alice",
+              "amount": 3000,
+              "direction": "debit"
+            },
+            {
+              "account": "shop",
+              "amount": 3000,
+              "direction": "credit"
+            }
+          ],
+          "reference": "order-1"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "11"
+        },
+        "body": {
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "entries": [
+            {
+              "kind": "posted",
+              "seq": 2
+            }
+          ],
+          "id": "tr_dcc782a6186180213d99a066",
+          "postings": [
+            {
+              "account": "alice",
+              "amount": 3000,
+              "direction": "debit",
+              "posted": 3000,
+              "reversed": 0
+            },
+            {
+              "account": "shop",
+              "amount": 3000,
+              "direction": "credit",
+              "posted": 3000,
+              "reversed": 0
+            }
+          ],
+          "reference": "order-1",
+          "state": "posted"
+        }
+      },
+      "capture": {
+        "sale": "/id"
+      },
+      "vary": [
+        "/created_at",
+        "/id"
+      ]
+    },
+    {
+      "name": "refund part of it",
+      "operation": "reverseTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers/{{sale}}/reverse",
+        "headers": {
+          "Idempotency-Key": "refund-1"
+        },
+        "body": {
+          "amount": 1000,
+          "reference": "refund-1"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "12"
+        },
+        "body": {
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "entries": [
+            {
+              "kind": "reversal",
+              "seq": 3
+            }
+          ],
+          "id": "tr_147dde909bee7d689ef33246",
+          "postings": [
+            {
+              "account": "alice",
+              "amount": 1000,
+              "direction": "credit",
+              "posted": 1000,
+              "reversed": 0
+            },
+            {
+              "account": "shop",
+              "amount": 1000,
+              "direction": "debit",
+              "posted": 1000,
+              "reversed": 0
+            }
+          ],
+          "reference": "refund-1",
+          "reverses": "{{sale}}",
+          "state": "posted"
+        }
+      },
+      "capture": {
+        "refund": "/id"
+      },
+      "vary": [
+        "/created_at",
+        "/id"
+      ]
+    },
+    {
+      "name": "refund the rest",
+      "operation": "reverseTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers/{{sale}}/reverse",
+        "headers": {
+          "Idempotency-Key": "refund-2"
+        },
+        "body": {
+          "reference": "refund-2"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "13"
+        },
+        "body": {
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "entries": [
+            {
+              "kind": "reversal",
+              "seq": 4
+            }
+          ],
+          "id": "tr_a56772bbc7538046e0378aea",
+          "postings": [
+            {
+              "account": "alice",
+              "amount": 2000,
+              "direction": "credit",
+              "posted": 2000,
+              "reversed": 0
+            },
+            {
+              "account": "shop",
+              "amount": 2000,
+              "direction": "debit",
+              "posted": 2000,
+              "reversed": 0
+            }
+          ],
+          "reference": "refund-2",
+          "reverses": "{{sale}}",
+          "state": "posted"
+        }
+      },
+      "vary": [
+        "/created_at",
+        "/id"
+      ]
+    },
+    {
+      "name": "nothing is left to refund",
+      "operation": "reverseTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers/{{sale}}/reverse",
+        "headers": {
+          "Idempotency-Key": "refund-3"
+        },
+        "body": {
+          "reference": "refund-3"
+        }
+      },
+      "response": {
+        "status": 409,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "14"
+        },
+        "body": {
+          "error": {
+            "code": "invalid_state",
+            "message": "transfer {{sale}} is already fully reversed",
+            "request_id": "770c9ec0f16c3f1b9879b00c"
+          }
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    },
+    {
+      "name": "the purchase and its refunds",
+      "operation": "getTransfer",
+      "request": {
+        "method": "GET",
+        "path": "/v1/transfers/{{sale}}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "14"
+        },
+        "body": {
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "entries": [
+            {
+              "kind": "posted",
+              "seq": 2
+            }
+          ],
+          "id": "{{sale}}",
+          "postings": [
+            {
+              "account": "alice",
+              "amount": 3000,
+              "direction": "debit",
+              "posted": 3000,
+              "reversed": 3000
+            },
+            {
+              "account": "shop",
+              "amount": 3000,
+              "direction": "credit",
+              "posted": 3000,
+              "reversed": 3000
+            }
+          ],
+          "reference": "order-1",
+          "reversals": [
+            "{{refund}}",
+            "tr_a56772bbc7538046e0378aea"
+          ],
+          "state": "posted"
+        }
+      },
+      "vary": [
+        "/created_at",
+        "/reversals/1"
+      ]
+    },
+    {
+      "name": "a balancing transfer moves what is there",
+      "operation": "createTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers",
+        "headers": {
+          "Idempotency-Key": "sweep"
+        },
+        "body": {
+          "balance_debit": true,
+          "currency": "USD",
+          "postings": [
+            {
+              "account": "alice",
+              "amount": 1000000,
+              "direction": "debit"
+            },
+            {
+              "account": "shop",
+              "amount": 1000000,
+              "direction": "credit"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "15"
+        },
+        "body": {
+          "balancing": {
+            "amount": 10000,
+            "balance_debit": true,
+            "requested_amount": 1000000
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "entries": [
+            {
+              "kind": "posted",
+              "seq": 5
+            }
+          ],
+          "id": "tr_4d9e6f1dff7bea44000a7aab",
+          "postings": [
+            {
+              "account": "alice",
+              "amount": 10000,
+              "direction": "debit",
+              "posted": 10000,
+              "reversed": 0
+            },
+            {
+              "account": "shop",
+              "amount": 10000,
+              "direction": "credit",
+              "posted": 10000,
+              "reversed": 0
+            }
+          ],
+          "state": "posted"
+        }
+      },
+      "vary": [
+        "/created_at",
+        "/id"
+      ]
+    },
+    {
+      "name": "the shop's transfers",
+      "operation": "listTransfers",
+      "request": {
+        "method": "GET",
+        "path": "/v1/transfers",
+        "query": {
+          "account": "shop",
+          "limit": "10"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "15"
+        },
+        "body": {
+          "as_of_seq": 5,
+          "has_more": false,
+          "transfers": [
+            {
+              "created_at": "2030-03-01T09:00:00Z",
+              "currency": "USD",
+              "entries": [
+                {
+                  "kind": "posted",
+                  "seq": 2
+                }
+              ],
+              "id": "{{sale}}",
+              "postings": [
+                {
+                  "account": "alice",
+                  "amount": 3000,
+                  "direction": "debit",
+                  "posted": 3000,
+                  "reversed": 3000
+                },
+                {
+                  "account": "shop",
+                  "amount": 3000,
+                  "direction": "credit",
+                  "posted": 3000,
+                  "reversed": 3000
+                }
+              ],
+              "reference": "order-1",
+              "reversals": [
+                "{{refund}}",
+                "tr_a56772bbc7538046e0378aea"
+              ],
+              "state": "posted"
+            },
+            {
+              "created_at": "2030-03-01T09:00:00Z",
+              "currency": "USD",
+              "entries": [
+                {
+                  "kind": "reversal",
+                  "seq": 3
+                }
+              ],
+              "id": "{{refund}}",
+              "postings": [
+                {
+                  "account": "alice",
+                  "amount": 1000,
+                  "direction": "credit",
+                  "posted": 1000,
+                  "reversed": 0
+                },
+                {
+                  "account": "shop",
+                  "amount": 1000,
+                  "direction": "debit",
+                  "posted": 1000,
+                  "reversed": 0
+                }
+              ],
+              "reference": "refund-1",
+              "reverses": "{{sale}}",
+              "state": "posted"
+            },
+            {
+              "created_at": "2030-03-01T09:00:00Z",
+              "currency": "USD",
+              "entries": [
+                {
+                  "kind": "reversal",
+                  "seq": 4
+                }
+              ],
+              "id": "tr_a56772bbc7538046e0378aea",
+              "postings": [
+                {
+                  "account": "alice",
+                  "amount": 2000,
+                  "direction": "credit",
+                  "posted": 2000,
+                  "reversed": 0
+                },
+                {
+                  "account": "shop",
+                  "amount": 2000,
+                  "direction": "debit",
+                  "posted": 2000,
+                  "reversed": 0
+                }
+              ],
+              "reference": "refund-2",
+              "reverses": "{{sale}}",
+              "state": "posted"
+            },
+            {
+              "balancing": {
+                "amount": 10000,
+                "balance_debit": true,
+                "requested_amount": 1000000
+              },
+              "created_at": "2030-03-01T09:00:00Z",
+              "currency": "USD",
+              "entries": [
+                {
+                  "kind": "posted",
+                  "seq": 5
+                }
+              ],
+              "id": "tr_4d9e6f1dff7bea44000a7aab",
+              "postings": [
+                {
+                  "account": "alice",
+                  "amount": 10000,
+                  "direction": "debit",
+                  "posted": 10000,
+                  "reversed": 0
+                },
+                {
+                  "account": "shop",
+                  "amount": 10000,
+                  "direction": "credit",
+                  "posted": 10000,
+                  "reversed": 0
+                }
+              ],
+              "state": "posted"
+            }
+          ]
+        }
+      },
+      "vary": [
+        "/transfers/0/created_at",
+        "/transfers/0/reversals/1",
+        "/transfers/1/created_at",
+        "/transfers/2/created_at",
+        "/transfers/2/id",
+        "/transfers/3/created_at",
+        "/transfers/3/id"
+      ]
+    },
+    {
+      "name": "transfers by reference",
+      "operation": "listTransfers",
+      "request": {
+        "method": "GET",
+        "path": "/v1/transfers",
+        "query": {
+          "reference": "order-1"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "15"
+        },
+        "body": {
+          "as_of_seq": 5,
+          "has_more": false,
+          "transfers": [
+            {
+              "created_at": "2030-03-01T09:00:00Z",
+              "currency": "USD",
+              "entries": [
+                {
+                  "kind": "posted",
+                  "seq": 2
+                }
+              ],
+              "id": "{{sale}}",
+              "postings": [
+                {
+                  "account": "alice",
+                  "amount": 3000,
+                  "direction": "debit",
+                  "posted": 3000,
+                  "reversed": 3000
+                },
+                {
+                  "account": "shop",
+                  "amount": 3000,
+                  "direction": "credit",
+                  "posted": 3000,
+                  "reversed": 3000
+                }
+              ],
+              "reference": "order-1",
+              "reversals": [
+                "{{refund}}",
+                "tr_a56772bbc7538046e0378aea"
+              ],
+              "state": "posted"
+            }
+          ]
+        }
+      },
+      "vary": [
+        "/transfers/0/created_at",
+        "/transfers/0/reversals/1"
+      ]
+    },
+    {
+      "name": "the first entries of the journal",
+      "operation": "listEntries",
+      "request": {
+        "method": "GET",
+        "path": "/v1/entries",
+        "query": {
+          "limit": "2"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "15"
+        },
+        "body": {
+          "entries": [
+            {
+              "currency": "USD",
+              "kind": "posted",
+              "lines": [
+                {
+                  "account": "cash",
+                  "direction": "debit",
+                  "pending": 0,
+                  "posted": 10000
+                },
+                {
+                  "account": "alice",
+                  "direction": "credit",
+                  "pending": 0,
+                  "posted": 10000
+                }
+              ],
+              "seq": 1,
+              "time": "2030-03-01T09:00:00Z",
+              "transfer_id": "{{top}}"
+            },
+            {
+              "currency": "USD",
+              "kind": "posted",
+              "lines": [
+                {
+                  "account": "alice",
+                  "direction": "debit",
+                  "pending": 0,
+                  "posted": 3000
+                },
+                {
+                  "account": "shop",
+                  "direction": "credit",
+                  "pending": 0,
+                  "posted": 3000
+                }
+              ],
+              "seq": 2,
+              "time": "2030-03-01T09:00:00Z",
+              "transfer_id": "{{sale}}"
+            }
+          ],
+          "has_more": true,
+          "head_seq": 5,
+          "next_after_seq": 2
+        }
+      },
+      "vary": [
+        "/entries/0/time",
+        "/entries/1/time"
+      ]
+    },
+    {
+      "name": "the journal after a position",
+      "operation": "listEntries",
+      "request": {
+        "method": "GET",
+        "path": "/v1/entries",
+        "query": {
+          "account": "alice",
+          "after_seq": "5"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "15"
+        },
+        "body": {
+          "entries": [],
+          "has_more": false,
+          "head_seq": 5,
+          "next_after_seq": 5
+        }
+      }
+    },
+    {
+      "name": "the wallet is empty",
+      "operation": "getAccount",
+      "request": {
+        "method": "GET",
+        "path": "/v1/accounts/alice"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "15"
+        },
+        "body": {
+          "as_of_seq": 5,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 13000,
+            "debits_pending": 0,
+            "debits_posted": 13000,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "alice",
+          "limits": {
+            "credit": null,
+            "overdraft": 0
+          },
+          "non_negative": true,
+          "non_positive": false,
+          "normal_balance": "credit",
+          "status": "open",
+          "version": 5
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    }
+  ]
+}

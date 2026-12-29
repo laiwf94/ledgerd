@@ -1,0 +1,1063 @@
+{
+  "name": "accounts",
+  "description": "Opening, reading and listing accounts, their limits, statements, freezing and closing.",
+  "steps": [
+    {
+      "name": "open cash",
+      "operation": "createAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts",
+        "headers": {
+          "Idempotency-Key": "open-cash"
+        },
+        "body": {
+          "currency": "USD",
+          "id": "cash",
+          "metadata": {
+            "desk": "ops"
+          },
+          "normal_balance": "debit"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "2"
+        },
+        "body": {
+          "as_of_seq": 0,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "cash",
+          "limits": {
+            "credit": null,
+            "overdraft": null
+          },
+          "metadata": {
+            "desk": "ops"
+          },
+          "non_negative": false,
+          "non_positive": false,
+          "normal_balance": "debit",
+          "status": "open",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "open alice",
+      "operation": "createAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts",
+        "headers": {
+          "Idempotency-Key": "open-alice"
+        },
+        "body": {
+          "currency": "USD",
+          "id": "alice",
+          "non_negative": true,
+          "normal_balance": "credit"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "3"
+        },
+        "body": {
+          "as_of_seq": 0,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "alice",
+          "limits": {
+            "credit": null,
+            "overdraft": 0
+          },
+          "non_negative": true,
+          "non_positive": false,
+          "normal_balance": "credit",
+          "status": "open",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "open bob",
+      "operation": "createAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts",
+        "headers": {
+          "Idempotency-Key": "open-bob"
+        },
+        "body": {
+          "currency": "USD",
+          "id": "bob",
+          "normal_balance": "credit"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "4"
+        },
+        "body": {
+          "as_of_seq": 0,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "bob",
+          "limits": {
+            "credit": null,
+            "overdraft": null
+          },
+          "non_negative": false,
+          "non_positive": false,
+          "normal_balance": "credit",
+          "status": "open",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "an account ID is unique",
+      "operation": "createAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts",
+        "headers": {
+          "Idempotency-Key": "open-cash-again"
+        },
+        "body": {
+          "currency": "USD",
+          "id": "cash",
+          "normal_balance": "debit"
+        }
+      },
+      "response": {
+        "status": 409,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "5"
+        },
+        "body": {
+          "error": {
+            "code": "already_exists",
+            "message": "account cash already exists",
+            "request_id": "ca6ba81bc153a240a695ee3c"
+          }
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    },
+    {
+      "name": "an unknown currency",
+      "operation": "createAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts",
+        "headers": {
+          "Idempotency-Key": "open-odd"
+        },
+        "body": {
+          "currency": "XQQ",
+          "id": "odd",
+          "normal_balance": "debit"
+        }
+      },
+      "response": {
+        "status": 400,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "5"
+        },
+        "body": {
+          "error": {
+            "code": "invalid_argument",
+            "message": "currency \"XQQ\" is not an ISO 4217 code with a minor unit",
+            "request_id": "7316362483efb6f6d64b8f1e"
+          }
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    },
+    {
+      "name": "read an account",
+      "operation": "getAccount",
+      "request": {
+        "method": "GET",
+        "path": "/v1/accounts/alice"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "5"
+        },
+        "body": {
+          "as_of_seq": 0,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "alice",
+          "limits": {
+            "credit": null,
+            "overdraft": 0
+          },
+          "non_negative": true,
+          "non_positive": false,
+          "normal_balance": "credit",
+          "status": "open",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "an account that does not exist",
+      "operation": "getAccount",
+      "request": {
+        "method": "GET",
+        "path": "/v1/accounts/nobody"
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "5"
+        },
+        "body": {
+          "error": {
+            "code": "not_found",
+            "message": "account nobody does not exist",
+            "request_id": "b08c73533164cffde282b5b4"
+          }
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    },
+    {
+      "name": "the first page of accounts",
+      "operation": "listAccounts",
+      "request": {
+        "method": "GET",
+        "path": "/v1/accounts",
+        "query": {
+          "limit": "2"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "5"
+        },
+        "body": {
+          "accounts": [
+            {
+              "as_of_seq": 0,
+              "balance": {
+                "available": 0,
+                "credits_pending": 0,
+                "credits_posted": 0,
+                "debits_pending": 0,
+                "debits_posted": 0,
+                "pending": 0,
+                "posted": 0
+              },
+              "created_at": "2030-03-01T09:00:00Z",
+              "currency": "USD",
+              "exponent": 2,
+              "id": "alice",
+              "limits": {
+                "credit": null,
+                "overdraft": 0
+              },
+              "non_negative": true,
+              "non_positive": false,
+              "normal_balance": "credit",
+              "status": "open",
+              "version": 0
+            },
+            {
+              "as_of_seq": 0,
+              "balance": {
+                "available": 0,
+                "credits_pending": 0,
+                "credits_posted": 0,
+                "debits_pending": 0,
+                "debits_posted": 0,
+                "pending": 0,
+                "posted": 0
+              },
+              "created_at": "2030-03-01T09:00:00Z",
+              "currency": "USD",
+              "exponent": 2,
+              "id": "bob",
+              "limits": {
+                "credit": null,
+                "overdraft": null
+              },
+              "non_negative": false,
+              "non_positive": false,
+              "normal_balance": "credit",
+              "status": "open",
+              "version": 0
+            }
+          ],
+          "as_of_seq": 0,
+          "has_more": true,
+          "next_cursor": "AQHjsMRCmPwcFGJvYhP0zcT4QiyfvO2t070d1zE"
+        }
+      },
+      "capture": {
+        "cursor": "/next_cursor"
+      },
+      "vary": [
+        "/accounts/0/created_at",
+        "/accounts/1/created_at",
+        "/next_cursor"
+      ]
+    },
+    {
+      "name": "the next page",
+      "operation": "listAccounts",
+      "request": {
+        "method": "GET",
+        "path": "/v1/accounts",
+        "query": {
+          "cursor": "{{cursor}}",
+          "limit": "2"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "5"
+        },
+        "body": {
+          "accounts": [
+            {
+              "as_of_seq": 0,
+              "balance": {
+                "available": 0,
+                "credits_pending": 0,
+                "credits_posted": 0,
+                "debits_pending": 0,
+                "debits_posted": 0,
+                "pending": 0,
+                "posted": 0
+              },
+              "created_at": "2030-03-01T09:00:00Z",
+              "currency": "USD",
+              "exponent": 2,
+              "id": "cash",
+              "limits": {
+                "credit": null,
+                "overdraft": null
+              },
+              "metadata": {
+                "desk": "ops"
+              },
+              "non_negative": false,
+              "non_positive": false,
+              "normal_balance": "debit",
+              "status": "open",
+              "version": 0
+            }
+          ],
+          "as_of_seq": 0,
+          "has_more": false
+        }
+      },
+      "vary": [
+        "/accounts/0/created_at"
+      ]
+    },
+    {
+      "name": "accounts by prefix",
+      "operation": "listAccounts",
+      "request": {
+        "method": "GET",
+        "path": "/v1/accounts",
+        "query": {
+          "prefix": "b"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "5"
+        },
+        "body": {
+          "accounts": [
+            {
+              "as_of_seq": 0,
+              "balance": {
+                "available": 0,
+                "credits_pending": 0,
+                "credits_posted": 0,
+                "debits_pending": 0,
+                "debits_posted": 0,
+                "pending": 0,
+                "posted": 0
+              },
+              "created_at": "2030-03-01T09:00:00Z",
+              "currency": "USD",
+              "exponent": 2,
+              "id": "bob",
+              "limits": {
+                "credit": null,
+                "overdraft": null
+              },
+              "non_negative": false,
+              "non_positive": false,
+              "normal_balance": "credit",
+              "status": "open",
+              "version": 0
+            }
+          ],
+          "as_of_seq": 0,
+          "has_more": false
+        }
+      },
+      "vary": [
+        "/accounts/0/created_at"
+      ]
+    },
+    {
+      "name": "no overdraft limit on the bank account",
+      "operation": "setLimit",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts/cash/limits",
+        "headers": {
+          "Idempotency-Key": "limit-cash"
+        },
+        "body": {
+          "kind": "overdraft",
+          "reason": "house account",
+          "unlimited": true
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "6"
+        },
+        "body": {
+          "as_of_seq": 0,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "cash",
+          "limits": {
+            "credit": null,
+            "effective_seq": 1,
+            "overdraft": null
+          },
+          "metadata": {
+            "desk": "ops"
+          },
+          "non_negative": false,
+          "non_positive": false,
+          "normal_balance": "debit",
+          "status": "open",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "a credit limit",
+      "operation": "setLimit",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts/bob/limits",
+        "headers": {
+          "Idempotency-Key": "limit-bob"
+        },
+        "body": {
+          "amount": 100000,
+          "kind": "credit"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "7"
+        },
+        "body": {
+          "as_of_seq": 0,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "bob",
+          "limits": {
+            "credit": 100000,
+            "effective_seq": 1,
+            "overdraft": null
+          },
+          "non_negative": false,
+          "non_positive": false,
+          "normal_balance": "credit",
+          "status": "open",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "the limit history",
+      "operation": "getLimits",
+      "request": {
+        "method": "GET",
+        "path": "/v1/accounts/bob/limits"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "7"
+        },
+        "body": {
+          "account": "bob",
+          "changes": [
+            {
+              "amount": 100000,
+              "effective_seq": 1,
+              "kind": "credit",
+              "time": "2030-03-01T09:00:00Z"
+            }
+          ],
+          "limits": {
+            "credit": 100000,
+            "effective_seq": 1,
+            "overdraft": null
+          }
+        }
+      },
+      "vary": [
+        "/changes/0/time"
+      ]
+    },
+    {
+      "name": "a top-up",
+      "operation": "createTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers",
+        "headers": {
+          "Idempotency-Key": "top-up-1"
+        },
+        "body": {
+          "currency": "USD",
+          "postings": [
+            {
+              "account": "cash",
+              "amount": 5000,
+              "direction": "debit"
+            },
+            {
+              "account": "alice",
+              "amount": 5000,
+              "direction": "credit"
+            }
+          ],
+          "reference": "top-up-1"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "8"
+        },
+        "body": {
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "entries": [
+            {
+              "kind": "posted",
+              "seq": 1
+            }
+          ],
+          "id": "tr_d9aa85b0d612574dac2c55f8",
+          "postings": [
+            {
+              "account": "cash",
+              "amount": 5000,
+              "direction": "debit",
+              "posted": 5000,
+              "reversed": 0
+            },
+            {
+              "account": "alice",
+              "amount": 5000,
+              "direction": "credit",
+              "posted": 5000,
+              "reversed": 0
+            }
+          ],
+          "reference": "top-up-1",
+          "state": "posted"
+        }
+      },
+      "vary": [
+        "/created_at",
+        "/id"
+      ]
+    },
+    {
+      "name": "the statement",
+      "operation": "getStatement",
+      "request": {
+        "method": "GET",
+        "path": "/v1/accounts/alice/statement"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "8"
+        },
+        "body": {
+          "account": "alice",
+          "has_more": false,
+          "lines": [
+            {
+              "balance": {
+                "available": 5000,
+                "credits_pending": 0,
+                "credits_posted": 5000,
+                "debits_pending": 0,
+                "debits_posted": 0,
+                "pending": 0,
+                "posted": 5000
+              },
+              "direction": "credit",
+              "kind": "posted",
+              "pending_change": 0,
+              "posted_change": 5000,
+              "seq": 1,
+              "time": "2030-03-01T09:00:00Z",
+              "transfer_id": "tr_d9aa85b0d612574dac2c55f8"
+            }
+          ]
+        }
+      },
+      "vary": [
+        "/lines/0/time",
+        "/lines/0/transfer_id"
+      ]
+    },
+    {
+      "name": "the account before the top-up",
+      "operation": "getAccount",
+      "request": {
+        "method": "GET",
+        "path": "/v1/accounts/alice",
+        "query": {
+          "as_of_seq": "1"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "8"
+        },
+        "body": {
+          "as_of_seq": 1,
+          "balance": {
+            "available": 5000,
+            "credits_pending": 0,
+            "credits_posted": 5000,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 5000
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "alice",
+          "limits": {
+            "credit": null,
+            "overdraft": 0
+          },
+          "non_negative": true,
+          "non_positive": false,
+          "normal_balance": "credit",
+          "status": "open",
+          "version": 1
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "freeze",
+      "operation": "freezeAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts/bob/freeze",
+        "headers": {
+          "Idempotency-Key": "freeze-bob"
+        },
+        "body": {
+          "reason": "under review"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "9"
+        },
+        "body": {
+          "as_of_seq": 1,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "bob",
+          "limits": {
+            "credit": 100000,
+            "effective_seq": 1,
+            "overdraft": null
+          },
+          "non_negative": false,
+          "non_positive": false,
+          "normal_balance": "credit",
+          "status": "frozen",
+          "status_changed_at": "2030-03-01T09:00:00Z",
+          "status_reason": "under review",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at",
+        "/status_changed_at"
+      ]
+    },
+    {
+      "name": "money cannot reach a frozen account",
+      "operation": "createTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers",
+        "headers": {
+          "Idempotency-Key": "pay-bob-1"
+        },
+        "body": {
+          "currency": "USD",
+          "postings": [
+            {
+              "account": "alice",
+              "amount": 100,
+              "direction": "debit"
+            },
+            {
+              "account": "bob",
+              "amount": 100,
+              "direction": "credit"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 409,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "10"
+        },
+        "body": {
+          "error": {
+            "code": "account_frozen",
+            "message": "account bob is frozen",
+            "request_id": "2fe89208f0f6ca7016018dc0"
+          }
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    },
+    {
+      "name": "unfreeze",
+      "operation": "unfreezeAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts/bob/unfreeze",
+        "headers": {
+          "Idempotency-Key": "unfreeze-bob"
+        },
+        "body": {
+          "reason": "cleared"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "11"
+        },
+        "body": {
+          "as_of_seq": 1,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "bob",
+          "limits": {
+            "credit": 100000,
+            "effective_seq": 1,
+            "overdraft": null
+          },
+          "non_negative": false,
+          "non_positive": false,
+          "normal_balance": "credit",
+          "status": "open",
+          "status_changed_at": "2030-03-01T09:00:00Z",
+          "status_reason": "cleared",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at",
+        "/status_changed_at"
+      ]
+    },
+    {
+      "name": "an account with a balance cannot be closed",
+      "operation": "closeAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts/alice/close",
+        "headers": {
+          "Idempotency-Key": "close-alice"
+        },
+        "body": {
+          "reason": "leaving"
+        }
+      },
+      "response": {
+        "status": 412,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "12"
+        },
+        "body": {
+          "error": {
+            "code": "failed_precondition",
+            "message": "account alice has a posted balance of 5000; move it out before closing",
+            "request_id": "eab369ca73ce6f71a787a1ef"
+          }
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    },
+    {
+      "name": "close an empty account",
+      "operation": "closeAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts/bob/close",
+        "headers": {
+          "Idempotency-Key": "close-bob"
+        },
+        "body": {
+          "reason": "leaving"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "13"
+        },
+        "body": {
+          "as_of_seq": 1,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "bob",
+          "limits": {
+            "credit": 100000,
+            "effective_seq": 1,
+            "overdraft": null
+          },
+          "non_negative": false,
+          "non_positive": false,
+          "normal_balance": "credit",
+          "status": "closed",
+          "status_changed_at": "2030-03-01T09:00:00Z",
+          "status_reason": "leaving",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at",
+        "/status_changed_at"
+      ]
+    },
+    {
+      "name": "a closed account takes no entries",
+      "operation": "createTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers",
+        "headers": {
+          "Idempotency-Key": "pay-bob-2"
+        },
+        "body": {
+          "currency": "USD",
+          "postings": [
+            {
+              "account": "alice",
+              "amount": 100,
+              "direction": "debit"
+            },
+            {
+              "account": "bob",
+              "amount": 100,
+              "direction": "credit"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 409,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "14"
+        },
+        "body": {
+          "error": {
+            "code": "account_closed",
+            "message": "account bob is closed",
+            "request_id": "862049a3300909c602cb9e81"
+          }
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,823 @@
+{
+  "name": "holds",
+  "description": "Two-phase transfers: a hold that grows and is extended, captured in part, a hold voided, and the states that refuse a second post or void.",
+  "steps": [
+    {
+      "name": "open cash",
+      "operation": "createAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts",
+        "headers": {
+          "Idempotency-Key": "open-cash"
+        },
+        "body": {
+          "currency": "USD",
+          "id": "cash",
+          "normal_balance": "debit"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "2"
+        },
+        "body": {
+          "as_of_seq": 0,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "cash",
+          "limits": {
+            "credit": null,
+            "overdraft": null
+          },
+          "non_negative": false,
+          "non_positive": false,
+          "normal_balance": "debit",
+          "status": "open",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "open guest",
+      "operation": "createAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts",
+        "headers": {
+          "Idempotency-Key": "open-guest"
+        },
+        "body": {
+          "currency": "USD",
+          "id": "guest",
+          "non_negative": true,
+          "normal_balance": "credit"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "3"
+        },
+        "body": {
+          "as_of_seq": 0,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "guest",
+          "limits": {
+            "credit": null,
+            "overdraft": 0
+          },
+          "non_negative": true,
+          "non_positive": false,
+          "normal_balance": "credit",
+          "status": "open",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "open hotel",
+      "operation": "createAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts",
+        "headers": {
+          "Idempotency-Key": "open-hotel"
+        },
+        "body": {
+          "currency": "USD",
+          "id": "hotel",
+          "normal_balance": "credit"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "4"
+        },
+        "body": {
+          "as_of_seq": 0,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "hotel",
+          "limits": {
+            "credit": null,
+            "overdraft": null
+          },
+          "non_negative": false,
+          "non_positive": false,
+          "normal_balance": "credit",
+          "status": "open",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "a top-up",
+      "operation": "createTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers",
+        "headers": {
+          "Idempotency-Key": "top-up-1"
+        },
+        "body": {
+          "currency": "USD",
+          "postings": [
+            {
+              "account": "cash",
+              "amount": 50000,
+              "direction": "debit"
+            },
+            {
+              "account": "guest",
+              "amount": 50000,
+              "direction": "credit"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "5"
+        },
+        "body": {
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "entries": [
+            {
+              "kind": "posted",
+              "seq": 1
+            }
+          ],
+          "id": "tr_9208a0da10b7c0638723263f",
+          "postings": [
+            {
+              "account": "cash",
+              "amount": 50000,
+              "direction": "debit",
+              "posted": 50000,
+              "reversed": 0
+            },
+            {
+              "account": "guest",
+              "amount": 50000,
+              "direction": "credit",
+              "posted": 50000,
+              "reversed": 0
+            }
+          ],
+          "state": "posted"
+        }
+      },
+      "vary": [
+        "/created_at",
+        "/id"
+      ]
+    },
+    {
+      "name": "hold one night",
+      "operation": "createTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers",
+        "headers": {
+          "Idempotency-Key": "hold-1"
+        },
+        "body": {
+          "currency": "USD",
+          "pending": true,
+          "postings": [
+            {
+              "account": "guest",
+              "amount": 12000,
+              "direction": "debit"
+            },
+            {
+              "account": "hotel",
+              "amount": 12000,
+              "direction": "credit"
+            }
+          ],
+          "reference": "booking-7",
+          "timeout_seconds": 3600
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "6"
+        },
+        "body": {
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "entries": [
+            {
+              "kind": "pending",
+              "seq": 2
+            }
+          ],
+          "expires_at": "2030-03-01T10:00:00Z",
+          "id": "tr_0318bc424a3e506869a1ef06",
+          "postings": [
+            {
+              "account": "guest",
+              "amount": 12000,
+              "direction": "debit",
+              "posted": 0,
+              "reversed": 0
+            },
+            {
+              "account": "hotel",
+              "amount": 12000,
+              "direction": "credit",
+              "posted": 0,
+              "reversed": 0
+            }
+          ],
+          "reference": "booking-7",
+          "state": "pending"
+        }
+      },
+      "capture": {
+        "hold": "/id"
+      },
+      "vary": [
+        "/created_at",
+        "/expires_at",
+        "/id"
+      ]
+    },
+    {
+      "name": "add a night",
+      "operation": "increaseTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers/{{hold}}/increase",
+        "headers": {
+          "Idempotency-Key": "hold-1-more"
+        },
+        "body": {
+          "amount": 12000
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "7"
+        },
+        "body": {
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "entries": [
+            {
+              "kind": "pending",
+              "seq": 2
+            },
+            {
+              "kind": "increase_pending",
+              "seq": 3
+            }
+          ],
+          "expires_at": "2030-03-01T10:00:00Z",
+          "id": "{{hold}}",
+          "postings": [
+            {
+              "account": "guest",
+              "amount": 24000,
+              "direction": "debit",
+              "posted": 0,
+              "reversed": 0
+            },
+            {
+              "account": "hotel",
+              "amount": 24000,
+              "direction": "credit",
+              "posted": 0,
+              "reversed": 0
+            }
+          ],
+          "reference": "booking-7",
+          "state": "pending"
+        }
+      },
+      "vary": [
+        "/created_at",
+        "/expires_at"
+      ]
+    },
+    {
+      "name": "keep it longer",
+      "operation": "extendTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers/{{hold}}/extend",
+        "headers": {
+          "Idempotency-Key": "hold-1-longer"
+        },
+        "body": {
+          "timeout_seconds": 7200
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "8"
+        },
+        "body": {
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "entries": [
+            {
+              "kind": "pending",
+              "seq": 2
+            },
+            {
+              "kind": "increase_pending",
+              "seq": 3
+            },
+            {
+              "kind": "extend_pending",
+              "seq": 4
+            }
+          ],
+          "expires_at": "2030-03-01T11:00:00Z",
+          "id": "{{hold}}",
+          "postings": [
+            {
+              "account": "guest",
+              "amount": 24000,
+              "direction": "debit",
+              "posted": 0,
+              "reversed": 0
+            },
+            {
+              "account": "hotel",
+              "amount": 24000,
+              "direction": "credit",
+              "posted": 0,
+              "reversed": 0
+            }
+          ],
+          "reference": "booking-7",
+          "state": "pending"
+        }
+      },
+      "vary": [
+        "/created_at",
+        "/expires_at"
+      ]
+    },
+    {
+      "name": "the guest's balances while it is held",
+      "operation": "getAccount",
+      "request": {
+        "method": "GET",
+        "path": "/v1/accounts/guest"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "8"
+        },
+        "body": {
+          "as_of_seq": 4,
+          "balance": {
+            "available": 26000,
+            "credits_pending": 0,
+            "credits_posted": 50000,
+            "debits_pending": 24000,
+            "debits_posted": 0,
+            "pending": -24000,
+            "posted": 50000
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "guest",
+          "limits": {
+            "credit": null,
+            "overdraft": 0
+          },
+          "non_negative": true,
+          "non_positive": false,
+          "normal_balance": "credit",
+          "status": "open",
+          "version": 3
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "capture part of it",
+      "operation": "postTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers/{{hold}}/post",
+        "headers": {
+          "Idempotency-Key": "hold-1-post"
+        },
+        "body": {
+          "amount": 20000
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "9"
+        },
+        "body": {
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "entries": [
+            {
+              "kind": "pending",
+              "seq": 2
+            },
+            {
+              "kind": "increase_pending",
+              "seq": 3
+            },
+            {
+              "kind": "extend_pending",
+              "seq": 4
+            },
+            {
+              "kind": "post_pending",
+              "seq": 5
+            }
+          ],
+          "expires_at": "2030-03-01T11:00:00Z",
+          "id": "{{hold}}",
+          "postings": [
+            {
+              "account": "guest",
+              "amount": 24000,
+              "direction": "debit",
+              "posted": 20000,
+              "reversed": 0
+            },
+            {
+              "account": "hotel",
+              "amount": 24000,
+              "direction": "credit",
+              "posted": 20000,
+              "reversed": 0
+            }
+          ],
+          "reference": "booking-7",
+          "state": "posted"
+        }
+      },
+      "vary": [
+        "/created_at",
+        "/expires_at"
+      ]
+    },
+    {
+      "name": "a posted hold cannot be posted again",
+      "operation": "postTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers/{{hold}}/post",
+        "headers": {
+          "Idempotency-Key": "hold-1-post-again"
+        }
+      },
+      "response": {
+        "status": 409,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "10"
+        },
+        "body": {
+          "error": {
+            "code": "invalid_state",
+            "message": "transfer {{hold}} is posted, not pending",
+            "request_id": "e6ba425c492dd449042ba846"
+          }
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    },
+    {
+      "name": "a hold for more than the wallet holds",
+      "operation": "createTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers",
+        "headers": {
+          "Idempotency-Key": "hold-too-much"
+        },
+        "body": {
+          "currency": "USD",
+          "pending": true,
+          "postings": [
+            {
+              "account": "guest",
+              "amount": 40000,
+              "direction": "debit"
+            },
+            {
+              "account": "hotel",
+              "amount": 40000,
+              "direction": "credit"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 422,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "11"
+        },
+        "body": {
+          "error": {
+            "code": "limit_exceeded",
+            "message": "account guest may not go negative: available balance would be -10000",
+            "request_id": "5d910e8479a10b692293af91"
+          }
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    },
+    {
+      "name": "hold a deposit",
+      "operation": "createTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers",
+        "headers": {
+          "Idempotency-Key": "hold-2"
+        },
+        "body": {
+          "currency": "USD",
+          "pending": true,
+          "postings": [
+            {
+              "account": "guest",
+              "amount": 5000,
+              "direction": "debit"
+            },
+            {
+              "account": "hotel",
+              "amount": 5000,
+              "direction": "credit"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "12"
+        },
+        "body": {
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "entries": [
+            {
+              "kind": "pending",
+              "seq": 6
+            }
+          ],
+          "expires_at": "2030-03-02T09:00:00Z",
+          "id": "tr_d03c101478a6e33a75b18846",
+          "postings": [
+            {
+              "account": "guest",
+              "amount": 5000,
+              "direction": "debit",
+              "posted": 0,
+              "reversed": 0
+            },
+            {
+              "account": "hotel",
+              "amount": 5000,
+              "direction": "credit",
+              "posted": 0,
+              "reversed": 0
+            }
+          ],
+          "state": "pending"
+        }
+      },
+      "capture": {
+        "deposit": "/id"
+      },
+      "vary": [
+        "/created_at",
+        "/expires_at",
+        "/id"
+      ]
+    },
+    {
+      "name": "release it",
+      "operation": "voidTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers/{{deposit}}/void",
+        "headers": {
+          "Idempotency-Key": "hold-2-void"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "13"
+        },
+        "body": {
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "entries": [
+            {
+              "kind": "pending",
+              "seq": 6
+            },
+            {
+              "kind": "void_pending",
+              "seq": 7
+            }
+          ],
+          "expires_at": "2030-03-02T09:00:00Z",
+          "id": "{{deposit}}",
+          "postings": [
+            {
+              "account": "guest",
+              "amount": 5000,
+              "direction": "debit",
+              "posted": 0,
+              "reversed": 0
+            },
+            {
+              "account": "hotel",
+              "amount": 5000,
+              "direction": "credit",
+              "posted": 0,
+              "reversed": 0
+            }
+          ],
+          "state": "voided"
+        }
+      },
+      "vary": [
+        "/created_at",
+        "/expires_at"
+      ]
+    },
+    {
+      "name": "a voided hold cannot be voided again",
+      "operation": "voidTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers/{{deposit}}/void",
+        "headers": {
+          "Idempotency-Key": "hold-2-void-again"
+        }
+      },
+      "response": {
+        "status": 409,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "14"
+        },
+        "body": {
+          "error": {
+            "code": "invalid_state",
+            "message": "transfer {{deposit}} is voided, not pending",
+            "request_id": "b5ba83da80a8cf930b970563"
+          }
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    },
+    {
+      "name": "the pending listing is empty",
+      "operation": "listTransfers",
+      "request": {
+        "method": "GET",
+        "path": "/v1/transfers",
+        "query": {
+          "state": "pending"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "14"
+        },
+        "body": {
+          "as_of_seq": 7,
+          "has_more": false,
+          "transfers": []
+        }
+      }
+    },
+    {
+      "name": "the guest's balances after",
+      "operation": "getAccount",
+      "request": {
+        "method": "GET",
+        "path": "/v1/accounts/guest"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "14"
+        },
+        "body": {
+          "as_of_seq": 7,
+          "balance": {
+            "available": 30000,
+            "credits_pending": 0,
+            "credits_posted": 50000,
+            "debits_pending": 0,
+            "debits_posted": 20000,
+            "pending": 0,
+            "posted": 30000
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "guest",
+          "limits": {
+            "credit": null,
+            "overdraft": 0
+          },
+          "non_negative": true,
+          "non_positive": false,
+          "normal_balance": "credit",
+          "status": "open",
+          "version": 6
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,520 @@
+{
+  "name": "monitors",
+  "description": "Balance monitors: one that triggers and clears as money moves, its alerts, and removing it.",
+  "steps": [
+    {
+      "name": "open cash",
+      "operation": "createAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts",
+        "headers": {
+          "Idempotency-Key": "open-cash"
+        },
+        "body": {
+          "currency": "USD",
+          "id": "cash",
+          "normal_balance": "debit"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "2"
+        },
+        "body": {
+          "as_of_seq": 0,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "cash",
+          "limits": {
+            "credit": null,
+            "overdraft": null
+          },
+          "non_negative": false,
+          "non_positive": false,
+          "normal_balance": "debit",
+          "status": "open",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "open alice",
+      "operation": "createAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts",
+        "headers": {
+          "Idempotency-Key": "open-alice"
+        },
+        "body": {
+          "currency": "USD",
+          "id": "alice",
+          "normal_balance": "credit"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "3"
+        },
+        "body": {
+          "as_of_seq": 0,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "alice",
+          "limits": {
+            "credit": null,
+            "overdraft": null
+          },
+          "non_negative": false,
+          "non_positive": false,
+          "normal_balance": "credit",
+          "status": "open",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "watch for a low balance",
+      "operation": "createMonitor",
+      "request": {
+        "method": "POST",
+        "path": "/v1/balance-monitors",
+        "headers": {
+          "Idempotency-Key": "monitor-1"
+        },
+        "body": {
+          "account": "alice",
+          "condition": {
+            "field": "available",
+            "operator": "less_than",
+            "value": 1000
+          },
+          "description": "top up soon",
+          "id": "alice-low"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "4"
+        },
+        "body": {
+          "account": "alice",
+          "alerts": 0,
+          "condition": {
+            "field": "available",
+            "operator": "less_than",
+            "value": 1000
+          },
+          "condition_met": true,
+          "created_at": "2030-03-01T09:00:00Z",
+          "description": "top up soon",
+          "from_seq": 1,
+          "id": "alice-low",
+          "last_alert_seq": 0
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "a monitor ID is unique",
+      "operation": "createMonitor",
+      "request": {
+        "method": "POST",
+        "path": "/v1/balance-monitors",
+        "headers": {
+          "Idempotency-Key": "monitor-2"
+        },
+        "body": {
+          "account": "alice",
+          "condition": {
+            "field": "posted",
+            "operator": "greater_than",
+            "value": 0
+          },
+          "id": "alice-low"
+        }
+      },
+      "response": {
+        "status": 409,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "5"
+        },
+        "body": {
+          "error": {
+            "code": "already_exists",
+            "message": "monitor alice-low already exists",
+            "request_id": "3659eba80516c199a4a18ae7"
+          }
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    },
+    {
+      "name": "a top-up clears it",
+      "operation": "createTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers",
+        "headers": {
+          "Idempotency-Key": "top-up-1"
+        },
+        "body": {
+          "currency": "USD",
+          "postings": [
+            {
+              "account": "cash",
+              "amount": 5000,
+              "direction": "debit"
+            },
+            {
+              "account": "alice",
+              "amount": 5000,
+              "direction": "credit"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "6"
+        },
+        "body": {
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "entries": [
+            {
+              "kind": "posted",
+              "seq": 1
+            }
+          ],
+          "id": "tr_a2829472647c5562b6e9bf8d",
+          "postings": [
+            {
+              "account": "cash",
+              "amount": 5000,
+              "direction": "debit",
+              "posted": 5000,
+              "reversed": 0
+            },
+            {
+              "account": "alice",
+              "amount": 5000,
+              "direction": "credit",
+              "posted": 5000,
+              "reversed": 0
+            }
+          ],
+          "state": "posted"
+        }
+      },
+      "vary": [
+        "/created_at",
+        "/id"
+      ]
+    },
+    {
+      "name": "a withdrawal triggers it",
+      "operation": "createTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers",
+        "headers": {
+          "Idempotency-Key": "withdraw-1"
+        },
+        "body": {
+          "currency": "USD",
+          "postings": [
+            {
+              "account": "alice",
+              "amount": 4500,
+              "direction": "debit"
+            },
+            {
+              "account": "cash",
+              "amount": 4500,
+              "direction": "credit"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "7"
+        },
+        "body": {
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "entries": [
+            {
+              "kind": "posted",
+              "seq": 2
+            }
+          ],
+          "id": "tr_f6634c32d6be6b4ecfe0ed33",
+          "postings": [
+            {
+              "account": "alice",
+              "amount": 4500,
+              "direction": "debit",
+              "posted": 4500,
+              "reversed": 0
+            },
+            {
+              "account": "cash",
+              "amount": 4500,
+              "direction": "credit",
+              "posted": 4500,
+              "reversed": 0
+            }
+          ],
+          "state": "posted"
+        }
+      },
+      "vary": [
+        "/created_at",
+        "/id"
+      ]
+    },
+    {
+      "name": "read the monitor",
+      "operation": "getMonitor",
+      "request": {
+        "method": "GET",
+        "path": "/v1/balance-monitors/alice-low"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "7"
+        },
+        "body": {
+          "account": "alice",
+          "alerts": 2,
+          "condition": {
+            "field": "available",
+            "operator": "less_than",
+            "value": 1000
+          },
+          "condition_met": true,
+          "created_at": "2030-03-01T09:00:00Z",
+          "description": "top up soon",
+          "from_seq": 1,
+          "id": "alice-low",
+          "last_alert_seq": 2
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "the account's monitors",
+      "operation": "listMonitors",
+      "request": {
+        "method": "GET",
+        "path": "/v1/balance-monitors",
+        "query": {
+          "account": "alice"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "7"
+        },
+        "body": {
+          "alert_head_seq": 2,
+          "monitors": [
+            {
+              "account": "alice",
+              "alerts": 2,
+              "condition": {
+                "field": "available",
+                "operator": "less_than",
+                "value": 1000
+              },
+              "condition_met": true,
+              "created_at": "2030-03-01T09:00:00Z",
+              "description": "top up soon",
+              "from_seq": 1,
+              "id": "alice-low",
+              "last_alert_seq": 2
+            }
+          ]
+        }
+      },
+      "vary": [
+        "/monitors/0/created_at"
+      ]
+    },
+    {
+      "name": "its alerts",
+      "operation": "listAlerts",
+      "request": {
+        "method": "GET",
+        "path": "/v1/balance-alerts",
+        "query": {
+          "monitor": "alice-low"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "7"
+        },
+        "body": {
+          "alerts": [
+            {
+              "account": "alice",
+              "balance": {
+                "available": 5000,
+                "credits_pending": 0,
+                "credits_posted": 5000,
+                "debits_pending": 0,
+                "debits_posted": 0,
+                "pending": 0,
+                "posted": 5000
+              },
+              "condition": {
+                "field": "available",
+                "operator": "less_than",
+                "value": 1000
+              },
+              "currency": "USD",
+              "entry_seq": 1,
+              "event": "cleared",
+              "monitor": "alice-low",
+              "monitor_from_seq": 1,
+              "seq": 1,
+              "time": "2030-03-01T09:00:00Z",
+              "transfer_id": "tr_a2829472647c5562b6e9bf8d"
+            },
+            {
+              "account": "alice",
+              "balance": {
+                "available": 500,
+                "credits_pending": 0,
+                "credits_posted": 5000,
+                "debits_pending": 0,
+                "debits_posted": 4500,
+                "pending": 0,
+                "posted": 500
+              },
+              "condition": {
+                "field": "available",
+                "operator": "less_than",
+                "value": 1000
+              },
+              "currency": "USD",
+              "entry_seq": 2,
+              "event": "triggered",
+              "monitor": "alice-low",
+              "monitor_from_seq": 1,
+              "seq": 2,
+              "time": "2030-03-01T09:00:00Z",
+              "transfer_id": "tr_f6634c32d6be6b4ecfe0ed33"
+            }
+          ],
+          "has_more": false,
+          "head_seq": 2,
+          "next_after_seq": 2
+        }
+      },
+      "vary": [
+        "/alerts/0/time",
+        "/alerts/0/transfer_id",
+        "/alerts/1/time",
+        "/alerts/1/transfer_id"
+      ]
+    },
+    {
+      "name": "remove it",
+      "operation": "deleteMonitor",
+      "request": {
+        "method": "DELETE",
+        "path": "/v1/balance-monitors/alice-low"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "8"
+        },
+        "body": {
+          "deleted": true,
+          "id": "alice-low"
+        }
+      }
+    },
+    {
+      "name": "it is gone",
+      "operation": "getMonitor",
+      "request": {
+        "method": "GET",
+        "path": "/v1/balance-monitors/alice-low"
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "8"
+        },
+        "body": {
+          "error": {
+            "code": "not_found",
+            "message": "monitor alice-low does not exist",
+            "request_id": "70c3307f752f28fdc8965506"
+          }
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    }
+  ]
+}

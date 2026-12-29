@@ -3406,6 +3406,58 @@ out exactly once. Unit tests against scripted servers check each retry
 rule, the waits, deadlines, errors that are not JSON, and the stream's
 reconnects.
 
+## The client conformance suite
+
+`client/conformance` is shared by every client library: the Go client
+now, and the TypeScript, Python and Java SDKs later. A contract test
+written separately for each library would drift from the others and from
+the server. Here there is one set of fixtures, and each side is checked
+against it.
+
+**Cases.** Each file under `cases/` is a sequence of steps that starts on
+an empty ledger. A step names its `operation` (the spec's `operationId`),
+the request (method, path, query, headers, body, and whether it carries
+the suite's key, none or an unknown one) and the recorded response
+(status, the headers clients act on, body). A step can capture values
+from its response body by JSON pointer, such as a generated transfer ID.
+Later steps refer to them as `{{name}}` in their requests and in their
+expected responses, including inside error messages. `vary` lists the
+pointers whose values change between runs. For those only the JSON type
+is compared, and an RFC 3339 time must stay one.
+
+**Held to the server.** The suite's tests run every case against the API
+on a ledger on disk and compare each response exactly: every member, the
+digits of every number, and the recorded headers, with none extra.
+`-update` rewrites the responses. It runs each case on two fresh servers
+at once, and marks as varying whatever they answered differently, along
+with request IDs, times and captured values. Captured values are written
+as `{{name}}` wherever they recur. A further test checks each step
+against `api/openapi.yaml`: the operation exists, the method and path are
+its own, and each error code is in `ErrorCode`. Together the cases must
+cover every accounts, transfers and monitors operation, health, readiness
+and the journal listing, and twelve error codes. Those twelve are the
+ones a client can get for its own requests from a healthy leader. The
+files must stay in canonical form, so a rewrite's diff shows only what
+changed.
+
+**Held to a client.** `Replay` serves a case. It accepts a request only
+if it is the next step's: same method, path, query, listed headers,
+`Authorization` and body. Bodies are compared as JSON, and a member left
+out because it is empty, or `{}` sent for no body, counts as equal, as it
+does for the server. A replay answers with the recorded response,
+variables expanded to the recorded values. A repeat of the step just
+answered is answered again, so retries pass. Anything else gets a 418
+saying what differed, and `Err` lists those requests and any steps never
+made. The Go client's `TestConformance` makes the typed call for each
+step, with arguments decoded strictly from the fixture's request: a
+member the client's request type lacks fails the test. It then encodes
+the result, or the `*Error` with a batch's results, and compares it with
+the recorded body. It also checks the status, the replayed flag and
+`Ledger-Seq`. The client decodes strictly, so a member the server sends
+that a client type lacks fails too. A replay of each case driven by the
+case's own raw requests must pass, so a failure is the library's, not the
+suite's.
+
 ## The command line
 
 `ledgerctl` (cmd/ledgerctl) is a thin layer over the Go client: each

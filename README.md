@@ -436,6 +436,19 @@ code, request ID and details such as a batch's item and results. Contract
 tests run it against a real server with the first answer to every request
 lost on the way back ([docs/DESIGN.md](docs/DESIGN.md#the-go-client)).
 
+### Client conformance suite
+
+[client/conformance](client/conformance) holds the cases every client
+library runs: JSON files of requests and the responses a real server gave
+them, step by step from an empty ledger. They cover accounts, transfers,
+holds, batches, monitors, authentication and the common error codes. The
+suite's tests run every case against ledgerd on each build, so the
+fixtures cannot drift from the server. A library runs the same cases
+against a replay server, which checks each request on the wire and
+answers with the recorded response; the Go client passes them all. The
+format is documented for libraries in other languages
+([client/conformance/README.md](client/conformance/README.md)).
+
 ### ledgerctl
 
 [cmd/ledgerctl](cmd/ledgerctl) is the command line for operators, built on
@@ -927,6 +940,7 @@ cmd/ledgerd        server entry point and configuration
 bench              head-to-head benchmark script, pinned TigerBeetle and Formance images, results and raw reports
 cmd/histcheck      black-box history checker: concurrent clients over HTTP, SIGKILL and restart at random, every acknowledged transfer exactly once
 client/go          typed Go client: every endpoint, idempotency keys, retries with backoff, the live stream
+client/conformance client conformance suite: request and response fixtures every SDK runs, held to the server
 cmd/ledgerbench    HTTP load generator: open-loop arrivals, latency histograms, workloads, ledgerd, Formance and TigerBeetle targets, Docker runs
 internal/money     currency table, checked arithmetic, exact decimal parsing
 internal/wal       checksummed, hash-chained append-only log in sealed segments: batched append, replay, segment drop, shipping and mirroring

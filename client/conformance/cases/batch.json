@@ -1,0 +1,760 @@
+{
+  "name": "batch",
+  "description": "Atomic batches: a marketplace payout applied whole, and a batch refused whole when one transfer fails.",
+  "steps": [
+    {
+      "name": "open cash",
+      "operation": "createAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts",
+        "headers": {
+          "Idempotency-Key": "open-cash"
+        },
+        "body": {
+          "currency": "USD",
+          "id": "cash",
+          "normal_balance": "debit"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "2"
+        },
+        "body": {
+          "as_of_seq": 0,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "cash",
+          "limits": {
+            "credit": null,
+            "overdraft": null
+          },
+          "non_negative": false,
+          "non_positive": false,
+          "normal_balance": "debit",
+          "status": "open",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "open platform",
+      "operation": "createAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts",
+        "headers": {
+          "Idempotency-Key": "open-platform"
+        },
+        "body": {
+          "currency": "USD",
+          "id": "platform",
+          "non_negative": true,
+          "normal_balance": "credit"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "3"
+        },
+        "body": {
+          "as_of_seq": 0,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "platform",
+          "limits": {
+            "credit": null,
+            "overdraft": 0
+          },
+          "non_negative": true,
+          "non_positive": false,
+          "normal_balance": "credit",
+          "status": "open",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "open seller:1",
+      "operation": "createAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts",
+        "headers": {
+          "Idempotency-Key": "open-seller-1"
+        },
+        "body": {
+          "currency": "USD",
+          "id": "seller:1",
+          "normal_balance": "credit"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "4"
+        },
+        "body": {
+          "as_of_seq": 0,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "seller:1",
+          "limits": {
+            "credit": null,
+            "overdraft": null
+          },
+          "non_negative": false,
+          "non_positive": false,
+          "normal_balance": "credit",
+          "status": "open",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "open seller:2",
+      "operation": "createAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts",
+        "headers": {
+          "Idempotency-Key": "open-seller-2"
+        },
+        "body": {
+          "currency": "USD",
+          "id": "seller:2",
+          "normal_balance": "credit"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "5"
+        },
+        "body": {
+          "as_of_seq": 0,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "seller:2",
+          "limits": {
+            "credit": null,
+            "overdraft": null
+          },
+          "non_negative": false,
+          "non_positive": false,
+          "normal_balance": "credit",
+          "status": "open",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "open fees",
+      "operation": "createAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts",
+        "headers": {
+          "Idempotency-Key": "open-fees"
+        },
+        "body": {
+          "currency": "USD",
+          "id": "fees",
+          "normal_balance": "credit"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "6"
+        },
+        "body": {
+          "as_of_seq": 0,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "fees",
+          "limits": {
+            "credit": null,
+            "overdraft": null
+          },
+          "non_negative": false,
+          "non_positive": false,
+          "normal_balance": "credit",
+          "status": "open",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "fund the platform",
+      "operation": "createTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers",
+        "headers": {
+          "Idempotency-Key": "fund-1"
+        },
+        "body": {
+          "currency": "USD",
+          "postings": [
+            {
+              "account": "cash",
+              "amount": 10000,
+              "direction": "debit"
+            },
+            {
+              "account": "platform",
+              "amount": 10000,
+              "direction": "credit"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "7"
+        },
+        "body": {
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "entries": [
+            {
+              "kind": "posted",
+              "seq": 1
+            }
+          ],
+          "id": "tr_2016c81183f910f81613d2af",
+          "postings": [
+            {
+              "account": "cash",
+              "amount": 10000,
+              "direction": "debit",
+              "posted": 10000,
+              "reversed": 0
+            },
+            {
+              "account": "platform",
+              "amount": 10000,
+              "direction": "credit",
+              "posted": 10000,
+              "reversed": 0
+            }
+          ],
+          "state": "posted"
+        }
+      },
+      "vary": [
+        "/created_at",
+        "/id"
+      ]
+    },
+    {
+      "name": "a payout split between sellers and fees",
+      "operation": "createTransferBatch",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers/batch",
+        "headers": {
+          "Idempotency-Key": "payout-1"
+        },
+        "body": {
+          "transfers": [
+            {
+              "currency": "USD",
+              "postings": [
+                {
+                  "account": "platform",
+                  "amount": 6000,
+                  "direction": "debit"
+                },
+                {
+                  "account": "seller:1",
+                  "amount": 6000,
+                  "direction": "credit"
+                }
+              ],
+              "reference": "payout-1"
+            },
+            {
+              "currency": "USD",
+              "postings": [
+                {
+                  "account": "platform",
+                  "amount": 3500,
+                  "direction": "debit"
+                },
+                {
+                  "account": "seller:2",
+                  "amount": 3500,
+                  "direction": "credit"
+                }
+              ],
+              "reference": "payout-1"
+            },
+            {
+              "currency": "USD",
+              "postings": [
+                {
+                  "account": "platform",
+                  "amount": 500,
+                  "direction": "debit"
+                },
+                {
+                  "account": "fees",
+                  "amount": 500,
+                  "direction": "credit"
+                }
+              ],
+              "reference": "payout-1"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "8"
+        },
+        "body": {
+          "results": [
+            {
+              "status": "created",
+              "transfer": {
+                "created_at": "2030-03-01T09:00:00Z",
+                "currency": "USD",
+                "entries": [
+                  {
+                    "kind": "posted",
+                    "seq": 2
+                  }
+                ],
+                "id": "tr_18ffb1f8576174695e89495a",
+                "postings": [
+                  {
+                    "account": "platform",
+                    "amount": 6000,
+                    "direction": "debit",
+                    "posted": 6000,
+                    "reversed": 0
+                  },
+                  {
+                    "account": "seller:1",
+                    "amount": 6000,
+                    "direction": "credit",
+                    "posted": 6000,
+                    "reversed": 0
+                  }
+                ],
+                "reference": "payout-1",
+                "state": "posted"
+              }
+            },
+            {
+              "status": "created",
+              "transfer": {
+                "created_at": "2030-03-01T09:00:00Z",
+                "currency": "USD",
+                "entries": [
+                  {
+                    "kind": "posted",
+                    "seq": 3
+                  }
+                ],
+                "id": "tr_eb05d98ea886cbf881b0029d",
+                "postings": [
+                  {
+                    "account": "platform",
+                    "amount": 3500,
+                    "direction": "debit",
+                    "posted": 3500,
+                    "reversed": 0
+                  },
+                  {
+                    "account": "seller:2",
+                    "amount": 3500,
+                    "direction": "credit",
+                    "posted": 3500,
+                    "reversed": 0
+                  }
+                ],
+                "reference": "payout-1",
+                "state": "posted"
+              }
+            },
+            {
+              "status": "created",
+              "transfer": {
+                "created_at": "2030-03-01T09:00:00Z",
+                "currency": "USD",
+                "entries": [
+                  {
+                    "kind": "posted",
+                    "seq": 4
+                  }
+                ],
+                "id": "tr_29b9e4c7a9300e77fef0c734",
+                "postings": [
+                  {
+                    "account": "platform",
+                    "amount": 500,
+                    "direction": "debit",
+                    "posted": 500,
+                    "reversed": 0
+                  },
+                  {
+                    "account": "fees",
+                    "amount": 500,
+                    "direction": "credit",
+                    "posted": 500,
+                    "reversed": 0
+                  }
+                ],
+                "reference": "payout-1",
+                "state": "posted"
+              }
+            }
+          ]
+        }
+      },
+      "vary": [
+        "/results/0/transfer/created_at",
+        "/results/0/transfer/id",
+        "/results/1/transfer/created_at",
+        "/results/1/transfer/id",
+        "/results/2/transfer/created_at",
+        "/results/2/transfer/id"
+      ]
+    },
+    {
+      "name": "a batch with one transfer too many is refused whole",
+      "operation": "createTransferBatch",
+      "request": {
+        "method": "POST",
+        "path": "/v1/transfers/batch",
+        "headers": {
+          "Idempotency-Key": "payout-2"
+        },
+        "body": {
+          "transfers": [
+            {
+              "currency": "USD",
+              "postings": [
+                {
+                  "account": "cash",
+                  "amount": 100,
+                  "direction": "debit"
+                },
+                {
+                  "account": "platform",
+                  "amount": 100,
+                  "direction": "credit"
+                }
+              ]
+            },
+            {
+              "currency": "USD",
+              "postings": [
+                {
+                  "account": "platform",
+                  "amount": 999999,
+                  "direction": "debit"
+                },
+                {
+                  "account": "seller:1",
+                  "amount": 999999,
+                  "direction": "credit"
+                }
+              ]
+            },
+            {
+              "currency": "USD",
+              "postings": [
+                {
+                  "account": "platform",
+                  "amount": 1,
+                  "direction": "debit"
+                },
+                {
+                  "account": "fees",
+                  "amount": 1,
+                  "direction": "credit"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 422,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "9"
+        },
+        "body": {
+          "error": {
+            "code": "limit_exceeded",
+            "item": 1,
+            "message": "transfers[1]: account platform may not go negative: available balance would be -999899",
+            "request_id": "61b6976dc163e14be4031b37"
+          },
+          "results": [
+            {
+              "status": "not_applied"
+            },
+            {
+              "error": {
+                "code": "limit_exceeded",
+                "message": "transfers[1]: account platform may not go negative: available balance would be -999899"
+              },
+              "status": "failed"
+            },
+            {
+              "status": "not_applied"
+            }
+          ]
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    },
+    {
+      "name": "nothing of it was applied",
+      "operation": "getAccount",
+      "request": {
+        "method": "GET",
+        "path": "/v1/accounts/platform"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "9"
+        },
+        "body": {
+          "as_of_seq": 4,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 10000,
+            "debits_pending": 0,
+            "debits_posted": 10000,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "platform",
+          "limits": {
+            "credit": null,
+            "overdraft": 0
+          },
+          "non_negative": true,
+          "non_positive": false,
+          "normal_balance": "credit",
+          "status": "open",
+          "version": 4
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "the payout's transfers",
+      "operation": "listTransfers",
+      "request": {
+        "method": "GET",
+        "path": "/v1/transfers",
+        "query": {
+          "reference": "payout-1"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "9"
+        },
+        "body": {
+          "as_of_seq": 4,
+          "has_more": false,
+          "transfers": [
+            {
+              "created_at": "2030-03-01T09:00:00Z",
+              "currency": "USD",
+              "entries": [
+                {
+                  "kind": "posted",
+                  "seq": 2
+                }
+              ],
+              "id": "tr_18ffb1f8576174695e89495a",
+              "postings": [
+                {
+                  "account": "platform",
+                  "amount": 6000,
+                  "direction": "debit",
+                  "posted": 6000,
+                  "reversed": 0
+                },
+                {
+                  "account": "seller:1",
+                  "amount": 6000,
+                  "direction": "credit",
+                  "posted": 6000,
+                  "reversed": 0
+                }
+              ],
+              "reference": "payout-1",
+              "state": "posted"
+            },
+            {
+              "created_at": "2030-03-01T09:00:00Z",
+              "currency": "USD",
+              "entries": [
+                {
+                  "kind": "posted",
+                  "seq": 3
+                }
+              ],
+              "id": "tr_eb05d98ea886cbf881b0029d",
+              "postings": [
+                {
+                  "account": "platform",
+                  "amount": 3500,
+                  "direction": "debit",
+                  "posted": 3500,
+                  "reversed": 0
+                },
+                {
+                  "account": "seller:2",
+                  "amount": 3500,
+                  "direction": "credit",
+                  "posted": 3500,
+                  "reversed": 0
+                }
+              ],
+              "reference": "payout-1",
+              "state": "posted"
+            },
+            {
+              "created_at": "2030-03-01T09:00:00Z",
+              "currency": "USD",
+              "entries": [
+                {
+                  "kind": "posted",
+                  "seq": 4
+                }
+              ],
+              "id": "tr_29b9e4c7a9300e77fef0c734",
+              "postings": [
+                {
+                  "account": "platform",
+                  "amount": 500,
+                  "direction": "debit",
+                  "posted": 500,
+                  "reversed": 0
+                },
+                {
+                  "account": "fees",
+                  "amount": 500,
+                  "direction": "credit",
+                  "posted": 500,
+                  "reversed": 0
+                }
+              ],
+              "reference": "payout-1",
+              "state": "posted"
+            }
+          ]
+        }
+      },
+      "vary": [
+        "/transfers/0/created_at",
+        "/transfers/0/id",
+        "/transfers/1/created_at",
+        "/transfers/1/id",
+        "/transfers/2/created_at",
+        "/transfers/2/id"
+      ]
+    }
+  ]
+}
