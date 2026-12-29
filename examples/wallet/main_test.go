@@ -22,9 +22,12 @@ import (
 
 const testToken = "wallet-test-key-0123456789"
 
+const testAdminToken = "wallet-test-admin-token-0123"
+
 // newServer runs the real API on a ledger on disk, with the webhook
-// dispatcher delivering, as ledgerd does.
-func newServer(t *testing.T) string {
+// dispatcher delivering, as ledgerd does. configure, when given, changes
+// the API's configuration first.
+func newServer(t *testing.T, configure ...func(*api.Config)) string {
 	t.Helper()
 	log := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	reg := metrics.New()
@@ -41,7 +44,11 @@ func newServer(t *testing.T) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(hooks.Close) // before the ledger closes
-	s, err := api.New(api.Config{Ledger: l, APIKeys: []string{testToken}, Logger: log, Metrics: reg, ReadWait: -1})
+	cfg := api.Config{Ledger: l, APIKeys: []string{testToken}, Logger: log, Metrics: reg, ReadWait: -1}
+	for _, f := range configure {
+		f(&cfg)
+	}
+	s, err := api.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,14 +217,44 @@ func TestWalletFlowFailsWhenTheWebhookLags(t *testing.T) {
 	}
 }
 
+// A key without the admin permission cannot register the webhook, and the
+// run stops before it writes anything.
 func TestWalletFlowRefusedWithoutAdmin(t *testing.T) {
-	url := newServer(t)
-	out, err := runFlow(t, url, "noadmin", nil, "-admin-token", "not-a-key-0123456789")
-	if err == nil || !strings.Contains(err.Error(), "registering the webhook") || !ledgerd.IsCode(err, ledgerd.CodeUnauthenticated) {
+	const narrow = "wallet-test-narrow-key-0123"
+	url := newServer(t, func(c *api.Config) {
+		c.Keys = []api.KeySpec{{ID: "app", Secret: narrow,
+			Permissions: []api.Permission{api.PermRead, api.PermWrite, api.PermReconcile}}}
+	})
+	out, err := runFlow(t, url, "noadmin", nil, "-token", narrow)
+	if err == nil || !strings.Contains(err.Error(), "registering the webhook") || !ledgerd.IsCode(err, ledgerd.CodePermissionDenied) {
 		t.Fatalf("err %v\n%s", err, out)
 	}
 	if _, err := client(t, url).GetAccount(context.Background(), "bank-noadmin"); !ledgerd.IsCode(err, ledgerd.CodeNotFound) {
 		t.Fatalf("the run went on without its webhook: %v", err)
+	}
+}
+
+// With LEDGERD_ADMIN_TOKEN set on the server, as in a container, the API
+// key registers the webhook and the admin token is used only for the
+// invariant check under /v1/admin. Without the token the run fails there,
+// at its last step, and still removes its endpoint.
+func TestWalletFlowWithAdminToken(t *testing.T) {
+	url := newServer(t, func(c *api.Config) { c.AdminToken = testAdminToken })
+	out, err := runFlow(t, url, "tok", nil, "-admin-token", testAdminToken)
+	if err != nil || !strings.Contains(out, "ok: true") || !strings.Contains(out, "Done: run tok") {
+		t.Fatalf("err %v\n%s", err, out)
+	}
+	checkBalances(t, client(t, url), "tok")
+	out, err = runFlow(t, url, "notok", nil)
+	if err == nil || !strings.Contains(err.Error(), "step 8") || !ledgerd.IsCode(err, ledgerd.CodeUnauthenticated) {
+		t.Fatalf("err %v\n%s", err, out)
+	}
+	hooks, err := client(t, url).ListWebhooks(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hooks.Webhooks) != 0 {
+		t.Fatalf("endpoints left behind: %+v", hooks.Webhooks)
 	}
 }
 

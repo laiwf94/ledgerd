@@ -30,10 +30,12 @@
 //
 //	wallet -server http://localhost:8080 -token local-dev-key-0123456
 //
-// -server and -token default to LEDGERD_URL and LEDGERD_API_KEY. Webhooks
-// are an admin endpoint: -admin-token (LEDGERD_ADMIN_TOKEN) is needed when
-// the server has one; without one the server answers only loopback
-// clients. The receiver listens on -listen; when the server reaches this
+// -server and -token default to LEDGERD_URL and LEDGERD_API_KEY. The API
+// key registers the webhook too, so it needs the admin permission, which
+// every key in LEDGERD_API_KEYS has. The invariant check of step 8 is under
+// /v1/admin: -admin-token (LEDGERD_ADMIN_TOKEN) is needed when the server
+// has one; without one the server answers it only for loopback clients,
+// with the API key. The receiver listens on -listen; when the server reaches this
 // program by another address (from a container, say), -hook-url gives the
 // URL to register. Account IDs end with -run (default the time), so the
 // example can run any number of times against one ledger. It exits 1 when
@@ -80,7 +82,7 @@ func parse(args []string) (config, error) {
 	var c config
 	fs.StringVar(&c.server, "server", envOr("LEDGERD_URL", "http://localhost:8080"), "ledgerd's URL")
 	fs.StringVar(&c.token, "token", envOr("LEDGERD_API_KEY", "local-dev-key-0123456"), "API key")
-	fs.StringVar(&c.adminToken, "admin-token", os.Getenv("LEDGERD_ADMIN_TOKEN"), "admin token, for the webhook endpoint (default the API key)")
+	fs.StringVar(&c.adminToken, "admin-token", os.Getenv("LEDGERD_ADMIN_TOKEN"), "admin token, for the invariant check under /v1/admin (default the API key)")
 	fs.StringVar(&c.listen, "listen", "127.0.0.1:0", "address the webhook receiver listens on")
 	fs.StringVar(&c.hookURL, "hook-url", "", "URL the server delivers to (default http://<listen address>/hook)")
 	fs.StringVar(&c.run, "run", strconv.FormatInt(time.Now().Unix(), 10), "suffix of this run's account IDs and references")
@@ -147,7 +149,7 @@ func run(ctx context.Context, args []string, stdout io.Writer, wrap func(http.Ha
 
 	f := &flow{c: c, admin: admin, out: stdout, run: cfg.run, recv: recv, hookWait: cfg.hookWait}
 	hookID := "wallet-" + cfg.run
-	if _, err := admin.CreateWebhook(ctx, ledgerd.WebhookRequest{ID: hookID, URL: hookURL, Secret: secret}); err != nil {
+	if _, err := c.CreateWebhook(ctx, ledgerd.WebhookRequest{ID: hookID, URL: hookURL, Secret: secret}); err != nil {
 		return fmt.Errorf("registering the webhook: %w", err)
 	}
 	// The endpoint goes when the run ends, so runs do not leave behind
@@ -155,7 +157,7 @@ func run(ctx context.Context, args []string, stdout io.Writer, wrap func(http.Ha
 	defer func() {
 		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		if _, derr := admin.DeleteWebhook(dctx, hookID); derr != nil && err == nil {
+		if _, derr := c.DeleteWebhook(dctx, hookID); derr != nil && err == nil {
 			err = fmt.Errorf("removing the webhook: %w", derr)
 		}
 	}()
