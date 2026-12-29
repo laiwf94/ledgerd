@@ -3406,6 +3406,20 @@ out exactly once. Unit tests against scripted servers check each retry
 rule, the waits, deadlines, errors that are not JSON, and the stream's
 reconnects.
 
+**The wallet example.** `examples/wallet` is an application written only
+against the client: a marketplace's wallets topped up in an atomic batch,
+orders held and then captured in full, in part or voided, merchants paid
+out in a batch of pending transfers that the bank settles or rejects, and
+the bank's statement reconciled until no break is left. A webhook
+receiver inside the program applies each delivered entry once to its own
+view of the accounts, which must equal the ledger's balances to the cent
+before the run goes on. Its tests run it against the real API and
+dispatcher, also with every other webhook answer lost. Step 16 of
+`examples/demo.sh` runs it after the curl steps, under its own account
+IDs (`-run w-<run>`), so `TestDemoScript` runs it against the real binary
+twice: built beforehand, and through `go run` as a user without
+`LEDGERD_WALLET` gets it. Each run must leave no webhook endpoint behind.
+
 ## The client conformance suite
 
 `client/conformance` is shared by every client library: the Go client
@@ -3609,6 +3623,20 @@ million transfers in the ledger. Memory grows with the history (about 350
 MB of histcheck's own at that size), so long runs should set `-rate`; the
 default of 200 operations a second keeps a 30-minute run near 360,000
 operations.
+
+**Nightly.** `.github/workflows/nightly.yml` runs histcheck every night
+for 30 minutes against a ledgerd built from main: 8 clients at 500
+operations a second over 10 accounts, a kill every 0.5 to 5 s, 256 KiB
+segments so the log rolls and drops segments under the kills, and the
+date as the seed so a failing night can be run again by hand with the
+same workload (`workflow_dispatch` takes a duration and a seed). A
+3-minute run of the same settings made 83,170 operations through 58 kills
+with recovery under 0.5 s and about 100 MB of histcheck's own memory, so
+a night is near 800,000 operations and 600 kills. The report goes to the
+job summary. A failed run keeps the data directory, the history and the
+checker's log as an artifact for 14 days. `TestNightlyWorkflow` parses
+the job's command line with histcheck's own flag parser, so a renamed or
+tightened flag fails the ordinary CI run instead of the next night.
 
 ## API keys and scopes
 

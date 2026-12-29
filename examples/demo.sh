@@ -3,9 +3,14 @@
 # partial capture, refund), an idempotent retry, a refused overdraft, a
 # reconciliation run, an account's lifecycle (open, fund, freeze, list,
 # raise a limit, close), and a bank's camt.053 statement reconciled against a
-# payout batch net of fees, saved, confirmed and aged until its break closes.
+# payout batch net of fees, saved, confirmed and aged until its break closes;
+# then the wallet example on the Go client (examples/wallet): top-ups, holds,
+# captures, a payout batch, a webhook receiver and a reconciliation.
 #   LEDGERD_URL (default http://localhost:8080), LEDGERD_API_KEY (default local-dev-key-0123456),
-#   LEDGERD_ADMIN_TOKEN (needed for the last step when the server has one, e.g. in Docker)
+#   LEDGERD_ADMIN_TOKEN (needed for the last two steps when the server has one, e.g. in Docker),
+#   LEDGERD_WALLET (a built examples/wallet; default go run, skipped without Go),
+#   LEDGERD_WALLET_LISTEN and LEDGERD_WALLET_HOOK_URL (where the wallet's webhook receiver listens,
+#   and the URL the server reaches it by, when that is not loopback, e.g. from a container)
 set -euo pipefail
 
 URL="${LEDGERD_URL:-http://localhost:8080}"
@@ -268,5 +273,19 @@ call POST /v1/transfers "{\"currency\":\"USD\",\"reference\":\"bank-charge-$RUN\
 reconcile_camt | sed '$d' | grep -E 'bk4-|saved run'
 aging
 
-echo "16. Invariants"
+echo "16. The wallet example on the Go client: a marketplace's day, checked by its own webhook receiver"
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+wallet_args=(-server "$URL" -token "$KEY" -run "w-$RUN")  # its own accounts: bank-w-$RUN, alice-w-$RUN, ...
+[[ -z ${LEDGERD_ADMIN_TOKEN:-} ]] || wallet_args+=(-admin-token "$LEDGERD_ADMIN_TOKEN")
+[[ -z ${LEDGERD_WALLET_LISTEN:-} ]] || wallet_args+=(-listen "$LEDGERD_WALLET_LISTEN")
+[[ -z ${LEDGERD_WALLET_HOOK_URL:-} ]] || wallet_args+=(-hook-url "$LEDGERD_WALLET_HOOK_URL")
+if [[ -n ${LEDGERD_WALLET:-} ]]; then
+  "$LEDGERD_WALLET" "${wallet_args[@]}" | sed -e '/^$/d' -e 's/^/   /'
+elif command -v go > /dev/null; then
+  (cd "$here/.." && go run ./examples/wallet "${wallet_args[@]}") | sed -e '/^$/d' -e 's/^/   /'
+else
+  echo "   skipped: Go is not installed (set LEDGERD_WALLET to a built examples/wallet)"
+fi
+
+echo "17. Invariants"
 curl -sS "$URL/v1/admin/invariants" -H "Authorization: Bearer ${LEDGERD_ADMIN_TOKEN:-$KEY}" | field "['ok']" | sed 's/^/   ok: /'

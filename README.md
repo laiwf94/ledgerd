@@ -227,7 +227,8 @@ $ LEDGERD_DATA_DIR=./data go run ./cmd/ledgerd    # omit LEDGERD_DATA_DIR to kee
 $ ./examples/demo.sh                              # card payment, refund, retry, overdraft, reconciliation,
                                                   # then open, fund, freeze, list, raise a limit, close,
                                                   # then a camt.053 payout statement with fees: batch,
-                                                  # near-match, review, aging, closing the break
+                                                  # near-match, review, aging, closing the break,
+                                                  # then the wallet example on the Go client
 ```
 
 Or with Docker (data in a volume; set an admin token, since requests from the
@@ -239,6 +240,14 @@ $ docker run -p 8080:8080 -v ledgerd-data:/data -e LEDGERD_API_KEYS=local-dev-ke
     -e LEDGERD_ADMIN_TOKEN=local-admin-token-0123 ledgerd
 $ LEDGERD_ADMIN_TOKEN=local-admin-token-0123 ./examples/demo.sh
 ```
+
+Step 16 of the demo runs [`examples/wallet`](examples/wallet/main.go) with
+`go run` (or `LEDGERD_WALLET`, a built copy), and skip it without Go. Its
+webhook receiver listens on loopback. A server in a container reaches it
+on the host after `--add-host=host.docker.internal:host-gateway` on
+`docker run` and
+`LEDGERD_WALLET_LISTEN=0.0.0.0:9090 LEDGERD_WALLET_HOOK_URL=http://host.docker.internal:9090/hook`
+for the demo.
 
 To check a data directory while the server is stopped (a backup or a copy works too):
 
@@ -698,7 +707,8 @@ paid out in a batch of pending transfers the bank settles or rejects, a
 webhook receiver whose own view of every account must equal the ledger's
 balances to the cent, and the bank's statement reconciled until it has no
 breaks. Its tests run it against the real API with the dispatcher
-delivering, including with every other webhook answer lost:
+delivering, including with every other webhook answer lost, and
+`examples/demo.sh` runs it as its step 16:
 
 ```console
 $ go run ./examples/wallet -server http://localhost:8080 -token "$KEY"
@@ -771,7 +781,7 @@ also gives `seq`, `min_seq` and `lag_records`.
 | Snapshots | A snapshot plus the log after it must rebuild exactly the state (accounts, history rows, transfers, journal, expiries, idempotency results) that replaying the whole log does, across random workloads, crashes mid-snapshot, concurrent load and dropped log segments. A snapshot cut at every byte or with a flipped bit in any byte is refused, and recovery falls back to an older snapshot or the log. |
 | Segments | Every byte of a sealed segment is cut and bit-flipped and must be refused; a missing, unlisted or out-of-order segment and a damaged manifest stop startup; a crash at each step of sealing, dropping and adopting an old single-file log reopens to exactly the acknowledged records. The reference-model test runs with segments of 256 bytes to 4 KiB, so it rolls and drops segments and crashes across them. |
 | Kill and restore | The real binary is loaded by 8 concurrent clients and killed with `SIGKILL` three times, each time once it has written a snapshot and dropped segments. Its directory is copied, `ledgerd verify` must pass on the copy, and the next server runs on the copy: every acknowledged request resent with its key must replay its original answer, every balance must equal the acknowledged history, and after a clean stop the copy verifies as sound and restarts to the same balances. |
-| History checker | `cmd/histcheck` is a black-box checker: it runs the real binary, drives it over HTTP with concurrent clients making moves, holds, posts, voids and reversals, each with its own `Idempotency-Key` and resent with it after a lost answer, and kills the server with `SIGKILL` at random moments. After a final kill and restart, every acknowledged transfer must exist exactly once under the ID it was acknowledged with, in the state its history allows; an unanswered one at most once; a refused one not at all; no transfer may exist that no client asked for; every balance must equal the sum of its transfers; the server's invariant check must pass; and after a clean stop `ledgerd verify` must find the directory sound. The tests run it against the real binary under kills every 200 to 600 ms, and against a server with no data directory, which it must fail for lost writes. |
+| History checker | `cmd/histcheck` is a black-box checker: it runs the real binary, drives it over HTTP with concurrent clients making moves, holds, posts, voids and reversals, each with its own `Idempotency-Key` and resent with it after a lost answer, and kills the server with `SIGKILL` at random moments. After a final kill and restart, every acknowledged transfer must exist exactly once under the ID it was acknowledged with, in the state its history allows; an unanswered one at most once; a refused one not at all; no transfer may exist that no client asked for; every balance must equal the sum of its transfers; the server's invariant check must pass; and after a clean stop `ledgerd verify` must find the directory sound. The tests run it against the real binary under kills every 200 to 600 ms, and against a server with no data directory, which it must fail for lost writes. Every night CI runs it for 30 minutes at 500 operations a second with a kill every 0.5 to 5 s (`.github/workflows/nightly.yml`), and keeps the data directory and the history when it fails. |
 | Richer transfers end to end | Against the real binary: a marketplace payout split in one batch with a balancing sweep of the remainder, and an over-promised payout refused at its third transfer with nothing applied; a hotel hold that grows, is refused an upgrade past the card, is extended and is posted for less at checkout; a USD to EUR conversion with a fee, and the same conversion off the rate refused. The same three run under load from 6 clients (two converting only) while the server is killed with `SIGKILL` twice, with batches and conversions in flight. On each restored copy `ledgerd verify` must pass, every acknowledged request must replay its answer byte for byte, every balance must equal the acknowledged requests, debits must equal credits in each currency, and every conversion through the exchange accounts must be whole: one entry, both currencies, the rate. |
 | Online backups | Backups are taken while four writers commit, with snapshots, segment rolls and drops happening during each copy. Every backup must match its manifest file by file (length, CRC-32C, SHA-256), verify as sound, open at exactly its manifest's last record with every invariant holding, and hold each writer's transfers up to a point: no fewer than the previous backup, no more than had been acknowledged when it finished. Followers, ledgers without snapshots, existing targets, in-memory ledgers and cancelled backups are covered too. |
 | Backup targets | A resumable PUT receiver in the tests fails on purpose (503s, 429 with `Retry-After`, connections cut halfway through a body, chunks half kept). Every upload must arrive byte for byte with `backup.json` last, resume a half-sent file from what the receiver holds, send nothing again for files it holds, replace a different file under the name, wait with capped doubling backoff and read at most a chunk more per failure; it gives up after the retry budget, at once on 403 or a wrong digest, and before sending when a staged file does not match its manifest. A real backup uploaded through a failing receiver verifies and opens at its last record. |
@@ -796,7 +806,7 @@ also gives `seq`, `min_seq` and `lag_records`.
 | Export | Exports in both formats read back to exactly the entries written (no lines, several lines, two currencies, an FX source with a comma, quotes and a newline). Every cut and every flipped bit of a signed export is reported as damaged; a manifest rebuilt and signed with another key, or claiming the trusted key, is refused; out-of-order, repeated, out-of-period and past-the-head entries, wrong counts and a changed CSV header are each reported, and damage is narrowed to the span between two checkpoints. Live heap stays flat (under 10 KiB of growth) across a 110 MiB export. Over HTTP the export equals the journal feed line for line, a client that stops reading is cut off with no manifest while commits carry on, and `ledgerd verify-export` returns its exit codes against files from the real binary, whose key survives a restart. |
 | Reconciliation | The amount-and-date pass is compared with a maximum bipartite matching on random inputs, with and without a tolerance. Whole reports, with exact, batch and near-matches by reference and by date, mismatches and ambiguity counts, must equal those of a naive model that scans everything and tries every subset, on 30,000 random statements; the one-to-one matches in them must never exceed a maximum matching of what batches leave. A worst case of 10,000 lines against 100,000 identical movements must stay fast. The batch search is compared with an exhaustive subset count on random sets, must give the same report for shuffled inputs, and must stay within its step budget on statements built so that no subset ever fits. |
 | Parsers | Go fuzzing of the decimal amount parser, the log reader, the CSV and camt.053 statement parsers, the export verifier, the transfer, freeze, close and limit endpoints, and the listing and feed query strings with every cursor and position they return followed: accepted input round-trips; nothing returns a 500, breaks an invariant or an index, and no walk repeats an item or fails to end. |
-| API | Every endpoint and error code over real HTTP, a full card-payment flow, auth and admin rules, body limits, timeouts and request IDs. `examples/demo.sh` runs in CI against the real binary, twice and across a restart, and every step's outcome is checked (each refusal with its error code), including a camt.053 statement reconciled as a payout batch, a fee near-match and a break that closes once booked; the saved runs must survive the restart, followed by `ledgerd verify` on the data directory. |
+| API | Every endpoint and error code over real HTTP, a full card-payment flow, auth and admin rules, body limits, timeouts and request IDs. `examples/demo.sh` runs in CI against the real binary, twice and across a restart, and every step's outcome is checked (each refusal with its error code), including a camt.053 statement reconciled as a payout batch, a fee near-match and a break that closes once booked, and the wallet example (built beforehand in one run, through `go run` in the other) ending with its webhook receiver agreeing with the ledger and no endpoint left behind; the saved runs must survive the restart, followed by `ledgerd verify` on the data directory. |
 | Replication and failover | A leader and a follower run as processes: the leader is killed mid-batch, restarted under stale clients while its follower is partitioned off, and the follower is promoted; every acknowledged request must replay on the new leader and the old leader must accept nothing after the fence. Catch-up is checked with responses cut at random bytes, and every metric the example Prometheus rules name is read from a running pair. `examples/replication/drill.sh` runs a leader and two followers in Docker Compose in CI: read-your-writes on both followers, a promotion under a writing client, the cluster rebuilt around the new leader and checked node by node. |
 | Concurrency | The whole suite runs under the race detector in CI. |
 
@@ -822,7 +832,9 @@ PASS: 631849 operations by seed 20261228 over 3m29.881s, 53 kills (longest recov
 
 It exits 0 when the history checks out and 1 when it does not, keeping the
 data directory and listing every violation; see
-[docs/DESIGN.md](docs/DESIGN.md#the-history-checker).
+[docs/DESIGN.md](docs/DESIGN.md#the-history-checker). CI runs it every
+night for 30 minutes (about 800,000 operations through some 600 kills),
+seeded with the date, and on demand with another duration or seed.
 
 ## Numbers
 
@@ -931,13 +943,16 @@ plain process).
 The design notes in [docs/DESIGN.md](docs/DESIGN.md) cover the data model,
 the writer and group commit, the log format and recovery, idempotency,
 reconciliation, the invariants, the reference-model test, limits, security,
-the on-disk formats and what would change to run this across many machines.
+the OpenAPI contract, the Go client, the conformance suite, ledgerctl, the
+history checker, the on-disk formats and what would change to run this across many machines.
 Changes are listed in [CHANGELOG.md](CHANGELOG.md). The code is laid
 out as follows:
 
 ```text
 cmd/ledgerd        server entry point and configuration
 bench              head-to-head benchmark script, pinned TigerBeetle and Formance images, results and raw reports
+cmd/ledgerctl      command line for operators over the Go client: accounts, transfers, reconciliation, backups, replication, verify
+api/openapi.yaml   OpenAPI 3.1 description of every endpoint and error code, held to the server by a test
 cmd/histcheck      black-box history checker: concurrent clients over HTTP, SIGKILL and restart at random, every acknowledged transfer exactly once
 client/go          typed Go client: every endpoint, idempotency keys, retries with backoff, the live stream
 client/conformance client conformance suite: request and response fixtures every SDK runs, held to the server

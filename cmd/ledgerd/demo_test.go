@@ -17,9 +17,11 @@ import (
 // TestDemoScript runs examples/demo.sh against the real binary, twice and
 // across a restart, as the README tells users to, then checks the data
 // directory offline. The script is the end-to-end walk through every
-// account feature over HTTP, so it must not drift from the API.
+// account feature over HTTP, so it must not drift from the API. Its
+// wallet step runs examples/wallet: built beforehand in the first run, and
+// with go run, as a user without LEDGERD_WALLET gets it, in the second.
 func TestDemoScript(t *testing.T) {
-	for _, tool := range []string{"bash", "curl", "python3"} {
+	for _, tool := range []string{"bash", "curl", "python3", "go"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			if os.Getenv("CI") != "" {
 				t.Fatalf("%s is needed to run examples/demo.sh: %v", tool, err)
@@ -31,13 +33,19 @@ func TestDemoScript(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := filepath.Join(t.TempDir(), "data")
+	tmp := t.TempDir()
+	dir := filepath.Join(tmp, "data")
+	wallet := filepath.Join(tmp, "wallet")
+	if out, err := exec.Command("go", "build", "-o", wallet, "../../examples/wallet").CombinedOutput(); err != nil {
+		t.Fatalf("go build examples/wallet: %v\n%s", err, out)
+	}
 
-	run := func(base, suffix string) string {
+	run := func(base, suffix, walletBin string) string {
 		t.Helper()
 		cmd := exec.Command("bash", script)
 		cmd.Env = append(os.Environ(), "LEDGERD_URL="+base, "LEDGERD_API_KEY="+key,
-			"LEDGERD_DEMO_RUN="+suffix, "LEDGERD_ADMIN_TOKEN=")
+			"LEDGERD_DEMO_RUN="+suffix, "LEDGERD_ADMIN_TOKEN=", "LEDGERD_WALLET="+walletBin,
+			"LEDGERD_WALLET_LISTEN=", "LEDGERD_WALLET_HOOK_URL=")
 		var out, errOut bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &out, &errOut
 		done := make(chan error, 1)
@@ -102,7 +110,22 @@ func TestDemoScript(t *testing.T) {
 			"   matched           bk4-" + s + "    -2.50 -> 1 movement by amount_date",
 			"matches 4 (near 1), proposed 4, breaks 0",
 			"   open breaks on operating-" + s + ": 0",
-			"16. Invariants",
+			"16. The wallet example",
+			"   Webhook wallet-w-" + s + " delivers the journal to http://127.0.0.1:",
+			"   1. Open the accounts",
+			"   atlas    80.00 from bob refused: limit_exceeded",
+			"   novels   captured 90.00 of 120.00, the rest released: posted",
+			"   lunch    cancelled, the hold voided: voided",
+			"   florist     24.50 rejected by the bank, voided: back in the wallet",
+			"   8 accounts agree with the ledger through entry ",
+			"   matched          bk-payout-w-" + s,
+			" by reference_batch",
+			"   not in ledger:   bk-charge-w-" + s,
+			"   run recon-w-" + s + " saved and confirmed: 4 matches confirmed, 0 breaks",
+			"   8. Invariants",
+			"   ok: true",
+			"   Done: run w-" + s,
+			"17. Invariants",
 			"   ok: True",
 		}
 	}
@@ -123,13 +146,13 @@ func TestDemoScript(t *testing.T) {
 	}
 
 	p := spawn(t, dir)
-	check(run(p.base, "first"), "first")
+	check(run(p.base, "first", wallet), "first")
 	p.stop(t)
 
 	// A second run on the restarted server works on its own accounts and
 	// sees the first run's closed account still closed.
 	p = spawn(t, dir)
-	check(run(p.base, "second"), "second")
+	check(run(p.base, "second", ""), "second")
 	if _, err := send(p.base, "POST", "/v1/accounts/acme-first/unfreeze", `{}`, ""); err == nil ||
 		!strings.Contains(err.Error(), ": 409 ") || !strings.Contains(err.Error(), "account_closed") {
 		t.Fatalf("unfreezing the first run's closed account after a restart: %v", err)
@@ -163,6 +186,16 @@ func TestDemoScript(t *testing.T) {
 	getJSON(t, p.base, "/v1/reconciliations/breaks/aging", &aging)
 	if aging.OpenBreaks != 0 {
 		t.Fatalf("%d open breaks after both demo runs closed theirs", aging.OpenBreaks)
+	}
+	// Each wallet run removes its webhook endpoint when it is done.
+	var hooks struct {
+		Webhooks []struct {
+			ID string `json:"id"`
+		} `json:"webhooks"`
+	}
+	getJSON(t, p.base, "/v1/webhooks", &hooks)
+	if len(hooks.Webhooks) != 0 {
+		t.Fatalf("webhook endpoints left behind by the wallet runs: %+v", hooks.Webhooks)
 	}
 	p.stop(t)
 

@@ -8,6 +8,114 @@ current formats.
 
 ## Unreleased
 
+### Client ecosystem: OpenAPI, Go client, CLI and history checker (#33)
+
+#### Added
+
+- `api/openapi.yaml` describes every endpoint, request and response
+  field, query parameter and error code in OpenAPI 3.1. Tests hold it to
+  the server: they fail on any route, field, parameter or code the spec
+  lacks or the server does not have. They use a test observer of decoded
+  bodies and JSON responses, reflection over the Go types, validation of
+  real responses, probing for query parameters and `go/ast` for error
+  codes.
+- A typed Go client in `client/go` for every endpoint, on the standard
+  library alone:
+  - every keyed write gets a generated `Idempotency-Key` (or the
+    caller's, `WithIdempotencyKey`) that every attempt reuses;
+  - lost answers, timeouts, 5xx and retryable codes are retried with
+    capped, jittered doubling backoff that honours `Retry-After` and stops
+    at the context's deadline (30 s for a call without one). Webhook,
+    replication and admin writes are retried only when they cannot have
+    run;
+  - read-your-writes through `min_seq` (`WithReadYourWrites`), typed
+    errors (`*ledgerd.Error` with the code, request ID and details),
+    iterators over every page, and `StreamEntries`, which follows the live
+    journal and resumes with `Last-Event-ID`.
+- `ledgerctl` (`cmd/ledgerctl`), the command line for operators over the
+  Go client: `status`, accounts, transfers, statements, reconciliation,
+  backups, replication segments, fencing and promotion, `verify` (on the
+  server, or an export offline) and `export`, which keeps a download only
+  if it verifies against the server's key. Output is a table or, with
+  `-o json`, exactly the API's JSON. `-key` sets the `Idempotency-Key` so
+  a command run again after a lost terminal moves money once. Exit codes:
+  0 done, 1 refused or a check failed, 2 bad usage, 3 no answer from the
+  API.
+- `cmd/histcheck`, a black-box history checker. It runs the real binary,
+  drives it over HTTP with concurrent clients making keyed moves, holds,
+  posts, voids and reversals, and kills it with `SIGKILL` at random. After
+  a final kill and restart, every acknowledged transfer must exist exactly
+  once, an unanswered one at most once and a refused one not at all. No
+  transfer may exist that no client asked for, every balance must equal
+  its transfers, the invariant check must pass, and `ledgerd verify` must
+  find the directory sound after a clean stop. Exit codes 0 to 3; `-seed`,
+  `-history` and `-json`.
+- A nightly CI job (`.github/workflows/nightly.yml`) runs histcheck for
+  30 minutes: 8 clients at 500 operations a second, a kill every 0.5 to
+  5 s, 256 KiB segments and the date as the seed. The report goes to the
+  job summary, and a failed run keeps its data directory, history and log
+  as an artifact. It can also be started by hand with another duration or
+  seed.
+- `examples/wallet`, a wallet and payout application on the Go client:
+  top-ups in an atomic batch, orders held then captured in full, in part
+  or voided, merchant payouts as a batch of pending transfers the bank
+  settles or rejects, a signed webhook receiver whose own view of every
+  account must equal the ledger to the cent, and the bank statement
+  reconciled until no break is left.
+- `client/conformance`, the conformance suite every client library runs:
+  six cases of requests and recorded responses from an empty ledger
+  (accounts, transfers, holds, batches, monitors, authentication). They
+  cover every accounts, transfers and monitors operation and twelve error
+  codes, with a replay server that checks each request on the wire. The
+  format is documented for libraries in other languages.
+
+#### Changed
+
+- `examples/demo.sh` runs the wallet example as step 16 (invariants are
+  now step 17): a built copy from `LEDGERD_WALLET`, otherwise `go run`, and
+  skipped without Go. `LEDGERD_WALLET_LISTEN` and `LEDGERD_WALLET_HOOK_URL`
+  let a server in a container reach its webhook receiver.
+
+#### Fixed
+
+- `examples/wallet` registered its webhook with the admin token, which
+  only `/v1/admin` takes, so it was refused (401) by any server with
+  `LEDGERD_ADMIN_TOKEN` set, as in the Docker setup. The API key, which
+  needs the `admin` permission, now registers it; the admin token is used
+  only for the invariant check. Found by running the demo against the
+  container.
+- The spec left `Idempotency-Key` out on the saved reconciliation and the
+  three webhook writes, although the server keeps their results under the
+  key. Found by the Go client's contract tests.
+- `TestAlertsMatchTheJournal` used random transfer IDs, so its seeded
+  workload varied between runs and sometimes crossed the monitors fewer
+  than the 20 times the test asks for (#103). It now uses sequential IDs.
+
+#### Tests
+
+- The client's contract tests call all 49 operations on a real server
+  with the first answer to every request lost on the way back; each keyed
+  write must come back as a replay of its first run. Eight clients make
+  320 transfers while every third write's answer is lost, and every
+  balance, version and the transfer count must come out exactly once.
+- Every `ledgerctl` command runs against the real API on a ledger on
+  disk, in both output formats, including a promotion and a fence, and the
+  paths where `export` keeps a bad download out of place (#102).
+- histcheck's checker is broken 23 ways a faulty server could break a
+  history, and must name each. End to end it must pass under kills every
+  200 to 600 ms, and must fail a server with no data directory for lost
+  writes. `TestNightlyWorkflow` parses the nightly job's command line with
+  histcheck's own flags.
+- The conformance cases run against a real server on every build, against
+  the spec and against a fresh recording, and the Go client passes them
+  all.
+- The wallet example runs against the real API and dispatcher, also with
+  every other webhook answer lost, against a server with an admin token,
+  and with a key lacking the `admin` permission, which must stop it before
+  it writes anything. `TestDemoScript` runs it as part of the
+  demo against the real binary twice, built and through `go run`, and
+  requires that no webhook endpoint is left behind.
+
 ### Backups, point-in-time restore and observability (#32)
 
 #### Added
