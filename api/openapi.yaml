@@ -46,6 +46,8 @@ tags:
     description: The journal of entries, as pages, a live stream and signed exports.
   - name: monitors
     description: Balance monitors and the alerts they raise.
+  - name: periods
+    description: Accounting periods, closed by value date.
   - name: reconciliation
     description: Matching bank statements against the ledger, and reviewing the result.
   - name: webhooks
@@ -189,6 +191,21 @@ paths:
           in: query
           description: The account as of this journal position, rather than now.
           schema: {type: integer, minimum: 0}
+        - name: recorded_at
+          in: query
+          description: >-
+            The account as the ledger held it at this time (an RFC 3339 time,
+            or a date for its first instant UTC), rather than now. Not with
+            as_of_seq.
+          schema: {type: string}
+        - name: effective_at
+          in: query
+          description: >-
+            Count only the entries effective by this time (an RFC 3339 time,
+            or a date for its first instant UTC), of those recorded as of
+            as_of_seq or recorded_at: the as-effective side of a
+            bi-temporal read.
+          schema: {type: string}
         - $ref: "#/components/parameters/MinSeq"
       responses:
         "200":
@@ -671,7 +688,7 @@ paths:
               x-item-schema: {$ref: "#/components/schemas/ExportLine"}
             text/csv:
               schema: {type: string}
-              x-csv-header: seq,time,kind,transfer_id,entry_currency,line,account,direction,currency,posted,pending,expires_at,fx_base,fx_quote,fx_rate,fx_source,fx_quoted_at
+              x-csv-header: seq,time,kind,transfer_id,entry_currency,line,account,direction,currency,posted,pending,expires_at,fx_base,fx_quote,fx_rate,fx_source,fx_quoted_at,effective_at,value_date,adjusted_from
         default: {$ref: "#/components/responses/Error"}
   /v1/export/key:
     get:
@@ -864,6 +881,53 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/AlertPage"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/periods:
+    get:
+      operationId: listPeriods
+      summary: List closed periods
+      description: Every close, oldest first, and the first value date of the open period.
+      tags: [periods]
+      x-permission: read
+      parameters:
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          description: The closes.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/PeriodList"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/periods/close:
+    post:
+      operationId: closePeriod
+      summary: Close the periods through a day
+      description: >-
+        Closes every value date through a day that has ended (UTC). From
+        then on an entry dated into a closed period is refused with
+        period_closed, or moved to the first open day when it asks for
+        next_open_period. Periods close only forward. Needs a key for the
+        whole ledger.
+      tags: [periods]
+      x-permission: admin
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ClosePeriodRequest"}
+      responses:
+        "200":
+          description: The close.
+          headers:
+            Ledger-Seq: {$ref: "#/components/headers/LedgerSeq"}
+            Idempotent-Replayed:
+              description: true when the answer is a stored result.
+              schema: {type: string}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Period"}
         default: {$ref: "#/components/responses/Error"}
   /v1/reconciliations:
     get:
@@ -1344,6 +1408,7 @@ components:
         - unavailable
         - account_frozen
         - account_closed
+        - period_closed
         - resource_exhausted
         - read_only
         - fenced
@@ -1492,6 +1557,12 @@ components:
         as_of_seq:
           type: integer
           description: The journal position the balance reflects.
+        effective_at:
+          type: string
+          format: date-time
+          description: >-
+            Set on a bi-temporal read: the balance counts only the entries
+            through as_of_seq that are effective by this time.
         children:
           type: integer
           description: How many accounts name this one as their parent.
@@ -1658,6 +1729,16 @@ components:
         balance_credit:
           type: boolean
           description: Move no more than the credit account can take within its limits.
+        effective_at:
+          type: string
+          format: date-time
+          description: When a single-phase transfer is effective; by default when it is recorded.
+        value_date:
+          $ref: "#/components/schemas/Day"
+          description: The day the entry belongs to in the books; by default effective_at's UTC day.
+        next_open_period:
+          type: boolean
+          description: Move an entry dated into a closed period to the first open day instead of refusing it.
     TransferState:
       type: string
       enum: [pending, posted, voided, expired]
@@ -1726,6 +1807,14 @@ components:
           type: array
           description: The journal entries that made the transfer what it is.
           items: {$ref: "#/components/schemas/EntryRef"}
+        effective_at:
+          type: string
+          format: date-time
+          description: The dates of the entry that created the transfer, set with value_date when they are not the defaults (effective when recorded, on that time's UTC day).
+        value_date: {$ref: "#/components/schemas/Day"}
+        adjusted_from:
+          $ref: "#/components/schemas/Day"
+          description: Set on an entry moved into the open period, the value date it asked for.
     TransferPage:
       type: object
       additionalProperties: false
@@ -1814,6 +1903,16 @@ components:
           items: {$ref: "#/components/schemas/PartialAmount"}
         reference: {type: string}
         metadata: {$ref: "#/components/schemas/Metadata"}
+        effective_at:
+          type: string
+          format: date-time
+          description: When the reversal is effective; by default when it is recorded.
+        value_date:
+          $ref: "#/components/schemas/Day"
+          description: The day the entry belongs to in the books; by default effective_at's UTC day.
+        next_open_period:
+          type: boolean
+          description: Move an entry dated into a closed period to the first open day instead of refusing it.
     Line:
       type: object
       additionalProperties: false
@@ -1841,6 +1940,14 @@ components:
           items: {$ref: "#/components/schemas/Line"}
         expires_at: {type: string, format: date-time, description: "The new timeout of an extend_pending entry."}
         fx: {$ref: "#/components/schemas/FX"}
+        effective_at:
+          type: string
+          format: date-time
+          description: Set with value_date when the dates are not the defaults (effective when recorded, on that time's UTC day).
+        value_date: {$ref: "#/components/schemas/Day"}
+        adjusted_from:
+          $ref: "#/components/schemas/Day"
+          description: Set on an entry moved into the open period, the value date it asked for.
     FeedEntry:
       type: object
       additionalProperties: false
@@ -1858,9 +1965,53 @@ components:
           items: {$ref: "#/components/schemas/Line"}
         expires_at: {type: string, format: date-time}
         fx: {$ref: "#/components/schemas/FX"}
+        effective_at:
+          type: string
+          format: date-time
+          description: Set with value_date when the dates are not the defaults (effective when recorded, on that time's UTC day).
+        value_date: {$ref: "#/components/schemas/Day"}
+        adjusted_from:
+          $ref: "#/components/schemas/Day"
+          description: Set on an entry moved into the open period, the value date it asked for.
         alerts:
           type: array
           items: {$ref: "#/components/schemas/BalanceAlert"}
+    Day:
+      type: string
+      format: date
+      description: A calendar day, YYYY-MM-DD.
+    ClosePeriodRequest:
+      type: object
+      additionalProperties: false
+      required: [through]
+      properties:
+        through:
+          $ref: "#/components/schemas/Day"
+          description: The last day to close; it must have ended (UTC) and be later than the last day closed.
+        reason: {type: string}
+    Period:
+      type: object
+      additionalProperties: false
+      required: [through, closed_at, seq]
+      properties:
+        through: {$ref: "#/components/schemas/Day"}
+        reason: {type: string}
+        closed_at: {type: string, format: date-time}
+        seq:
+          type: integer
+          description: The journal head when the period closed; every later entry is dated after it.
+    PeriodList:
+      type: object
+      additionalProperties: false
+      required: [closed, as_of_seq]
+      properties:
+        closed:
+          type: array
+          items: {$ref: "#/components/schemas/Period"}
+        open_from:
+          $ref: "#/components/schemas/Day"
+          description: The first value date of the open period, once a period has closed.
+        as_of_seq: {type: integer}
     EntryPage:
       type: object
       additionalProperties: false
@@ -2327,7 +2478,12 @@ components:
       additionalProperties: false
       required: [version, format, head_seq, entries, rows, bytes, sha256, checkpoints, created_at, key_id]
       properties:
-        version: {type: integer, const: 1}
+        version:
+          type: integer
+          const: 2
+          description: >-
+            2 since the CSV columns effective_at, value_date and adjusted_from;
+            version 1 exports, without them, still verify.
         format: {type: string, enum: [ndjson, csv]}
         from: {type: string, format: date-time}
         to: {type: string, format: date-time}

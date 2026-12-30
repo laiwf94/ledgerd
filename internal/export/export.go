@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"slices"
 	"strconv"
 	"time"
 
@@ -62,16 +63,24 @@ func (f Format) ContentType() string {
 	return "application/x-ndjson"
 }
 
-// Version is the manifest version this package writes and reads.
-const Version = 1
+// Version is the manifest version this package writes. Version 2 adds the
+// effective_at, value_date and adjusted_from columns to CSV; an NDJSON
+// entry carries them as the journal feed does, when they are not the
+// defaults. Verify reads versions 1 and 2.
+const Version = 2
 
 // CheckpointEvery is how many entries lie between two checkpoints.
 const CheckpointEvery = 65536
 
 var checkpointEvery uint64 = CheckpointEvery // tests shorten it
 
-// CSVHeader is the first row of a CSV export.
-var CSVHeader = []string{"seq", "time", "kind", "transfer_id", "entry_currency", "line", "account", "direction",
+// CSVHeader is the first row of a CSV export. The date columns are empty
+// on an entry whose dates are the defaults: effective at its time, on that
+// time's UTC day.
+var CSVHeader = append(slices.Clip(csvHeaderV1), "effective_at", "value_date", "adjusted_from")
+
+// csvHeaderV1 is the header of a version 1 CSV export.
+var csvHeaderV1 = []string{"seq", "time", "kind", "transfer_id", "entry_currency", "line", "account", "direction",
 	"currency", "posted", "pending", "expires_at", "fx_base", "fx_quote", "fx_rate", "fx_source", "fx_quoted_at"}
 
 // Markers that open the manifest line. The NDJSON one is a JSON object
@@ -286,6 +295,9 @@ func (x *Writer) encodeCSV(e *ledger.Entry) uint64 {
 	r[11] = formatTime(e.ExpiresAt)
 	if e.FX != nil {
 		r[12], r[13], r[14], r[15], r[16] = e.FX.Base, e.FX.Quote, e.FX.Rate, e.FX.Source, formatTime(e.FX.QuotedAt)
+	}
+	if d := e.Dates; d != nil {
+		r[17], r[18], r[19] = formatTime(d.EffectiveAt), d.ValueDate, d.AdjustedFrom
 	}
 	if len(e.Lines) == 0 {
 		x.csv.Write(r)

@@ -221,6 +221,53 @@ func TestChartOfAccounts(t *testing.T) {
 	}
 }
 
+// Dated transfers and reversals, closing a period, a late entry refused
+// and moved, and an account read as recorded and as effective.
+func TestPeriods(t *testing.T) {
+	s := newServer(t, false)
+	ok(t, s.url, "accounts", "create", "cash", "-currency", "USD", "-type", "asset")
+	ok(t, s.url, "accounts", "create", "sales", "-currency", "USD", "-type", "revenue")
+	ok(t, s.url, "transfers", "create", "-from", "cash", "-to", "sales", "-amount", "100", "-currency", "USD")
+	out := ok(t, s.url, "transfers", "create", "-from", "cash", "-to", "sales", "-amount", "40", "-currency", "USD", "-effective-at", "2030-02-27T10:00:00Z")
+	has(t, out, `effective:\s+2030-02-27T10:00:00Z`, `value date:\s+2030-02-27`)
+	var tr ledgerd.Transfer
+	file := `{"currency":"USD","postings":[{"account":"cash","direction":"debit","amount":3},{"account":"sales","direction":"credit","amount":3}],"value_date":"2030-02-26"}`
+	// A -file keeps its dates; a flag overrides one.
+	r := ctl(t, s.url, file, "transfers", "create", "-file", "-", "-effective-at", "2030-02-26T08:00:00Z", "-o", "json")
+	if err := json.Unmarshal([]byte(r.stdout), &tr); r.code != exitOK || err != nil || tr.ValueDate != "2030-02-26" || !tr.EffectiveAt.Equal(time.Date(2030, 2, 26, 8, 0, 0, 0, time.UTC)) {
+		t.Fatalf("dated from a file: %+v %+v", r, tr.Dates)
+	}
+	if r = ctl(t, s.url, "", "periods", "close"); r.code != exitUsage {
+		t.Fatalf("close without -through: %+v", r)
+	}
+	if r := ctl(t, s.url, "", "periods", "close", "-through", "2030-03-01"); r.code != exitRefused || !strings.Contains(r.stderr, "has not ended") {
+		t.Fatalf("closing today: %+v", r)
+	}
+	has(t, ok(t, s.url, "periods", "close", "-through", "2030-02-28", "-reason", "February"), `through:\s+2030-02-28`, `reason:\s+February`)
+	has(t, ok(t, s.url, "periods", "list"), `open from:\s+2030-03-01`, `2030-02-28\s+2030-03-01T09:00:00Z\s+\d+\s+February`)
+	if r := ctl(t, s.url, "", "transfers", "create", "-from", "cash", "-to", "sales", "-amount", "5", "-currency", "USD", "-value-date", "2030-02-10"); r.code != exitRefused || !strings.Contains(r.stderr, "period_closed") {
+		t.Fatalf("late entry: %+v", r)
+	}
+	okJSON(t, s.url, &tr, "transfers", "create", "-from", "cash", "-to", "sales", "-amount", "5", "-currency", "USD", "-value-date", "2030-02-10", "-next-open-period")
+	if tr.ValueDate != "2030-03-01" || tr.AdjustedFrom != "2030-02-10" {
+		t.Fatalf("moved %+v", tr.Dates)
+	}
+	has(t, ok(t, s.url, "transfers", "get", tr.ID), `adjusted from:\s+2030-02-10`)
+	var rev ledgerd.Transfer
+	okJSON(t, s.url, &rev, "transfers", "reverse", tr.ID, "-amount", "2", "-value-date", "2030-03-02")
+	if rev.ValueDate != "2030-03-02" || rev.Reverses != tr.ID {
+		t.Fatalf("dated reversal %+v", rev)
+	}
+	has(t, ok(t, s.url, "accounts", "get", "cash", "-effective-at", "2030-02-28"), `posted:\s+43\n`, `effective at:\s+2030-02-28T00:00:00Z`)
+	has(t, ok(t, s.url, "accounts", "get", "cash", "-recorded-at", "2030-03-01T09:00:00Z", "-effective-at", "2030-03-01T09:00:00Z"), `posted:\s+146\n`)
+	if r := ctl(t, s.url, "", "accounts", "get", "cash", "-as-of-seq", "1", "-recorded-at", "2030-03-01"); r.code != exitUsage {
+		t.Fatalf("both recorded axes: %+v", r)
+	}
+	if r := ctl(t, s.url, "", "accounts", "get", "cash", "-effective-at", "soon"); r.code != exitUsage {
+		t.Fatalf("bad time: %+v", r)
+	}
+}
+
 func TestTransfersAndStatements(t *testing.T) {
 	s := newServer(t, false)
 	ok(t, s.url, "accounts", "create", "cash", "-currency", "USD", "-normal", "debit")

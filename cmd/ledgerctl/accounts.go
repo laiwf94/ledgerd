@@ -144,15 +144,24 @@ func cmdAccountList(e *env, args []string) int {
 func cmdAccountGet(e *env, args []string) int {
 	fs := e.flags("accounts get")
 	asOf := fs.Uint64("as-of-seq", 0, "read the account as of this journal entry")
+	var recorded, effective instant
+	fs.Var(&recorded, "recorded-at", "read the account as the ledger held it at this time (RFC 3339, or a date)")
+	fs.Var(&effective, "effective-at", "count only the entries effective by this time (RFC 3339, or a date)")
 	pos, ok := e.parse(fs, args, 1, "an account ID")
 	if !ok {
 		return e.code
 	}
+	if *asOf != 0 && !recorded.t.IsZero() {
+		return e.usageError("accounts get takes -as-of-seq or -recorded-at, not both")
+	}
 	var a *ledgerd.Account
 	var err error
-	if *asOf != 0 {
+	switch {
+	case !recorded.t.IsZero() || !effective.t.IsZero():
+		a, err = e.client.GetAccountAt(e.ctx, pos[0], ledgerd.BalanceQuery{AsOfSeq: *asOf, RecordedAt: recorded.t, EffectiveAt: effective.t})
+	case *asOf != 0:
 		a, err = e.client.GetAccountAsOf(e.ctx, pos[0], *asOf)
-	} else {
+	default:
 		a, err = e.client.GetAccount(e.ctx, pos[0])
 	}
 	if err != nil {
@@ -318,6 +327,9 @@ func (e *env) showAccount(a *ledgerd.Account) int {
 			row("version", u(a.Version)),
 			row("as of seq", u(a.AsOfSeq)),
 		)
+		if a.EffectiveAt != nil {
+			rows = append(rows, row("effective at", timePtr(a.EffectiveAt)))
+		}
 		kvTable(w, rows...)
 	})
 }

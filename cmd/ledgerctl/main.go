@@ -62,13 +62,14 @@ Commands:
   accounts create ID -currency C (-normal debit|credit | -type T | -parent P) [-code C]
                    [-non-negative] [-non-positive] [-meta k=v]...
   accounts list [-currency C] [-prefix P] [-type T] [-parent P] [-code C] [-meta k=v]... [-limit N] [-cursor C] [-all]
-  accounts get ID [-as-of-seq N]
+  accounts get ID [-as-of-seq N | -recorded-at T] [-effective-at T]
   accounts statement ID [-after-seq N] [-limit N] [-all]
   accounts freeze|unfreeze|close ID [-reason R]
   accounts limits ID
   accounts set-limit ID -kind overdraft|credit (-amount N | -unlimited) [-reason R]
   transfers create (-from A -to B -amount N | -posting account:debit|credit:amount ... | -file F)
                    [-currency C] [-pending] [-hold-timeout d] [-reference R] [-meta k=v]...
+                   [-effective-at T] [-value-date D] [-next-open-period]
   transfers batch -file F             a JSON array of transfers, all or none
   transfers list [-account A] [-state S] [-currency C] [-reference R] [-desc] [-limit N] [-cursor C] [-all]
   transfers get ID
@@ -77,12 +78,16 @@ Commands:
   transfers increase ID (-amount N | -part account=amount ...)
   transfers extend ID -seconds N
   transfers reverse ID [-amount N | -part account=amount ...] [-reference R]
+                   [-effective-at T] [-value-date D] [-next-open-period]
   recon run ACCOUNT -file F [-camt] [-save] [-id ID] [-window-days N] [-from D] [-to D]
                     [-tolerance X | -tolerance-pct P] [-statement-account A]
   recon list [-account A] [-after N] [-limit N] [-all]
   recon get ID
   recon confirm|reopen ID (-match N ... | -all) [-note T]
   recon aging [-account A] [-as-of D]
+  periods list                        the closed periods and the first open day
+  periods close -through D [-reason R]
+                                      close every value date through D, a day that has ended
   backup [-name N]                    copy the newest snapshot and the log after it to the backup target
   replication segments                the leader's log segments
   replication fence -epoch N          fence a leader after a follower was promoted at epoch N
@@ -171,6 +176,7 @@ func init() {
 		"accounts":    sub("accounts", accountCommands),
 		"transfers":   sub("transfers", transferCommands),
 		"recon":       sub("recon", reconCommands),
+		"periods":     sub("periods", periodCommands),
 		"backup":      cmdBackup,
 		"replication": sub("replication", replicationCommands),
 		"verify":      cmdVerify,

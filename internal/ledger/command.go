@@ -107,6 +107,9 @@ type TransferSpec struct {
 	// balance; the transfer's Balancing says how much moved.
 	BalanceDebit  bool `json:"balance_debit,omitempty"`
 	BalanceCredit bool `json:"balance_credit,omitempty"`
+	// DateSpec dates a single-phase transfer: when it is effective and the
+	// value date that puts it in an accounting period (see period.go).
+	DateSpec
 }
 
 // PartialAmount names how much of one posting to post or reverse.
@@ -160,6 +163,8 @@ type ReverseSpec struct {
 	Amounts
 	Reference string            `json:"reference,omitempty"`
 	Metadata  map[string]string `json:"metadata,omitempty"`
+	// DateSpec dates the reversal, as for a transfer.
+	DateSpec
 }
 
 // StatusSpec freezes, unfreezes or closes an account. Reason is free text
@@ -214,6 +219,8 @@ type Command struct {
 	SaveRecon    *ReconSpec       `json:"save_reconciliation,omitempty"`
 	ConfirmRecon *ReconReviewSpec `json:"confirm_matches,omitempty"`
 	ReopenRecon  *ReconReviewSpec `json:"reopen_matches,omitempty"`
+
+	ClosePeriod *ClosePeriodSpec `json:"close_period,omitempty"`
 }
 
 // Idem identifies a request for idempotency. Scope separates callers (the API
@@ -304,7 +311,8 @@ func (c *Command) Validate() *Error {
 	for _, set := range []bool{c.CreateAccount != nil, c.CreateTransfer != nil, c.Post != nil, c.Void != nil, c.Reverse != nil,
 		c.IncreasePending != nil, c.ExtendPending != nil, c.FreezeAccount != nil, c.UnfreezeAccount != nil, c.CloseAccount != nil, c.SetLimit != nil, c.CreateBatch != nil,
 		c.CreateWebhook != nil, c.DeleteWebhook != nil, c.WebhookProgress != nil, c.ReplayWebhook != nil,
-		c.CreateMonitor != nil, c.DeleteMonitor != nil, c.SaveRecon != nil, c.ConfirmRecon != nil, c.ReopenRecon != nil} {
+		c.CreateMonitor != nil, c.DeleteMonitor != nil, c.SaveRecon != nil, c.ConfirmRecon != nil, c.ReopenRecon != nil,
+		c.ClosePeriod != nil} {
 		if set {
 			n++
 		}
@@ -362,6 +370,8 @@ func (c *Command) Validate() *Error {
 		return c.ConfirmRecon.validate()
 	case c.ReopenRecon != nil:
 		return c.ReopenRecon.validate()
+	case c.ClosePeriod != nil:
+		return c.ClosePeriod.validate()
 	default:
 		r := c.Reverse
 		if !ValidID(r.TransferID) {
@@ -371,6 +381,9 @@ func (c *Command) Validate() *Error {
 			return errf(CodeInvalid, "reference must be at most %d characters of printable text", MaxReference)
 		}
 		if err := validateMetadata(r.Metadata); err != nil {
+			return err
+		}
+		if err := r.DateSpec.validate(); err != nil {
 			return err
 		}
 		return r.Amounts.validate()
@@ -550,6 +563,12 @@ func (s *TransferSpec) validate() *Error {
 		}
 	} else if s.TimeoutSeconds != 0 {
 		return errf(CodeInvalid, "timeout_seconds only applies to pending transfers")
+	}
+	if s.Pending && s.dated() {
+		return errf(CodeInvalid, "effective_at and value_date apply to entries that post: a single-phase transfer or a reversal, not a reservation")
+	}
+	if err := s.DateSpec.validate(); err != nil {
+		return err
 	}
 	if !validText(s.Reference, MaxReference) {
 		return errf(CodeInvalid, "reference must be at most %d characters of printable text", MaxReference)

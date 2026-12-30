@@ -83,8 +83,11 @@ const (
 	// nothing and loading one reads the journal in order; readers never
 	// relied on the order, so the items are the same. Version 15 adds the
 	// chart of accounts: an account's type, code and parent, and the
-	// roll-up of each account in a tree. Older accounts have none.
-	snapVersion    = 15
+	// roll-up of each account in a tree. Older accounts have none. Version
+	// 16 adds accounting periods: the closes, the dates of entries and
+	// transfers that are not the defaults, and the close a keyed
+	// close_period command returned. Older ledgers have neither.
+	snapVersion    = 16
 	snapPrefix     = "snapshot-"
 	snapSuffix     = ".snap"
 	snapTmpSuffix  = ".tmp"
@@ -104,6 +107,7 @@ const (
 	snapItemRecon  = 'R' // a reconciliation run; its matches and breaks follow
 	snapItemMatch  = 'Q'
 	snapItemBreak  = 'K'
+	snapItemPeriod = 'P'
 	snapItemFooter = 'Z'
 )
 
@@ -147,6 +151,7 @@ type snapshot struct {
 	monitors []monState  // copies: commit changes monitors in place
 	alerts   []alertRec  // a prefix of the alert list, which is append-only
 	recons   []*reconRun // a copy: reviews replace runs in place; runs themselves never change
+	periods  []Period    // a prefix of the closes, which are append-only
 	// chain is the hash of the snapshot's log record line, when chained is
 	// set: the head of the log's hash chain as of the snapshot.
 	chain   wal.Hash
@@ -179,6 +184,7 @@ func (l *Ledger) capture(num uint64, now time.Time) *snapshot {
 	}
 	s.alerts = st.alerts[:len(st.alerts):len(st.alerts)]
 	s.recons = slices.Clone(st.recons)
+	s.periods = st.periods[:len(st.periods):len(st.periods)]
 	// Keys past their retention are left out: once the segments before the
 	// snapshot are dropped, nothing on disk holds them any more.
 	cutoff := now.Add(-l.opts.IdempotencyTTL)
@@ -443,6 +449,21 @@ func (w *snapWriter) transfer(t *Transfer) {
 	if w.ver >= 7 {
 		w.fx(t.FX)
 	}
+	if w.ver >= 16 {
+		w.dates(t.Dates)
+	}
+}
+
+// dates writes an entry's or transfer's dates: a flag, then the effective
+// time, the value date and the date it was adjusted from.
+func (w *snapWriter) dates(d *Dates) {
+	w.flag(d != nil)
+	if d == nil {
+		return
+	}
+	w.when(d.EffectiveAt)
+	w.str(d.ValueDate)
+	w.str(d.AdjustedFrom)
 }
 
 // hook writes a webhook endpoint: its definition, version and position,
@@ -626,6 +647,14 @@ func (w *snapWriter) balancing(b *Balancing) {
 	w.i(b.Amount)
 }
 
+// period writes a close.
+func (w *snapWriter) period(p *Period) {
+	w.str(p.Through)
+	w.str(p.Reason)
+	w.when(p.ClosedAt)
+	w.u(p.Seq)
+}
+
 func (w *snapWriter) encode(s *snapshot) error {
 	w.tag(snapItemHeader)
 	w.u(w.ver)
@@ -657,7 +686,17 @@ func (w *snapWriter) encode(s *snapshot) error {
 			w.buf = append(w.buf, s.chain[:]...)
 		}
 	}
+	if w.ver >= 16 {
+		w.u(uint64(len(s.periods)))
+	}
 	w.item()
+	if w.ver >= 16 {
+		for i := range s.periods {
+			w.tag(snapItemPeriod)
+			w.period(&s.periods[i])
+			w.item()
+		}
+	}
 	for i := range s.accounts {
 		a := &s.accounts[i]
 		w.tag(snapItemAcct)
@@ -724,6 +763,9 @@ func (w *snapWriter) encode(s *snapshot) error {
 		if w.ver >= 7 {
 			w.fx(e.FX)
 		}
+		if w.ver >= 16 {
+			w.dates(e.Dates)
+		}
 		w.item()
 	}
 	for _, q := range s.idem {
@@ -757,6 +799,13 @@ func (w *snapWriter) encode(s *snapshot) error {
 			flags |= 128
 		}
 		w.buf = append(w.buf, flags)
+		if w.ver >= 16 {
+			var more byte
+			if q.e.out.Period != nil {
+				more |= 1
+			}
+			w.buf = append(w.buf, more)
+		}
 		if q.e.err != nil {
 			w.str(string(q.e.err.Code))
 			w.str(q.e.err.Message)
@@ -798,6 +847,9 @@ func (w *snapWriter) encode(s *snapshot) error {
 			w.str(o.Run)
 			w.u(o.Number)
 			w.u(uint64(o.Changed))
+		}
+		if p := q.e.out.Period; w.ver >= 16 && p != nil {
+			w.period(p)
 		}
 		w.item()
 		// A batch result can hold thousands of transfers, more than one
@@ -1254,6 +1306,9 @@ func (r *snapReader) readTransfer(t *Transfer, scratch bool) {
 	if r.ver >= 7 {
 		t.FX = r.fx()
 	}
+	if r.ver >= 16 {
+		t.Dates = r.dates()
+	}
 	if r.err == nil && (t.FX != nil) != (len(currenciesOf(t.Postings)) == 2) {
 		r.fail("transfer %s has postings in other currencies without a rate, or a rate without them", t.ID)
 	}
@@ -1301,6 +1356,33 @@ func (r *snapReader) fx() *FX {
 		return nil
 	}
 	return f
+}
+
+// dates reads what snapWriter.dates wrote, refusing dates ledgerd would
+// not have given.
+func (r *snapReader) dates() *Dates {
+	if !r.flag() || r.err != nil {
+		return nil
+	}
+	d := &Dates{EffectiveAt: r.when(), ValueDate: r.str(), AdjustedFrom: r.str()}
+	if r.err != nil {
+		return nil
+	}
+	if y := d.EffectiveAt.Year(); d.EffectiveAt.IsZero() || y < 1970 || y > 9999 || !validDay(d.ValueDate) ||
+		d.AdjustedFrom != "" && !validDay(d.AdjustedFrom) {
+		r.fail("bad dates %s %q %q", d.EffectiveAt.Format(time.RFC3339Nano), d.ValueDate, d.AdjustedFrom)
+		return nil
+	}
+	return d
+}
+
+// period reads what snapWriter.period wrote.
+func (r *snapReader) period() Period {
+	p := Period{Through: r.str(), Reason: r.str(), ClosedAt: r.when(), Seq: r.u()}
+	if r.err == nil && (!validDay(p.Through) || !validText(p.Reason, MaxReason) || p.ClosedAt.IsZero()) {
+		r.fail("bad period close %q", p.Through)
+	}
+	return p
 }
 
 // balancing reads what snapWriter.balancing wrote: a zero byte is no record,
@@ -1581,12 +1663,16 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 			}
 		}
 	}
+	var nPeriods uint64
+	if r.ver >= 16 {
+		nPeriods = r.u()
+	}
 	if r.err == nil && nEntries != s.head {
 		r.fail("head %d but %d entries", s.head, nEntries)
 	}
 	// Every item takes several bytes, so the file's size bounds the counts
 	// and a damaged count cannot make the reader allocate without limit.
-	if fi, err := f.Stat(); err == nil && r.err == nil && max(nAccounts, nTransfers, nEntries, nIdem, nDefs, nAlerts) > uint64(fi.Size()) {
+	if fi, err := f.Stat(); err == nil && r.err == nil && max(nAccounts, nTransfers, nEntries, nIdem, nDefs, nAlerts, nPeriods) > uint64(fi.Size()) {
 		r.fail("counts exceed the file size")
 	}
 	if r.err != nil {
@@ -1594,6 +1680,10 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 	}
 
 	st := newState()
+	for k := uint64(0); k < nPeriods && r.err == nil; k++ {
+		r.expect(snapItemPeriod)
+		st.periods = append(st.periods, r.period())
+	}
 	// The journal's slots are made now, so that reading the transfers can
 	// mark each entry with the transfer that lists it (its ID and the kind
 	// it lists), which the entry must match when it is read. A plain
@@ -1741,11 +1831,33 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 				e.FX = fx // one copy, shared as replay shares it
 			}
 		}
+		if r.ver >= 16 {
+			// The entry that creates a transfer kept whole has its
+			// dates; any other entry may have dates of its own only
+			// when it was moved into the open period.
+			var full *Transfer
+			if m := st.xs.more[e.Seq]; isCreated(k) && m != nil {
+				full = m.full
+			}
+			e.Dates = r.dates()
+			switch {
+			case r.err != nil:
+			case full != nil && !sameDates(e.Dates, full.Dates):
+				r.fail("entry %d has dates that are not its transfer's", e.Seq)
+			case full != nil:
+				e.Dates = full.Dates // one copy, shared as replay shares it
+			case isCreated(k) && e.Dates != nil && mark.kind&loadPlain == 0:
+				r.fail("entry %d has dates its transfer does not", e.Seq)
+			case !isCreated(k) && e.Dates != nil && e.Dates.AdjustedFrom == "":
+				r.fail("entry %d is dated, which only an entry that creates a transfer or one moved into the open period can be", e.Seq)
+			}
+		}
 		if r.err == nil && mark.kind&loadPlain != 0 && !st.xs.ix.entryPrints(&e, uint64(mark.ns)) {
 			r.fail("transfer %s does not match the entry that created it", e.TransferID)
 		}
 		if r.err == nil {
 			*st.entries.at(int(k)) = st.encodeEntry(&e)
+			st.noteEntry(&e)
 		}
 	}
 	if r.err == nil {
@@ -1773,6 +1885,11 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 		if r.err == nil {
 			if msg := st.treeProblem(rolls); msg != "" {
 				r.fail("chart of accounts: %s", msg)
+			}
+		}
+		if r.err == nil {
+			if msg := st.periodProblem(); msg != "" {
+				r.fail("periods: %s", msg)
 			}
 		}
 	}
@@ -1803,7 +1920,11 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 		if r.ver >= 11 {
 			known = 255
 		}
-		if flags&^known != 0 || flags&16 != 0 && flags&1 == 0 {
+		var more byte
+		if r.ver >= 16 {
+			more = r.byte1()
+		}
+		if flags&^known != 0 || flags&16 != 0 && flags&1 == 0 || more&^1 != 0 {
 			r.fail("bad idempotency flags")
 			break
 		}
@@ -1864,6 +1985,10 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 				r.fail("bad reconciliation result for %q", o.Run)
 			}
 			q.e.out.Recon = o
+		}
+		if more&1 != 0 {
+			p := r.period()
+			q.e.out.Period = &p
 		}
 		s.idem = append(s.idem, q)
 	}

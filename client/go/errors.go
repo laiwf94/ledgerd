@@ -22,6 +22,7 @@ const (
 	CodeUnavailable          = "unavailable"
 	CodeAccountFrozen        = "account_frozen"
 	CodeAccountClosed        = "account_closed"
+	CodePeriodClosed         = "period_closed"
 	CodeResourceExhausted    = "resource_exhausted"
 	CodeReadOnly             = "read_only"
 	CodeFenced               = "fenced"

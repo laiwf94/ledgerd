@@ -172,6 +172,15 @@ func sameState(t testing.TB, what string, a, b *Ledger) {
 	if !reflect.DeepEqual(a.st.recons, b.st.recons) || !reflect.DeepEqual(a.st.reconByID, b.st.reconByID) || a.st.reconItems != b.st.reconItems {
 		t.Fatalf("%s: reconciliation runs differ: %d and %d", what, len(a.st.recons), len(b.st.recons))
 	}
+	if !reflect.DeepEqual(a.st.periods, b.st.periods) || !a.st.tl.recorded.Equal(b.st.tl.recorded) || !reflect.DeepEqual(a.st.tl.late, b.st.tl.late) ||
+		len(a.st.tl.excs) != len(b.st.tl.excs) {
+		t.Fatalf("%s: periods or timeline differ: %+v %+v and %+v %+v", what, a.st.periods, a.st.tl, b.st.periods, b.st.tl)
+	}
+	for n, seqs := range a.st.tl.excs {
+		if other := b.st.tl.excs[b.st.accounts[a.st.acctIDs[n]].num]; !reflect.DeepEqual(seqs, other) {
+			t.Fatalf("%s: account %s has exceptions %v and %v", what, a.st.acctIDs[n], seqs, other)
+		}
+	}
 	if d := indexDiff(a.st.ix, b.st.ix); d != "" {
 		t.Fatalf("%s: secondary indexes differ: %s", what, d)
 	}
@@ -531,11 +540,32 @@ func writeSmallSnapshot(t *testing.T, ver int) (dir string, clock *fakeClock) {
 	if ver >= 12 {
 		writeSmallNearRecons(t, e)
 	}
+	if ver >= 16 {
+		writeSmallPeriods(t, e)
+	}
 	e.l.Close()
 	if nums := snapshotFiles(t, e.dir); len(nums) != 1 {
 		t.Fatalf("snapshots %v", nums)
 	}
 	return e.dir, e.clock
+}
+
+// writeSmallPeriods adds a keyed dated transfer, a keyed close, a keyed
+// refusal into the closed period, an entry moved into the open period and
+// a dated reversal.
+func writeSmallPeriods(t *testing.T, e *env) {
+	t.Helper()
+	ctx := context.Background()
+	out, err := e.l.Do(ctx, dated(move(dr("bank", 11), cr("sweep", 11)), at("2001-09-01T08:00:00Z"), "", false), key("k16", "dated", "dated"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.l.Do(ctx, closeCmdThrough("2001-09-05", "books"), key("k16", "close", "close")); err != nil {
+		t.Fatal(err)
+	}
+	e.l.Do(ctx, dated(move(dr("bank", 1), cr("sweep", 1)), time.Time{}, "2001-09-04", false), key("k16", "late", "late"))
+	e.do(dated(move(dr("bank", 2), cr("sweep", 2)), at("2001-09-03T00:00:00Z"), "", true))
+	e.do(dated(reverseCmd(out.Transfer.ID, 4), time.Time{}, "2001-09-07", false))
 }
 
 func TestSnapshotRoundTripsEveryField(t *testing.T) {
@@ -617,6 +647,25 @@ func TestSnapshotRoundTripsEveryField(t *testing.T) {
 		}
 		if _, err := l.Do(ctx, convert("0.9234", dr("bank", 100), cr("fx_usd", 100), eur(dr("fx_eur", 1)), eur(cr("wallet_eur", 1))), key("k8", "off", "off")); codeOf(err) != CodeInvalid {
 			t.Fatalf("replayed refused conversion: %v", err)
+		}
+	}
+	for _, l := range []*Ledger{fromSnap, full} {
+		out, err := l.Do(ctx, dated(move(dr("bank", 11), cr("sweep", 11)), at("2001-09-01T08:00:00Z"), "", false), key("k16", "dated", "dated"))
+		if err != nil || !out.Replayed || out.Transfer.Dates == nil || out.Transfer.Dates.ValueDate != "2001-09-01" {
+			t.Fatalf("replayed dated transfer: %v %+v", err, out.Transfer)
+		}
+		out, err = l.Do(ctx, closeCmdThrough("2001-09-05", "books"), key("k16", "close", "close"))
+		if err != nil || !out.Replayed || out.Period == nil || out.Period.Through != "2001-09-05" || out.Period.Reason != "books" {
+			t.Fatalf("replayed close: %v %+v", err, out.Period)
+		}
+		if _, err := l.Do(ctx, dated(move(dr("bank", 1), cr("sweep", 1)), time.Time{}, "2001-09-04", false), key("k16", "late", "late")); codeOf(err) != CodePeriodClosed {
+			t.Fatalf("replayed refusal: %v", err)
+		}
+		if ps := l.Periods(); len(ps.Closed) != 1 || ps.OpenFrom != "2001-09-06" {
+			t.Fatalf("periods %+v", ps)
+		}
+		if v := l.CheckInvariants(); len(v) > 0 {
+			t.Fatal(v)
 		}
 	}
 	// The expiry schedule came back: the 5 second hold expires on time, and

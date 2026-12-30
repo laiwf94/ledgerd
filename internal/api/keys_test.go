@@ -181,6 +181,8 @@ var routeCalls = []struct {
 	{"GET /v1/balance-monitors/{id}", "/v1/balance-monitors/nope", ""},
 	{"DELETE /v1/balance-monitors/{id}", "/v1/balance-monitors/nope", ""},
 	{"GET /v1/balance-alerts", "/v1/balance-alerts", ""},
+	{"POST /v1/periods/close", "/v1/periods/close", `{"through":"2030-02-01"}`},
+	{"GET /v1/periods", "/v1/periods", ""},
 	{"GET /v1/reconciliations", "/v1/reconciliations", ""},
 	{"GET /v1/reconciliations/{id}", "/v1/reconciliations/nope", ""},
 	{"GET /v1/reconciliations/breaks/aging", "/v1/reconciliations/breaks/aging", ""},

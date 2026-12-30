@@ -53,6 +53,9 @@ const (
 	// replaced: a follower was promoted at a higher epoch. Writes go to the
 	// new leader.
 	CodeFenced Code = "fenced"
+	// CodePeriodClosed refuses an entry dated into a closed accounting
+	// period; see period.go.
+	CodePeriodClosed Code = "period_closed"
 )
 
 // Error is a ledger error with a stable code. Errors returned while executing
@@ -168,6 +171,9 @@ type AccountState struct {
 	Limits Limits `json:"limits"`
 	// AsOfSeq is the journal sequence the balance reflects.
 	AsOfSeq uint64 `json:"as_of_seq"`
+	// EffectiveAt is set on a bi-temporal read: the balance counts only
+	// the entries up to AsOfSeq that are effective by then.
+	EffectiveAt time.Time `json:"effective_at,omitzero"`
 	// Children counts the accounts whose parent this account is. Rollup,
 	// set when there are any, is the balance of the account and all its
 	// descendants together as of AsOfSeq (a descendant opened later had
@@ -285,6 +291,9 @@ type Transfer struct {
 	// where the rate came from and when it was quoted.
 	FX      *FX        `json:"fx,omitempty"`
 	Entries []EntryRef `json:"entries"`
+	// Dates are the effective time and value date of the entry that
+	// created the transfer, when they are not the defaults (see period.go).
+	*Dates
 }
 
 // FX is the exchange rate a multi-currency transfer converts at. Base is the
@@ -361,6 +370,9 @@ type Entry struct {
 	// FX is the rate of a multi-currency transfer, on the entry that created
 	// it, and nil on every other entry.
 	FX *FX `json:"fx,omitempty"`
+	// Dates are the entry's effective time and value date when they are
+	// not the defaults: effective when recorded, on that time's UTC day.
+	*Dates
 }
 
 // currency returns the currency of one of the entry's lines.
@@ -417,6 +429,8 @@ type Outcome struct {
 	// Recon is the reconciliation run a reconciliation command saved or
 	// reviewed.
 	Recon *ReconOutcome
+	// Period is the close a close_period command made.
+	Period *Period
 	// Replayed is true when the result was returned from the idempotency
 	// store instead of executing the command again.
 	Replayed bool

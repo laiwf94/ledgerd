@@ -288,6 +288,8 @@ func New(cfg Config) (*Server, error) {
 	s.route("GET /v1/balance-monitors/{id}", s.getMonitor, authRead)
 	s.route("DELETE /v1/balance-monitors/{id}", s.deleteMonitor, authWrite)
 	s.route("GET /v1/balance-alerts", s.listAlerts, authRead)
+	s.route("POST /v1/periods/close", wholeLedger(s.closePeriod), authAdmin)
+	s.route("GET /v1/periods", s.listPeriods, authRead)
 	s.route("GET /v1/reconciliations", s.listRecons, authRead)
 	s.route("GET /v1/reconciliations/{id}", s.getRecon, authRead)
 	s.route("GET /v1/reconciliations/breaks/aging", s.reconAging, authRead)
@@ -691,7 +693,7 @@ func statusOf(c ledger.Code) int {
 	case ledger.CodeNotFound:
 		return http.StatusNotFound
 	case ledger.CodeAlreadyExists, ledger.CodeInvalidState, ledger.CodeExpired, ledger.CodeInProgress,
-		ledger.CodeAccountFrozen, ledger.CodeAccountClosed:
+		ledger.CodeAccountFrozen, ledger.CodeAccountClosed, ledger.CodePeriodClosed:
 		return http.StatusConflict
 	case ledger.CodePrecondition:
 		return http.StatusPreconditionFailed
@@ -985,11 +987,11 @@ func (s *Server) getAccount(w http.ResponseWriter, r *http.Request) error {
 	if err := requireAccount(r, id); err != nil {
 		return err
 	}
-	asOf, err := queryUint(r, "as_of_seq", 0, 1<<63)
+	q, err := balanceQuery(r)
 	if err != nil {
 		return err
 	}
-	a, err := s.l.Account(id, asOf)
+	a, err := s.l.AccountAt(id, q)
 	if err != nil {
 		return err
 	}
@@ -1224,11 +1226,13 @@ func (s *Server) reverseTransfer(w http.ResponseWriter, r *http.Request) error {
 		ledger.Amounts
 		Reference string            `json:"reference,omitempty"`
 		Metadata  map[string]string `json:"metadata,omitempty"`
+		ledger.DateSpec
 	}
 	if err := decode(r, &body, true); err != nil {
 		return err
 	}
-	cmd := ledger.Command{Reverse: &ledger.ReverseSpec{TransferID: id, Amounts: body.Amounts, Reference: body.Reference, Metadata: body.Metadata}}
+	cmd := ledger.Command{Reverse: &ledger.ReverseSpec{TransferID: id, Amounts: body.Amounts, Reference: body.Reference, Metadata: body.Metadata,
+		DateSpec: body.DateSpec}}
 	return s.execute(w, r, cmd, body, http.StatusCreated)
 }
 

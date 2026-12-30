@@ -63,6 +63,10 @@ type state struct {
 	// to its children's, in the order they were added. See chart.go.
 	codes map[string]string
 	kids  map[string][]string
+	// periods lists the closes, oldest first; append-only. tl indexes
+	// the journal by time. See period.go.
+	periods []Period
+	tl      timeline
 
 	// view is set while the invariant checker scans a frozen copy of the
 	// state. commit saves into it whatever it is about to overwrite.
@@ -142,6 +146,7 @@ type txn struct {
 	hookGen   uint64              // webhook versions handed out by this txn
 	monOps    []monitorOp         // monitors created and deleted, in order
 	recons    []*reconRun         // runs saved or reviewed, in order
+	periods   []Period            // closes made, in order; see period.go
 	// newAccounts counts the accounts the txn creates, for caps.accounts.
 	newAccounts int
 	// codes maps the codes of the accounts the txn creates to their IDs,
@@ -250,6 +255,7 @@ func (t *txn) reset(st *state, now time.Time) {
 	t.monOps = t.monOps[:0]
 	clear(t.recons)
 	t.recons = t.recons[:0]
+	t.periods = t.periods[:0]
 }
 
 func (t *txn) nextSeq() uint64 { return t.st.head() + uint64(len(t.entries)) + 1 }
@@ -345,6 +351,7 @@ func (t *txn) commit() {
 	t.st.open += t.open
 	t.commitHooks()
 	t.commitRecons()
+	t.st.periods = append(t.st.periods, t.periods...)
 }
 
 // exec executes one command. id is the ID for a transfer the command creates
@@ -426,6 +433,8 @@ func (t *txn) apply(c *Command, id string) (Outcome, *Error) {
 		return t.reviewRecon(c.ConfirmRecon, MatchConfirmed)
 	case c.ReopenRecon != nil:
 		return t.reviewRecon(c.ReopenRecon, MatchReopened)
+	case c.ClosePeriod != nil:
+		return t.closePeriod(c.ClosePeriod)
 	}
 	return Outcome{}, errf(CodeInvalid, "empty command")
 }
@@ -515,8 +524,12 @@ func (t *txn) createTransfer(s *TransferSpec, id string) (Outcome, *Error) {
 			return Outcome{}, err
 		}
 	}
+	dates, err := t.dating(&s.DateSpec)
+	if err != nil {
+		return Outcome{}, err
+	}
 	tr := &Transfer{ID: id, State: StatePosted, Currency: s.Currency, Reference: s.Reference,
-		Metadata: copyMap(s.Metadata), CreatedAt: t.now, Postings: make([]Posting, len(s.Postings))}
+		Metadata: copyMap(s.Metadata), CreatedAt: t.now, Postings: make([]Posting, len(s.Postings)), Dates: dates}
 	if s.BalanceDebit || s.BalanceCredit {
 		amount, err := t.balancingAmount(s, kind)
 		if err != nil {
@@ -541,7 +554,7 @@ func (t *txn) createTransfer(s *TransferSpec, id string) (Outcome, *Error) {
 			tr.Postings[i].Posted = p.Amount
 		}
 	}
-	seq, err := t.post(kind, id, s.Currency, lines, tr.FX, tr.FX)
+	seq, err := t.post(kind, id, s.Currency, lines, tr.FX, tr.FX, dates)
 	if err != nil {
 		return Outcome{}, err
 	}
@@ -658,7 +671,11 @@ func (t *txn) postPending(s *PostSpec) (Outcome, *Error) {
 	for i, p := range tr.Postings {
 		lines[i] = Line{Account: p.Account, Direction: p.Direction, Currency: p.Currency, Posted: amounts[i], Pending: -p.Amount}
 	}
-	seq, err := t.post(KindPostPending, tr.ID, tr.Currency, lines, nil, explicitRate(tr, s.Amounts))
+	dates, err := t.dating(nil)
+	if err != nil {
+		return Outcome{}, err
+	}
+	seq, err := t.post(KindPostPending, tr.ID, tr.Currency, lines, nil, explicitRate(tr, s.Amounts), dates)
 	if err != nil {
 		return Outcome{}, err
 	}
@@ -700,7 +717,11 @@ func (t *txn) increasePending(s *IncreaseSpec) (Outcome, *Error) {
 			lines = append(lines, Line{Account: p.Account, Direction: p.Direction, Currency: p.Currency, Pending: more[i]})
 		}
 	}
-	seq, err := t.post(KindIncreasePending, tr.ID, tr.Currency, lines, nil, tr.FX)
+	dates, err := t.dating(nil)
+	if err != nil {
+		return Outcome{}, err
+	}
+	seq, err := t.post(KindIncreasePending, tr.ID, tr.Currency, lines, nil, tr.FX, dates)
 	if err != nil {
 		return Outcome{}, err
 	}
@@ -740,8 +761,12 @@ func (t *txn) extendPending(s *ExtendSpec) (Outcome, *Error) {
 			return Outcome{}, err
 		}
 	}
+	dates, err := t.dating(nil)
+	if err != nil {
+		return Outcome{}, err
+	}
 	seq := t.nextSeq()
-	t.entries = append(t.entries, Entry{Seq: seq, Time: t.now, Kind: KindExtendPending, TransferID: tr.ID, Currency: tr.Currency, ExpiresAt: at})
+	t.entries = append(t.entries, Entry{Seq: seq, Time: t.now, Kind: KindExtendPending, TransferID: tr.ID, Currency: tr.Currency, ExpiresAt: at, Dates: dates})
 	c := tr.clone()
 	c.ExpiresAt = at
 	c.Entries = append(c.Entries, EntryRef{Seq: seq, Kind: KindExtendPending})
@@ -760,7 +785,11 @@ func (t *txn) release(id string, kind EntryKind, to TransferState) (Outcome, *Er
 	for i, p := range tr.Postings {
 		lines[i] = Line{Account: p.Account, Direction: p.Direction, Currency: p.Currency, Pending: -p.Amount}
 	}
-	seq, err := t.post(kind, tr.ID, tr.Currency, lines, nil, nil)
+	dates, err := t.dating(nil)
+	if err != nil {
+		return Outcome{}, err
+	}
+	seq, err := t.post(kind, tr.ID, tr.Currency, lines, nil, nil, dates)
 	if err != nil {
 		return Outcome{}, err
 	}
@@ -802,8 +831,12 @@ func (t *txn) reverse(s *ReverseSpec, id string) (Outcome, *Error) {
 	if err != nil {
 		return Outcome{}, err
 	}
+	dates, err := t.dating(&s.DateSpec)
+	if err != nil {
+		return Outcome{}, err
+	}
 	rev := &Transfer{ID: id, State: StatePosted, Currency: orig.Currency, Reference: s.Reference,
-		Metadata: copyMap(s.Metadata), CreatedAt: t.now, Reverses: orig.ID}
+		Metadata: copyMap(s.Metadata), CreatedAt: t.now, Reverses: orig.ID, Dates: dates}
 	var lines []Line
 	for i, p := range orig.Postings {
 		if amounts[i] == 0 {
@@ -819,7 +852,7 @@ func (t *txn) reverse(s *ReverseSpec, id string) (Outcome, *Error) {
 	if orig.FX != nil && len(currenciesOf(rev.Postings)) == 2 {
 		rev.FX = orig.FX
 	}
-	seq, err := t.post(KindReversal, id, orig.Currency, lines, rev.FX, explicitRate(orig, s.Amounts))
+	seq, err := t.post(KindReversal, id, orig.Currency, lines, rev.FX, explicitRate(orig, s.Amounts), dates)
 	if err != nil {
 		return Outcome{}, err
 	}
@@ -928,8 +961,9 @@ func currenciesOf(ps []Posting) []string {
 // overflows, and no balance limit is crossed. fx is stored with the entry.
 // When conv is set, the amounts the lines move through exchange accounts
 // must agree with its rate (see conversionProblem). Nothing changes unless
-// every check passes.
-func (t *txn) post(kind EntryKind, transferID, currency string, lines []Line, fx, conv *FX) (uint64, *Error) {
+// every check passes. dates, from dating, are the entry's when not the
+// defaults.
+func (t *txn) post(kind EntryKind, transferID, currency string, lines []Line, fx, conv *FX, dates *Dates) (uint64, *Error) {
 	accts := make([]*account, len(lines))
 	clear(t.rolls) // what a refused entry staged
 	t.rolls = t.rolls[:0]
@@ -973,7 +1007,7 @@ func (t *txn) post(kind EntryKind, transferID, currency string, lines []Line, fx
 		a.version++
 		t.rows = append(t.rows, pendingRow{account: a.ID, row: row{seq: seq, line: i, balance: next[i]}})
 	}
-	t.entries = append(t.entries, Entry{Seq: seq, Time: t.now, Kind: kind, TransferID: transferID, Currency: currency, Lines: lines, FX: fx})
+	t.entries = append(t.entries, Entry{Seq: seq, Time: t.now, Kind: kind, TransferID: transferID, Currency: currency, Lines: lines, FX: fx, Dates: dates})
 	return seq, nil
 }
 

@@ -84,6 +84,10 @@ type verifier struct {
 	minTime time.Time
 	maxTime time.Time
 	prefix  []Checkpoint // the running hash at every CheckpointEvery entries
+	// columns is how many a CSV row has, and csvVersion the manifest
+	// version its header belongs to (0 for a header that is not ledgerd's).
+	columns    int
+	csvVersion int
 }
 
 // boundary runs before the first row of a new entry and at the manifest:
@@ -200,7 +204,13 @@ func (v *verifier) hash(rec []byte) {
 
 func (v *verifier) header(rec []byte) {
 	cols, err := csv.NewReader(bytes.NewReader(rec)).Read()
-	if err != nil || !slices.Equal(cols, CSVHeader) {
+	switch {
+	case err == nil && slices.Equal(cols, CSVHeader):
+		v.columns, v.csvVersion = len(CSVHeader), Version
+	case err == nil && slices.Equal(cols, csvHeaderV1):
+		v.columns, v.csvVersion = len(csvHeaderV1), 1
+	default:
+		v.columns = len(CSVHeader)
 		v.rep.problem("the CSV header is not ledgerd's")
 	}
 }
@@ -221,10 +231,10 @@ func (v *verifier) row(rec []byte) {
 		seq, at = e.Seq, e.Time
 	} else {
 		r := csv.NewReader(bytes.NewReader(rec))
-		r.FieldsPerRecord = len(CSVHeader)
+		r.FieldsPerRecord = v.columns
 		cols, err := r.Read()
 		if err != nil {
-			rep.problem("row %d is not a CSV row of %d columns", rep.Rows, len(CSVHeader))
+			rep.problem("row %d is not a CSV row of %d columns", rep.Rows, v.columns)
 			return
 		}
 		n, err1 := strconv.ParseUint(cols[0], 10, 64)
@@ -316,9 +326,12 @@ func (v *verifier) finish(line []byte, trusted ed25519.PublicKey) *Report {
 	default:
 		rep.Signature = SignatureValid
 	}
-	if m.Version != Version {
-		rep.problem("manifest version %d is not %d", m.Version, Version)
+	if m.Version != Version && m.Version != 1 {
+		rep.problem("manifest version %d is not 1 or %d", m.Version, Version)
 		return rep
+	}
+	if v.format == CSV && v.csvVersion != 0 && m.Version != v.csvVersion {
+		rep.problem("the CSV header is version %d's but the manifest says version %d", v.csvVersion, m.Version)
 	}
 	if m.Format != v.format {
 		rep.problem("the manifest says %s but the file is %s", m.Format, v.format)

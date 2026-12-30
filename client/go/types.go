@@ -77,8 +77,11 @@ type Account struct {
 	StatusChangedAt *time.Time        `json:"status_changed_at,omitempty"`
 	Limits          Limits            `json:"limits"`
 	AsOfSeq         uint64            `json:"as_of_seq"`
-	Children        int               `json:"children,omitempty"`
-	Rollup          *Balance          `json:"rollup,omitempty"`
+	// EffectiveAt is set on a bi-temporal read (GetAccountAt): the balance
+	// counts only the entries through AsOfSeq effective by then.
+	EffectiveAt *time.Time `json:"effective_at,omitempty"`
+	Children    int        `json:"children,omitempty"`
+	Rollup      *Balance   `json:"rollup,omitempty"`
 }
 
 // Balance is an account's four running totals and the balances derived
@@ -188,6 +191,28 @@ type TransferRequest struct {
 	Preconditions  []Precondition    `json:"preconditions,omitempty"`
 	BalanceDebit   bool              `json:"balance_debit,omitempty"`
 	BalanceCredit  bool              `json:"balance_credit,omitempty"`
+	// Dating dates a single-phase transfer.
+	Dating
+}
+
+// Dating dates a new transfer or reversal: when it is effective (by
+// default when recorded) and the day it belongs to in the books (by
+// default EffectiveAt's UTC day, YYYY-MM-DD). NextOpenPeriod moves an entry
+// dated into a closed period to the first open day instead of having it
+// refused with period_closed.
+type Dating struct {
+	EffectiveAt    *time.Time `json:"effective_at,omitempty"`
+	ValueDate      string     `json:"value_date,omitempty"`
+	NextOpenPeriod bool       `json:"next_open_period,omitempty"`
+}
+
+// Dates are an entry's effective time and value date, set only when they
+// are not the defaults: effective when recorded, on that time's UTC day.
+// AdjustedFrom is set on an entry moved into the open period.
+type Dates struct {
+	EffectiveAt  *time.Time `json:"effective_at,omitempty"`
+	ValueDate    string     `json:"value_date,omitempty"`
+	AdjustedFrom string     `json:"adjusted_from,omitempty"`
 }
 
 // Move is the common transfer of amount from one account to another in
@@ -247,6 +272,8 @@ type Transfer struct {
 	Balancing *Balancing        `json:"balancing,omitempty"`
 	FX        *FX               `json:"fx,omitempty"`
 	Entries   []EntryRef        `json:"entries"`
+	// Dates are those of the entry that created the transfer.
+	Dates
 }
 
 // TransferPage is a page of transfers.
@@ -291,6 +318,7 @@ type ReverseRequest struct {
 	Postings  []PartialAmount   `json:"postings,omitempty"`
 	Reference string            `json:"reference,omitempty"`
 	Metadata  map[string]string `json:"metadata,omitempty"`
+	Dating
 }
 
 // Line is one account's part of a journal entry.
@@ -312,6 +340,7 @@ type Entry struct {
 	Lines      []Line     `json:"lines"`
 	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
 	FX         *FX        `json:"fx,omitempty"`
+	Dates
 }
 
 // FeedEntry is a journal entry with the balance alerts it raised, when
@@ -831,4 +860,28 @@ type KeyReload struct {
 	Removed    []string `json:"removed"`
 	Changed    []string `json:"changed"`
 	Expired    []string `json:"expired"`
+}
+
+// ClosePeriodRequest closes every value date through Through, a day
+// (YYYY-MM-DD) that has ended in UTC.
+type ClosePeriodRequest struct {
+	Through string `json:"through"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+// Period is one close: every value date through Through is closed, and
+// every entry after Seq was recorded after it.
+type Period struct {
+	Through  string    `json:"through"`
+	Reason   string    `json:"reason,omitempty"`
+	ClosedAt time.Time `json:"closed_at"`
+	Seq      uint64    `json:"seq"`
+}
+
+// PeriodList is every close, oldest first, and the first value date of
+// the open period (empty while nothing is closed).
+type PeriodList struct {
+	Closed   []Period `json:"closed"`
+	OpenFrom string   `json:"open_from,omitempty"`
+	AsOfSeq  uint64   `json:"as_of_seq"`
 }

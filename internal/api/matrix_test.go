@@ -174,6 +174,8 @@ func scopeCases(ids map[string]string) []scopeCase {
 		{"GET /v1/balance-monitors/{id}", in("/v1/balance-monitors/m1", "", 200), []scopeCall{{"/v1/balance-monitors/m2", "", 404}}},
 		{"DELETE /v1/balance-monitors/{id}", in("/v1/balance-monitors/m1", "", 200), []scopeCall{{"/v1/balance-monitors/m2", "", 404}}},
 		{"GET /v1/balance-alerts", in("/v1/balance-alerts?account=t1:a", "", 200), forbidden("/v1/balance-alerts", "/v1/balance-alerts?account=float")},
+		{"POST /v1/periods/close", nil, []scopeCall{{"/v1/periods/close", `{"through":"2030-02-01"}`, 403}}},
+		{"GET /v1/periods", in("/v1/periods", "", 200), nil},
 		{"GET /v1/reconciliations", in("/v1/reconciliations?account=t1:b", "", 200), forbidden("/v1/reconciliations", "/v1/reconciliations?account=float")},
 		{"GET /v1/reconciliations/{id}", in("/v1/reconciliations/r1", "", 200), []scopeCall{{"/v1/reconciliations/r2", "", 404}}},
 		{"GET /v1/reconciliations/breaks/aging", in("/v1/reconciliations/breaks/aging?account=t1:b", "", 200),
@@ -247,9 +249,10 @@ func TestScopeMatrix(t *testing.T) {
 			t.Errorf("two cases for %s", c.pattern)
 		}
 		covered[c.pattern] = true
-		// The export key is the public key that checks an export; it
-		// names no account, so every key may read it.
-		if len(c.out) == 0 && c.pattern != "GET /v1/export/key" {
+		// The export key is the public key that checks an export, and
+		// the closed periods are the days no entry may be dated in; they
+		// name no account, so every key may read them.
+		if len(c.out) == 0 && c.pattern != "GET /v1/export/key" && c.pattern != "GET /v1/periods" {
 			t.Errorf("%s has no call outside the scope", c.pattern)
 		}
 	}

@@ -78,6 +78,7 @@ func cmdTransferCreate(e *env, args []string) int {
 	fs.Var(md, "meta", "metadata key=value (repeatable)")
 	fs.BoolVar(&req.BalanceDebit, "balance-debit", false, "move at most what the debited account has available")
 	fs.BoolVar(&req.BalanceCredit, "balance-credit", false, "move at most what the credited account can take")
+	dating := addDatingFlags(fs, "the transfer")
 	key := fs.String("key", "", "idempotency key")
 	if _, ok := e.parse(fs, args, 0, ""); !ok {
 		return e.code
@@ -142,6 +143,7 @@ func cmdTransferCreate(e *env, args []string) int {
 			req.Metadata[k] = v
 		}
 	}
+	dating.apply(&req.Dating)
 	if req.Currency == "" {
 		return e.usageError("transfers create needs -currency (or currency in -file)")
 	}
@@ -395,6 +397,7 @@ func cmdTransferReverse(e *env, args []string) int {
 	reference := fs.String("reference", "", "the reversal's reference")
 	md := kv{}
 	fs.Var(md, "meta", "the reversal's metadata key=value (repeatable)")
+	dating := addDatingFlags(fs, "the reversal")
 	key := fs.String("key", "", "idempotency key")
 	pos, ok := e.parse(fs, args, 1, "a transfer ID")
 	if !ok {
@@ -405,7 +408,7 @@ func cmdTransferReverse(e *env, args []string) int {
 		return e.usageError("transfers reverse: %v", err)
 	}
 	var rev *ledgerd.ReverseRequest
-	if amounts != nil || *reference != "" || len(md) > 0 {
+	if amounts != nil || *reference != "" || len(md) > 0 || dating.set() {
 		rev = &ledgerd.ReverseRequest{Reference: *reference}
 		if amounts != nil {
 			rev.Amount, rev.Postings = amounts.Amount, amounts.Postings
@@ -413,6 +416,7 @@ func cmdTransferReverse(e *env, args []string) int {
 		if len(md) > 0 {
 			rev.Metadata = md
 		}
+		dating.apply(&rev.Dating)
 	}
 	t, err := e.client.ReverseTransfer(e.ctx, pos[0], rev, keyOpt(*key)...)
 	if err != nil {
@@ -440,6 +444,7 @@ func (e *env) showTransfer(t *ledgerd.Transfer) int {
 		if fx := t.FX; fx != nil {
 			rows = append(rows, row("fx", fmt.Sprintf("%s/%s at %s (%s, %s)", fx.Base, fx.Quote, fx.Rate, fx.Source, timeStr(fx.QuotedAt))))
 		}
+		rows = append(rows, datesRows(t.Dates)...)
 		entries := make([]string, len(t.Entries))
 		for n, en := range t.Entries {
 			entries[n] = fmt.Sprintf("%d %s", en.Seq, en.Kind)

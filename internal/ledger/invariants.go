@@ -59,6 +59,7 @@ type frozen struct {
 	// runs reviews have replaced since.
 	recons     []*reconRun
 	reconSaved map[uint64]*reconRun
+	periods    []Period // st.periods as of head
 }
 
 // accountImage is what commit changes in place on an account.
@@ -170,6 +171,7 @@ func (l *Ledger) freeze() *frozen {
 	v.alerts = st.alerts[:len(st.alerts):len(st.alerts)]
 	v.recons = st.recons[:len(st.recons):len(st.recons)]
 	v.reconSaved = map[uint64]*reconRun{}
+	v.periods = st.periods[:len(st.periods):len(st.periods)]
 	st.view = v
 	return v
 }
@@ -223,6 +225,11 @@ func (l *Ledger) step(name string) {
 //     amount, transfer and date the journal has, no movement or statement
 //     line appears twice, every match and break is what its kind says, and
 //     its match statuses are well formed.
+//  12. every account's roll-up equals the totals of its subtree.
+//  13. the accounting periods close later days in turn, each after its
+//     day ended, and no entry recorded after a close is dated into it,
+//     by value date or effective time; every transfer has the dates of
+//     the entry that created it.
 //
 // It checks a frozen view of the committed state (see frozen), so commits
 // continue while it runs: they wait for at most one chunk of auditChunk
@@ -351,6 +358,9 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 		index[accts[i].id] = i
 	}
 	rollupProblems(accts, index, bad)
+	if msg := periodProblem(&v.j, v.periods); msg != "" {
+		bad("periods: %s", msg)
+	}
 
 	// byNum finds an account's check by the number journal lines name it
 	// by, or holds -1 for an account the view does not list.
@@ -796,6 +806,9 @@ func transferFXProblem(tr *Transfer, j *journal, currencyOf func(string) string)
 	}
 	if fx := j.fx(tr.Entries[0].Seq); !sameFX(tr.FX, fx) {
 		return fmt.Sprintf("has rate %+v but the entry that created it has %+v", tr.FX, fx)
+	}
+	if d := j.dates(tr.Entries[0].Seq); !sameDates(tr.Dates, d) {
+		return fmt.Sprintf("has dates %+v but the entry that created it has %+v", tr.Dates, d)
 	}
 	return ""
 }

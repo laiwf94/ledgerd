@@ -242,6 +242,88 @@ roll-ups plus the account's own totals, and counts each account's
 children. API keys scoped to some accounts must have both the new account
 and its parent in scope.
 
+### Accounting periods and value dates
+
+Every journal entry has two dates besides the time it was recorded
+(`internal/ledger/period.go`): `effective_at`, the moment it counts from
+in the effective view of a balance, and `value_date`, the UTC day it
+belongs to in the books, which decides its accounting period. By default
+an entry is effective when it is recorded and its value date is that
+time's day. A single-phase transfer, alone or in a batch, and a reversal
+may give either: `effective_at` to book late what happened earlier (or to
+forward-date it), `value_date` for the day the books should carry it,
+which defaults to `effective_at`'s day. A hold may not, since a
+reservation is not booked; posting it is an entry of its own, effective
+when it is recorded. Dates equal to the defaults are not kept.
+
+Only entries with other dates carry them, as a `Dates` behind one pointer
+in the compact journal's rarely set `jmore`, and the transfer an entry
+creates shares the pointer, which makes it a transfer kept whole rather
+than rebuilt from its entry (see [compact transfers](#compact-transfers)).
+An undated entry costs nothing more, in memory or on the write path:
+`DateSpec.EffectiveAt` is a pointer, because `omitzero` on a `time.Time`
+boxes it to ask whether it is zero, an allocation on every command the
+writer encodes. The feed, the export, webhooks and the API show
+`effective_at`, `value_date` and `adjusted_from` only on entries and
+transfers that have them.
+
+**Closing a period.** `close_period` (`POST /v1/periods/close
+{"through":"2027-01-31","reason":"..."}`, admin, unscoped keys only)
+closes every value date through a day that has ended in UTC; today and
+later days are `invalid_argument`, and periods close only forward
+(`invalid_state` for a day already closed). The close is a logged command
+like any other, recorded with the journal head and time it was made, so
+replay, followers and point-in-time restore see it at exactly the same
+place. From then on an entry is refused with `period_closed` (409) if its
+value date is on or before the last closed day or its effective time is
+before the first open day; with `"next_open_period": true` it is moved
+instead, its value date to the first open day if it was closed and its
+effective time to that day's first instant if it was earlier, with the
+value date it asked for kept in `adjusted_from`. An entry nobody dated (a
+post, a void, an expiry, an extension) is moved the same way without being
+asked, which happens only when the clock runs back behind a close: the
+day had to end before it could close. So no entry recorded after a close
+is dated into it, by value date or effective time, and a report of a
+closed period, which reads the journal by value date, never changes.
+`GET /v1/periods` lists the closes and the first open day.
+
+**Bi-temporal balances.** `GET /v1/accounts/{id}` reads a balance along
+two axes. The recorded axis is what the ledger held: `as_of_seq`, as
+before, or `recorded_at`, a time, which selects the entries recorded by
+then. The effective axis, `effective_at`, counts of those only the
+entries effective by that time. The default is now on both, so
+`?effective_at=2027-01-15` is the balance on the 15th as known today, and
+adding `recorded_at=2027-01-31T23:59:59Z` gives it as it was known at
+month end, before any late entry booked in February. The answer says
+`as_of_seq` and `effective_at`; status and limits are as recorded.
+
+Both axes come from the account's history, which is in recorded order,
+plus a small index, the timeline. Entry times almost always rise with the
+sequence; an entry recorded at a time before an earlier entry's (the
+clock stepped back) is *late*, and the latest time recorded so far before
+each entry, which only rises, places every entry on the recorded axis, so
+`recorded_at` is a binary search over the journal. An entry whose
+effective time is not that recorded time, a dated entry or a late one,
+is an *exception*, listed under each account it touches. The balance as
+effective at `t` is then the history's balance at the last entry recorded
+by `t` (a binary search, as for `as_of_seq`), minus the exceptions in that
+prefix effective after `t`, plus the exceptions after it effective by `t`.
+The cost is O(log n) plus the account's exceptions, and the index holds
+nothing for an account that has none, which is almost every account. A
+roll-up in the effective view is the sum of the subtree's effective
+balances. A test checks both axes against a brute-force fold of the
+journal over random histories with dated entries, holds and a clock that
+runs back, live and after a restart.
+
+Snapshots (format 16) store the closes, and the dates of each entry and
+transfer that has them; loading one rebuilds the timeline, checks that
+each transfer has its creating entry's dates and that only a creating
+entry or one moved into the open period is dated, and checks the closes:
+each closes a later day after the one before, after the day ended, at a
+journal head no later than the snapshot's, and no entry after it is dated
+into it. The invariant checker makes the same check of the closes over
+its frozen view, and checks each transfer's dates against its entry.
+
 ### How the rules combine
 
 Every entry that touches an account passes the checks in `post` in one
@@ -977,11 +1059,12 @@ order. Items, in file order:
 
 | Tag | Item | Fields |
 |---|---|---|
-| `H` | header, first | `u` format version (15), `u` snapshot number, `u` journal head, `time` taken, `u` counts of accounts, transfers, entries and keys; from format 8 `u` count of webhook endpoints and `u` newest webhook version; from format 9 `u` counts of monitor definitions, balance monitors and balance alerts; from format 11 `u` count of reconciliation runs; from format 13 `bool` chained, then if set the 32-byte SHA-256 of the snapshot's log record line |
+| `H` | header, first | `u` format version (16), `u` snapshot number, `u` journal head, `time` taken, `u` counts of accounts, transfers, entries and keys; from format 8 `u` count of webhook endpoints and `u` newest webhook version; from format 9 `u` counts of monitor definitions, balance monitors and balance alerts; from format 11 `u` count of reconciliation runs; from format 13 `bool` chained, then if set the 32-byte SHA-256 of the snapshot's log record line; from format 16 `u` count of period closes |
+| `P` | period close, oldest first, from format 16 | `str` last day closed (YYYY-MM-DD), `str` reason, `time` closed, `u` journal head when closed |
 | `A` | account, by ID | `str` ID, `str` currency, `i` exponent, `str` normal balance, `bool` non-negative, `bool` non-positive, from format 7 `bool` exchange, from format 15 `str` type, code and parent, `meta`, `time` created; `i` debits posted, credits posted, debits pending, credits pending; `u` version; `u` count then per status change `u` journal head, `time`, `str` status, `str` reason; `u` count then per limit change `u` journal head, `time`, `str` kind, `i` amount (-1 for none), `str` reason; from format 15 `bool` in a tree, then if set the roll-up's four totals as above |
-| `T` | transfer, in the order of the entries that created them from format 14 (any transfer that is not created by an entry of its own, which only deliberately damaged state holds, after those by ID), by ID before | `str` ID, state, currency; `u` posting count then per posting `str` account, `str` direction, `i` amount, posted, reversed, and from format 7 `str` currency (empty for the transfer's own); `str` reference, `meta`, `time` created, `time` expires, `str` reverses; `u` count then `str` reversal IDs; `u` count then per entry `u` sequence, `str` kind; from format 5 a balancing byte (0 none, else bit 0 `balance_debit`, bit 1 `balance_credit`) followed, when not 0, by `i` requested amount and `i` amount; from format 7 a rate: `bool` set, then if set `str` base, quote, rate and source and `time` quoted, present exactly when a posting names another currency |
-| `E` | journal entry, by sequence from 1 | `u` sequence, `time`, `str` kind, transfer ID, currency; `u` line count then per line `str` account, `str` direction, `i` posted, `i` pending, and from format 7 `str` currency (empty for the entry's own); from format 6 `time` expires, set only on an `extend_pending` entry, which alone has no lines; from format 7 a rate as in `T`, only on the entry that creates a multi-currency transfer and equal to that transfer's |
-| `I` | idempotency key, oldest first | `str` key, 32-byte request hash, `time` stored, flags byte (1 error, 2 account result, 4 transfer result, 8 batch result, 16 error names a batch item, 32 webhook result, 64 monitor result, 128 reconciliation result); then if flagged: `str` code and message, and `u` item index if flag 16; an account as in `A` with `u` version, the four totals, `u` as-of sequence, then `str` status, `str` status reason and `time` changed, then `i` overdraft and credit limits (-1 for none) and `u` effective sequence; a transfer as in `T`; `i` count of reservations expired; `u` number of batch transfers if flag 8; then an endpoint as in `W` if flag 32; then, if flag 64, a monitor: a definition as in `D` followed by the fields of `M` after its definition; finally, if flag 128, `str` run ID, `u` run number, `u` matches changed |
+| `T` | transfer, in the order of the entries that created them from format 14 (any transfer that is not created by an entry of its own, which only deliberately damaged state holds, after those by ID), by ID before | `str` ID, state, currency; `u` posting count then per posting `str` account, `str` direction, `i` amount, posted, reversed, and from format 7 `str` currency (empty for the transfer's own); `str` reference, `meta`, `time` created, `time` expires, `str` reverses; `u` count then `str` reversal IDs; `u` count then per entry `u` sequence, `str` kind; from format 5 a balancing byte (0 none, else bit 0 `balance_debit`, bit 1 `balance_credit`) followed, when not 0, by `i` requested amount and `i` amount; from format 7 a rate: `bool` set, then if set `str` base, quote, rate and source and `time` quoted, present exactly when a posting names another currency; from format 16 dates: `bool` set, then if set `time` effective, `str` value date and `str` adjusted from, equal to its creating entry's |
+| `E` | journal entry, by sequence from 1 | `u` sequence, `time`, `str` kind, transfer ID, currency; `u` line count then per line `str` account, `str` direction, `i` posted, `i` pending, and from format 7 `str` currency (empty for the entry's own); from format 6 `time` expires, set only on an `extend_pending` entry, which alone has no lines; from format 7 a rate as in `T`, only on the entry that creates a multi-currency transfer and equal to that transfer's; from format 16 dates as in `T`, set only when they are not the defaults |
+| `I` | idempotency key, oldest first | `str` key, 32-byte request hash, `time` stored, flags byte (1 error, 2 account result, 4 transfer result, 8 batch result, 16 error names a batch item, 32 webhook result, 64 monitor result, 128 reconciliation result); then if flagged: `str` code and message, and `u` item index if flag 16; an account as in `A` with `u` version, the four totals, `u` as-of sequence, then `str` status, `str` status reason and `time` changed, then `i` overdraft and credit limits (-1 for none) and `u` effective sequence; a transfer as in `T`; `i` count of reservations expired; `u` number of batch transfers if flag 8; then an endpoint as in `W` if flag 32; then, if flag 64, a monitor: a definition as in `D` followed by the fields of `M` after its definition; then, if flag 128, `str` run ID, `u` run number, `u` matches changed; from format 16 a second flags byte (1 period result) and, if set, a close as in `P` |
 | `B` | one transfer of a batch result, right after its `I` item, in batch order | a transfer as in `T` |
 | `W` | webhook endpoint, by ID, from format 8 | `str` ID, URL, secret, account filter; `u` count then `str` kinds; `str` currency filter; from format 10 `str` alert mode, alert monitor, alert account; `u` max batch, `time` created, `u` version, `u` position, `u` next dead letter ID; `u` count then per dead letter `u` ID, after sequence, through sequence, entries, attempts, `str` error, `time` failed, `bool` replaying |
 | `D` | monitor definition, numbered from 0, from format 9: the live monitors' in ID order, then deleted monitors' in the order of their first alert | `str` ID, account; condition: `str` field, `str` operator, `i` value; `str` description, `time` created, `u` first entry watched |
@@ -1006,8 +1089,9 @@ endpoints, format 9 balance monitors and alerts, format 10 the alert
 subscriptions of webhook endpoints (older endpoints have none), format
 11 saved reconciliation runs, format 12 their tolerances, format 13 the
 chain head (older files are not compared with the chain), format 14
-lists transfers in creation order rather than by ID and format 15 adds
-the chart of accounts (older accounts have no type, code or parent); format 1 and 2
+lists transfers in creation order rather than by ID, format 15 adds
+the chart of accounts (older accounts have no type, code or parent) and
+format 16 accounting periods and entry dates (older ledgers have neither); format 1 and 2
 files, which lack those fields, still load with every account open and at
 the limits its flags give, and format 3 to 8 files, written before
 batches, balancing transfers, hold changes, multi-currency transfers,
@@ -2320,15 +2404,20 @@ That goes away when state moves to disk (#37).
 **Formats.** NDJSON lines are the feed's entry JSON byte for byte. CSV has a
 header and one row per entry line, `seq,time,kind,transfer_id,
 entry_currency,line,account,direction,currency,posted,pending,expires_at,
-fx_base,fx_quote,fx_rate,fx_source,fx_quoted_at`; an entry with two lines
+fx_base,fx_quote,fx_rate,fx_source,fx_quoted_at,effective_at,value_date,
+adjusted_from`; an entry with two lines
 is two rows with the same `seq` and `line` 0 and 1, and an
 `extend_pending` entry, which has no lines, is one row with the line
-columns empty. Times are RFC 3339 in UTC with nanoseconds.
+columns empty. The three date columns are empty for an entry whose dates
+are the defaults (effective at its time, on that time's UTC day). Times
+are RFC 3339 in UTC with nanoseconds. Manifest version 2 added the date
+columns; a version 1 export, whose CSV has the first 17 columns only,
+still verifies, and its header must be version 1's.
 
 **Manifest.** The last line describes the file:
 
 ```text
-{"manifest":{"version":1,"format":"csv","from":"...","to":"...","head_seq":4211,
+{"manifest":{"version":2,"format":"csv","from":"...","to":"...","head_seq":4211,
   "entries":3917,"rows":7834,"first_seq":7,"last_seq":4198,"bytes":1290412,
   "sha256":"...","checkpoints":[{"entries":65536,"seq":...,"bytes":...,"sha256":"..."}],
   "created_at":"...","key_id":"c32de43a3701c641"},"signature":"<base64>"}
@@ -2919,7 +3008,12 @@ breaks. Both runs, the review and the closed break survive the restart, and
 12. every account has as many children as name it as their parent, and
     every account in a tree has a roll-up equal to its own totals plus
     its children's roll-ups (see
-    [the chart of accounts](#the-chart-of-accounts)).
+    [the chart of accounts](#the-chart-of-accounts));
+13. the accounting periods close later days in turn, each after its day
+    ended and at a journal head no later than the newest, no entry
+    recorded after a close is dated into it by value date or effective
+    time, and every transfer has the dates of the entry that created it
+    (see [accounting periods and value dates](#accounting-periods-and-value-dates)).
 
 The checker is linear in the journal size, but commits do not wait for it.
 It checks a frozen, copy-on-write view of the committed state as of the
@@ -3547,7 +3641,7 @@ command again after a lost terminal and get the first run's result back.
 **Commands.** `status`; `accounts create|list|get|statement|freeze|
 unfreeze|close|limits|set-limit`; `transfers create|batch|list|get|post|
 void|increase|extend|reverse`; `recon run|list|get|confirm|reopen|aging`;
-`backup`; `replication segments|fence|promote`; `verify`; `export`;
+`periods list|close`; `backup`; `replication segments|fence|promote`; `verify`; `export`;
 `keys reload`. Flags may come before, after or among the arguments, and
 `--` ends them. The global `-server`, `-token`, `-o` and `-timeout` go
 before the command or among its flags; `LEDGERD_URL` and `LEDGERD_TOKEN`

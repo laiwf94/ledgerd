@@ -370,12 +370,12 @@ func (s *state) deleteTransfer(id string) {
 // currency and at its time, whose postings are its lines.
 func plainAt(j *journal, seq uint64, tr *Transfer) bool {
 	if tr.State != StatePosted || len(tr.Entries) != 1 || tr.Entries[0] != (EntryRef{Seq: seq, Kind: KindPosted}) ||
-		tr.ExpiresAt != (time.Time{}) || tr.Reverses != "" || tr.Reversals != nil || tr.Balancing != nil || tr.FX != nil {
+		tr.ExpiresAt != (time.Time{}) || tr.Reverses != "" || tr.Reversals != nil || tr.Balancing != nil || tr.FX != nil || tr.Dates != nil {
 		return false
 	}
 	e := j.at(seq)
 	if entryKinds[e.kind&kindMask] != KindPosted || e.tid != tr.ID || j.curs[e.cur] != tr.Currency || e.time() != tr.CreatedAt ||
-		e.more != nil && (e.more.fx != nil || e.more.lineCur != nil || !e.more.expiresAt.IsZero()) ||
+		e.more != nil && (e.more.fx != nil || e.more.lineCur != nil || !e.more.expiresAt.IsZero() || e.more.dates != nil) ||
 		len(e.lines) == 0 || len(e.lines) != len(tr.Postings) {
 		return false
 	}
@@ -539,7 +539,7 @@ const (
 // after it.
 func plainShaped(tr *Transfer) bool {
 	if tr.State != StatePosted || len(tr.Entries) != 1 || tr.Entries[0].Kind != KindPosted || !tr.ExpiresAt.IsZero() ||
-		tr.Reverses != "" || tr.Reversals != nil || tr.Balancing != nil || tr.FX != nil || len(tr.Postings) == 0 {
+		tr.Reverses != "" || tr.Reversals != nil || tr.Balancing != nil || tr.FX != nil || tr.Dates != nil || len(tr.Postings) == 0 {
 		return false
 	}
 	for i := range tr.Postings {
@@ -569,7 +569,7 @@ func (x *xferIndex) transferPrint(tr *Transfer) uint64 {
 // entryPrints reports whether e is a posted entry in one currency whose
 // fingerprint is print.
 func (x *xferIndex) entryPrints(e *Entry, print uint64) bool {
-	if e.Kind != KindPosted || e.FX != nil || !e.ExpiresAt.IsZero() || len(e.Lines) == 0 {
+	if e.Kind != KindPosted || e.FX != nil || !e.ExpiresAt.IsZero() || e.Dates != nil || len(e.Lines) == 0 {
 		return false
 	}
 	var h maphash.Hash

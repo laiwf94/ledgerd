@@ -51,6 +51,21 @@ journal too. `GET /v1/accounts?parent=cash`, `?type=asset` and
 `?code=1100` list the chart. See
 [the chart of accounts](docs/DESIGN.md#the-chart-of-accounts).
 
+Every entry has an `effective_at` time and a `value_date`, by default when
+it is recorded and that time's UTC day. A single-phase transfer or a
+reversal may give either, to book late what happened earlier or to
+forward-date it. `POST /v1/periods/close {"through":"2027-01-31"}` closes
+every value date through a day that has ended, and periods close only
+forward; from then on an entry dated into a closed period is refused with
+`period_closed`, or, with `"next_open_period": true`, moved to the first
+open day with the date it asked for kept in `adjusted_from`, so a closed
+period never changes. Balances are bi-temporal: `GET /v1/accounts/{id}`
+takes `as_of_seq` or `recorded_at` for what the ledger held at a point,
+and `effective_at` to count only the entries effective by a time, so
+`?recorded_at=2027-01-31T23:59:59Z&effective_at=2027-01-15` is "what we
+believed at month end the balance was on the 15th". See
+[accounting periods and value dates](docs/DESIGN.md#accounting-periods-and-value-dates).
+
 A transfer has 2 to 64 postings in one currency (or two, for a conversion), debits must equal credits in each,
 and either every posting applies or none does. Amounts are `int64` minor
 units and every addition is overflow-checked; there is no floating point
@@ -474,7 +489,7 @@ format is documented for libraries in other languages
 
 [cmd/ledgerctl](cmd/ledgerctl) is the command line for operators, built on
 the Go client. It covers accounts, transfers, statements, reconciliation,
-backups, replication (segments, fencing, promotion) and verification. It
+accounting periods, backups, replication (segments, fencing, promotion) and verification. It
 prints tables, or the API's JSON with `-o json`:
 
 ```sh
@@ -488,6 +503,9 @@ ledgerctl accounts create bank -currency USD -parent assets -code 1100
 ledgerctl transfers create -from cash -to alice -amount 5000 -currency USD -key topup-42
 ledgerctl transfers create -from alice -to cash -amount 900 -currency USD -pending -hold-timeout 10m
 ledgerctl transfers post tr_... -amount 700
+ledgerctl transfers create -from cash -to alice -amount 120 -currency USD -effective-at 2027-01-30T16:00:00Z
+ledgerctl periods close -through 2027-01-31 -reason "January"
+ledgerctl accounts get alice -effective-at 2027-01-31 -recorded-at 2027-02-03
 ledgerctl accounts statement alice -all
 ledgerctl recon run alice -file bank.csv -save -id march
 ledgerctl recon confirm march -all -note "checked"

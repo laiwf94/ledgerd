@@ -47,6 +47,7 @@ type jmore struct {
 	expiresAt time.Time // an extend_pending entry's new timeout
 	fx        *FX       // the rate, on the entry that creates a multi-currency transfer
 	lineCur   []string  // each line's own currency, "" where it is the entry's; nil when every line is in the entry's
+	dates     *Dates    // the entry's dates when not the defaults; see period.go
 }
 
 // entryKinds numbers the entry kinds for jentry.kind.
@@ -159,7 +160,7 @@ func (j *journal) read(seq uint64, e *Entry, buf []Line) []Line {
 	je := j.ents.at(int(seq - 1))
 	*e = Entry{Seq: seq, Time: je.time(), Kind: entryKinds[je.kind&kindMask], TransferID: je.tid, Currency: j.curs[je.cur]}
 	if m := je.more; m != nil {
-		e.ExpiresAt, e.FX = m.expiresAt, m.fx
+		e.ExpiresAt, e.FX, e.Dates = m.expiresAt, m.fx, m.dates
 	}
 	buf = buf[:0]
 	for i := range je.lines {
@@ -176,6 +177,7 @@ func (s *state) appendEntry(e *Entry) {
 		panic(fmt.Sprintf("ledger: entry %d appended at head %d", e.Seq, s.head()))
 	}
 	s.entries.push(s.encodeEntry(e))
+	s.noteEntry(e)
 }
 
 // encodeEntry builds the jentry that holds e.
@@ -188,7 +190,7 @@ func (s *state) encodeEntry(e *Entry) jentry {
 	} else {
 		je.ns = e.Time.UnixNano()
 	}
-	m.expiresAt, m.fx = e.ExpiresAt, e.FX
+	m.expiresAt, m.fx, m.dates = e.ExpiresAt, e.FX, e.Dates
 	if len(e.Lines) > 0 {
 		je.lines = carve(&s.lineSlab, len(e.Lines))
 		for i := range e.Lines {
@@ -202,7 +204,7 @@ func (s *state) encodeEntry(e *Entry) jentry {
 			}
 		}
 	}
-	if je.kind&kindTimeMore != 0 || !m.expiresAt.IsZero() || m.fx != nil || m.lineCur != nil {
+	if je.kind&kindTimeMore != 0 || !m.expiresAt.IsZero() || m.fx != nil || m.lineCur != nil || m.dates != nil {
 		je.more = new(m) // only now, so entries that need none cost no allocation
 	}
 	return je

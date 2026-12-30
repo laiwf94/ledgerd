@@ -61,6 +61,12 @@ func sampleEntries(n int) []ledger.Entry {
 			e.Lines = append(e.Lines,
 				ledger.Line{Account: "fx_eur", Direction: ledger.Debit, Currency: "EUR", Posted: 92},
 				ledger.Line{Account: "alice_eur", Direction: ledger.Credit, Currency: "EUR", Posted: 92})
+		case 4:
+			// A back-dated entry, and one moved into the open period.
+			e.Dates = &ledger.Dates{EffectiveAt: t0.Add(-48 * time.Hour), ValueDate: t0.Add(-48 * time.Hour).Format(ledger.DateLayout)}
+			if i%2 == 0 {
+				e.Dates.AdjustedFrom = "2029-12-31"
+			}
 		}
 		out = append(out, e)
 	}
@@ -137,6 +143,9 @@ func readBack(t *testing.T, format Format, b []byte) []ledger.Entry {
 			if r[12] != "" {
 				e.FX = &ledger.FX{Base: r[12], Quote: r[13], Rate: r[14], Source: r[15], QuotedAt: parseTime(r[16])}
 			}
+			if r[18] != "" {
+				e.Dates = &ledger.Dates{EffectiveAt: parseTime(r[17]), ValueDate: r[18], AdjustedFrom: r[19]}
+			}
 			out = append(out, e)
 		}
 		if r[5] == "" {
@@ -202,6 +211,37 @@ func TestRoundTrip(t *testing.T) {
 				t.Fatalf("another key: %+v", r)
 			}
 		})
+	}
+}
+
+// A version 1 export, whose CSV has no date columns, still verifies.
+func TestVersion1ExportsVerify(t *testing.T) {
+	s := testSigner(t, 1)
+	entries := sampleEntries(6)
+	for i := range entries {
+		entries[i].Dates = nil
+	}
+	nd, _ := writeExport(t, NDJSON, entries, 6, s)
+	cs, _ := writeExport(t, CSV, entries, 6, s)
+	// Cut the three date columns off every CSV row, header included.
+	rows, err := csv.NewReader(bytes.NewReader(body(cs))).ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v1 bytes.Buffer
+	w := csv.NewWriter(&v1)
+	for _, r := range rows {
+		w.Write(r[:len(r)-3])
+	}
+	w.Flush()
+	if !reflect.DeepEqual(rows[0][:len(rows[0])-3], csvHeaderV1) {
+		t.Fatalf("v1 header %q", rows[0])
+	}
+	old := func(m *Manifest) { m.Version, m.FirstSeq, m.LastSeq, m.HeadSeq = 1, 1, 6, 6 }
+	for name, b := range map[string][]byte{"ndjson": resign(t, NDJSON, body(nd), s, old), "csv": resign(t, CSV, v1.Bytes(), s, old)} {
+		if r := verify(t, b, s.PublicKey()); r.Status != StatusVerified {
+			t.Fatalf("%s: %+v", name, r)
+		}
 	}
 }
 
@@ -294,7 +334,8 @@ func TestStructuralChecks(t *testing.T) {
 		{"outside the period", resign(t, NDJSON, body(nd), s, func(m *Manifest) { ok(m); m.From = t0.Add(3 * time.Minute) }), "outside the period"},
 		{"at the period's end", resign(t, NDJSON, body(nd), s, func(m *Manifest) { ok(m); m.To = t0.Add(6 * time.Minute) }), "outside the period"},
 		{"format mismatch", resign(t, NDJSON, body(nd), s, func(m *Manifest) { ok(m); m.Format = CSV }), "says csv"},
-		{"unknown version", resign(t, NDJSON, body(nd), s, func(m *Manifest) { m.Version = 2 }), "version 2"},
+		{"unknown version", resign(t, NDJSON, body(nd), s, func(m *Manifest) { m.Version = 3 }), "version 3"},
+		{"CSV header of another version", resign(t, CSV, body(cs), s, func(m *Manifest) { ok(m); m.Version = 1 }), "header is version 2's"},
 		{"missing checkpoint", resign(t, NDJSON, body(nd), s, func(m *Manifest) {
 			ok(m)
 			m.Checkpoints = []Checkpoint{{Entries: 1}}

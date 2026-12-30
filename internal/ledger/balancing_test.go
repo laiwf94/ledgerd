@@ -372,9 +372,10 @@ func TestSnapshotRefusesBadBalancingFlags(t *testing.T) {
 		t.Fatalf("round trip: %+v %v", got, err)
 	}
 	// The flags byte follows the entry references; the two amounts are one
-	// byte each, and the rate's absent flag one more.
+	// byte each, and the absent flags of the rate and the dates one more
+	// each.
 	bad := append([]byte(nil), w.buf...)
-	bad[len(bad)-4] = 4
+	bad[len(bad)-5] = 4
 	if _, err := read(bad); err == nil || !strings.Contains(err.Error(), "balancing flags") {
 		t.Fatalf("bad flags: %v", err)
 	}

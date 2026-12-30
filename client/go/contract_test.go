@@ -504,6 +504,43 @@ func TestContract(t *testing.T) {
 		t.Fatalf("reopen %+v", rv)
 	}
 
+	// Periods: a back-dated sale, February closed, a late entry refused
+	// and then moved into March, and the balance as recorded and as
+	// effective.
+	feb := time.Date(2030, 2, 27, 12, 0, 0, 0, time.UTC)
+	late := Move("USD", "cash", "merchant", 15)
+	late.EffectiveAt = &feb
+	dt := must[*Transfer](t, "dated transfer")(c.CreateTransfer(ctx, late))
+	if dt.ValueDate != "2030-02-27" || dt.EffectiveAt == nil || !dt.EffectiveAt.Equal(feb) {
+		t.Fatalf("dated %+v", dt.Dates)
+	}
+	if p := must[*Period](t, "close")(c.ClosePeriod(ctx, ClosePeriodRequest{Through: "2030-02-28", Reason: "February"})); p.Through != "2030-02-28" || p.Seq == 0 {
+		t.Fatalf("close %+v", p)
+	}
+	if ps := must[*PeriodList](t, "periods")(c.Periods(ctx)); ps.OpenFrom != "2030-03-01" || len(ps.Closed) != 1 {
+		t.Fatalf("periods %+v", ps)
+	}
+	again := Move("USD", "cash", "merchant", 5)
+	again.ValueDate = "2030-02-10"
+	if _, err := c.CreateTransfer(ctx, again); !IsCode(err, CodePeriodClosed) {
+		t.Fatalf("late entry: %v", err)
+	}
+	again.NextOpenPeriod = true
+	if mv := must[*Transfer](t, "moved")(c.CreateTransfer(ctx, again)); mv.ValueDate != "2030-03-01" || mv.AdjustedFrom != "2030-02-10" {
+		t.Fatalf("moved %+v", mv.Dates)
+	}
+	rv := must[*Transfer](t, "dated reversal")(c.ReverseTransfer(ctx, dt.ID, &ReverseRequest{Amount: 1, Dating: Dating{ValueDate: "2030-03-02"}}))
+	if rv.ValueDate != "2030-03-02" {
+		t.Fatalf("dated reversal %+v", rv.Dates)
+	}
+	m0 := must[*Account](t, "merchant now")(c.GetAccount(ctx, "merchant"))
+	if a := must[*Account](t, "merchant in February")(c.GetAccountAt(ctx, "merchant", BalanceQuery{EffectiveAt: time.Date(2030, 2, 28, 0, 0, 0, 0, time.UTC)})); a.Balance.Posted != 15 || a.EffectiveAt == nil || a.AsOfSeq != m0.AsOfSeq {
+		t.Fatalf("merchant effective in February %+v", a)
+	}
+	if a := must[*Account](t, "merchant recorded")(c.GetAccountAt(ctx, "merchant", BalanceQuery{RecordedAt: time.Date(2030, 3, 1, 9, 0, 0, 0, time.UTC), EffectiveAt: feb})); a.Balance.Posted != 15 {
+		t.Fatalf("merchant recorded %+v", a)
+	}
+
 	must[*Account](t, "freeze")(c.FreezeAccount(ctx, "spare", "review"))
 	if a := must[*Account](t, "frozen")(c.GetAccount(ctx, "spare")); a.Status != "frozen" || a.StatusReason != "review" {
 		t.Fatalf("frozen %+v", a)

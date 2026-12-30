@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 )
 
 // Health calls GET /healthz.
@@ -101,6 +102,31 @@ func (c *Client) GetAccount(ctx context.Context, id string, opts ...CallOption) 
 // GetAccountAsOf reads an account as of a journal entry.
 func (c *Client) GetAccountAsOf(ctx context.Context, id string, asOfSeq uint64, opts ...CallOption) (*Account, error) {
 	q := url.Values{"as_of_seq": {strconv.FormatUint(asOfSeq, 10)}}
+	return call[Account](ctx, c, c.get("/v1/accounts/"+esc(id), q, opts))
+}
+
+// BalanceQuery selects a bi-temporal read. The recorded axis is what the
+// ledger held: as of AsOfSeq, or at RecordedAt (not both; neither is now).
+// EffectiveAt, when set, counts only the entries effective by then.
+type BalanceQuery struct {
+	AsOfSeq     uint64
+	RecordedAt  time.Time
+	EffectiveAt time.Time
+}
+
+// GetAccountAt reads an account as recorded at a journal position or a
+// time, and as effective at a time.
+func (c *Client) GetAccountAt(ctx context.Context, id string, bq BalanceQuery, opts ...CallOption) (*Account, error) {
+	q := url.Values{}
+	if bq.AsOfSeq != 0 {
+		q.Set("as_of_seq", strconv.FormatUint(bq.AsOfSeq, 10))
+	}
+	if !bq.RecordedAt.IsZero() {
+		q.Set("recorded_at", bq.RecordedAt.UTC().Format(time.RFC3339Nano))
+	}
+	if !bq.EffectiveAt.IsZero() {
+		q.Set("effective_at", bq.EffectiveAt.UTC().Format(time.RFC3339Nano))
+	}
 	return call[Account](ctx, c, c.get("/v1/accounts/"+esc(id), q, opts))
 }
 
