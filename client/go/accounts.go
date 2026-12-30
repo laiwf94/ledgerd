@@ -42,6 +42,10 @@ func (c *Client) CreateAccount(ctx context.Context, a AccountRequest, opts ...Ca
 type ListAccountsParams struct {
 	Currency string
 	Prefix   string
+	// Type, Parent and Code select by place in the chart of accounts.
+	Type     AccountType
+	Parent   string
+	Code     string
 	Metadata map[string]string
 	Limit    int
 	// Cursor is the NextCursor of the previous page.
@@ -52,6 +56,9 @@ func (p ListAccountsParams) values() url.Values {
 	q := query{}
 	q.str("currency", p.Currency)
 	q.str("prefix", p.Prefix)
+	q.str("type", string(p.Type))
+	q.str("parent", p.Parent)
+	q.str("code", p.Code)
 	q.metadata(p.Metadata)
 	q.int("limit", p.Limit)
 	q.str("cursor", p.Cursor)

@@ -151,6 +151,18 @@ paths:
           in: query
           description: Only accounts whose ID starts with this.
           schema: {type: string}
+        - name: type
+          in: query
+          description: Only accounts of this type.
+          schema: {$ref: "#/components/schemas/AccountType"}
+        - name: parent
+          in: query
+          description: Only the children of this account.
+          schema: {type: string}
+        - name: code
+          in: query
+          description: Only the account with this code.
+          schema: {type: string}
         - $ref: "#/components/parameters/MetadataFilter"
         - $ref: "#/components/parameters/Limit"
         - $ref: "#/components/parameters/Cursor"
@@ -1414,7 +1426,10 @@ components:
     AccountRequest:
       type: object
       additionalProperties: false
-      required: [id, currency, normal_balance]
+      required: [id, currency]
+      description: >-
+        normal_balance may be left out when type, or the type of the parent,
+        implies it: debit for asset and expense, credit for the others.
       properties:
         id: {$ref: "#/components/schemas/Id"}
         currency:
@@ -1430,7 +1445,23 @@ components:
         exchange:
           type: boolean
           description: A currency exchange account, which multi-currency transfers convert through.
+        type: {$ref: "#/components/schemas/AccountType"}
+        code: {$ref: "#/components/schemas/AccountCode"}
+        parent:
+          $ref: "#/components/schemas/Id"
+          description: >-
+            An existing account in the same currency that this one rolls up
+            into. A child takes its parent's type, and a chart is at most 8
+            levels deep.
         metadata: {$ref: "#/components/schemas/Metadata"}
+    AccountType:
+      type: string
+      description: The accounting class of an account.
+      enum: [asset, liability, equity, revenue, expense]
+    AccountCode:
+      type: string
+      description: A code no other account has, such as 1000 or 4010.
+      pattern: "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,31}$"
     Account:
       type: object
       additionalProperties: false
@@ -1445,6 +1476,9 @@ components:
         non_negative: {type: boolean}
         non_positive: {type: boolean}
         exchange: {type: boolean}
+        type: {$ref: "#/components/schemas/AccountType"}
+        code: {$ref: "#/components/schemas/AccountCode"}
+        parent: {$ref: "#/components/schemas/Id"}
         metadata: {$ref: "#/components/schemas/Metadata"}
         created_at: {type: string, format: date-time}
         version:
@@ -1458,6 +1492,14 @@ components:
         as_of_seq:
           type: integer
           description: The journal position the balance reflects.
+        children:
+          type: integer
+          description: How many accounts name this one as their parent.
+        rollup:
+          $ref: "#/components/schemas/Balance"
+          description: >-
+            Set on an account with children: the balance of the account and
+            all its descendants together, as of as_of_seq.
     Balance:
       type: object
       additionalProperties: false

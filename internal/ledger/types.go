@@ -89,7 +89,12 @@ type Account struct {
 	// one currency on the other side of conversions. Every multi-currency
 	// transfer converts through exchange accounts, one or more in each of
 	// its currencies, and its rate is checked against what they move.
-	Exchange  bool              `json:"exchange,omitempty"`
+	Exchange bool `json:"exchange,omitempty"`
+	// Type, Code and Parent place the account in a chart of accounts (see
+	// chart.go). All three are optional and never change.
+	Type      AccountType       `json:"type,omitempty"`
+	Code      string            `json:"code,omitempty"`
+	Parent    string            `json:"parent,omitempty"`
 	Metadata  map[string]string `json:"metadata,omitempty"`
 	CreatedAt time.Time         `json:"created_at"`
 }
@@ -163,6 +168,12 @@ type AccountState struct {
 	Limits Limits `json:"limits"`
 	// AsOfSeq is the journal sequence the balance reflects.
 	AsOfSeq uint64 `json:"as_of_seq"`
+	// Children counts the accounts whose parent this account is. Rollup,
+	// set when there are any, is the balance of the account and all its
+	// descendants together as of AsOfSeq (a descendant opened later had
+	// nothing then).
+	Children int          `json:"children,omitempty"`
+	Rollup   *BalanceView `json:"rollup,omitempty"`
 }
 
 // LimitKind names one of an account's two balance limits.

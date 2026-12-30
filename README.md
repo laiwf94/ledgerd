@@ -39,6 +39,18 @@ existing holds can still be voided or expire, unfrozen again, or closed once
 its balance is zero and it holds no reservations; a closed account takes no
 more entries.
 
+Accounts can form a chart of accounts. An account may have a `type`
+(`asset`, `liability`, `equity`, `revenue` or `expense`, which implies the
+normal balance unless one is given, as for a contra account), a `code` no
+other account has, such as `1100`, and a `parent` in the same currency.
+A child takes its parent's type, and a chart is at most 8 levels deep. An
+account with children reports `children` and a `rollup`: the balance of
+the account and all its descendants together, kept up to date by every
+entry rather than summed when read, and available as of any point in the
+journal too. `GET /v1/accounts?parent=cash`, `?type=asset` and
+`?code=1100` list the chart. See
+[the chart of accounts](docs/DESIGN.md#the-chart-of-accounts).
+
 A transfer has 2 to 64 postings in one currency (or two, for a conversion), debits must equal credits in each,
 and either every posting applies or none does. Amounts are `int64` minor
 units and every addition is overflow-checked; there is no floating point
@@ -471,6 +483,8 @@ export LEDGERD_URL=http://localhost:8080 LEDGERD_TOKEN=$KEY
 
 ledgerctl accounts create cash -currency USD -normal debit
 ledgerctl accounts create alice -currency USD -normal credit -meta tier=gold
+ledgerctl accounts create assets -currency USD -type asset -code 1000
+ledgerctl accounts create bank -currency USD -parent assets -code 1100
 ledgerctl transfers create -from cash -to alice -amount 5000 -currency USD -key topup-42
 ledgerctl transfers create -from alice -to cash -amount 900 -currency USD -pending -hold-timeout 10m
 ledgerctl transfers post tr_... -amount 700

@@ -68,10 +68,12 @@ type accountImage struct {
 	hist    history
 	life    []statusChange
 	limits  []limitChange
+	roll    Balance
+	kids    int32
 }
 
 func image(a *account) accountImage {
-	return accountImage{bal: a.bal, version: a.version, hist: a.hist, life: a.life, limits: a.limits}
+	return accountImage{bal: a.bal, version: a.version, hist: a.hist, life: a.life, limits: a.limits, roll: a.roll, kids: a.kids}
 }
 
 // keepAccount saves a's values before commit changes them for the first time
@@ -244,6 +246,11 @@ type acctCheck struct {
 	life     []statusChange
 	limits   []limitChange
 	folded   Balance
+	// parent, roll and kids are the account's place in the chart of
+	// accounts as of head; see chart.go.
+	parent string
+	roll   Balance
+	kids   int32
 	// rows reads the history in step with the journal: each line that
 	// posts to the account must be its next row. off is set at the first
 	// row found wrong, and the rest are not checked.
@@ -333,7 +340,8 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 				continue
 			}
 			accts = append(accts, acctCheck{id: id, cur: a.Currency, exchange: a.Exchange, normal: a.NormalBalance, init: initialBounds(&a.Account),
-				bal: im.bal, version: im.version, hist: im.hist, rows: im.hist.from(0), life: im.life, limits: im.limits})
+				bal: im.bal, version: im.version, hist: im.hist, rows: im.hist.from(0), life: im.life, limits: im.limits,
+				parent: a.Parent, roll: im.roll, kids: im.kids})
 		}
 		l.mu.RUnlock()
 		l.step("accounts")
@@ -342,6 +350,7 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 	for i := range accts {
 		index[accts[i].id] = i
 	}
+	rollupProblems(accts, index, bad)
 
 	// byNum finds an account's check by the number journal lines name it
 	// by, or holds -1 for an account the view does not list.
@@ -878,4 +887,64 @@ func holdProblem(tr *Transfer, j *journal) string {
 		return fmt.Sprintf("expires at %v but its last extension set %v", tr.ExpiresAt, extended)
 	}
 	return ""
+}
+
+// rollupProblems checks the chart of accounts as of head: each account in a
+// tree has as many children as the view lists, and its roll-up is its own
+// totals plus its children's roll-ups. An account the view lists was
+// opened by head, and so was its parent.
+func rollupProblems(accts []acctCheck, index map[string]int, bad func(string, ...any)) {
+	type sum struct {
+		b    Balance
+		kids int32
+		over bool
+	}
+	sums := map[int]*sum{}
+	get := func(k int) *sum {
+		s := sums[k]
+		if s == nil {
+			s = &sum{}
+			sums[k] = s
+		}
+		return s
+	}
+	for i := range accts {
+		a := &accts[i]
+		if a.parent == "" {
+			continue
+		}
+		k, ok := index[a.parent]
+		if !ok {
+			bad("account %s names parent %s, which the ledger does not list", a.id, a.parent)
+			continue
+		}
+		s := get(k)
+		s.kids++
+		var ok2 bool
+		if s.b, ok2 = addBalances(s.b, a.roll); !ok2 {
+			s.over = true
+		}
+	}
+	for i := range accts {
+		a := &accts[i]
+		s := sums[i]
+		if s == nil {
+			s = &sum{}
+		}
+		if a.kids != s.kids {
+			bad("account %s counts %d children but %d accounts name it as their parent", a.id, a.kids, s.kids)
+			continue
+		}
+		if a.parent == "" && a.kids == 0 {
+			continue
+		}
+		want, ok := addBalances(s.b, a.bal)
+		if s.over || !ok {
+			bad("the subtree of account %s overflows its totals", a.id)
+			continue
+		}
+		if a.roll != want {
+			bad("account %s has roll-up %+v but its subtree totals %+v", a.id, a.roll, want)
+		}
+	}
 }

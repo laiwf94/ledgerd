@@ -40,15 +40,20 @@ const (
 	MaxBatchBytes = wal.MaxRecord
 )
 
-// AccountSpec opens an account.
+// AccountSpec opens an account. NormalBalance may be left out when Type, or
+// the type of the parent, implies it (see chart.go).
 type AccountSpec struct {
 	ID            string    `json:"id"`
 	Currency      string    `json:"currency"`
-	NormalBalance Direction `json:"normal_balance"`
+	NormalBalance Direction `json:"normal_balance,omitempty"`
 	NonNegative   bool      `json:"non_negative,omitempty"`
 	NonPositive   bool      `json:"non_positive,omitempty"`
 	// Exchange opens a currency exchange account; see Account.Exchange.
-	Exchange bool              `json:"exchange,omitempty"`
+	Exchange bool `json:"exchange,omitempty"`
+	// Type, Code and Parent place the account in the chart of accounts.
+	Type     AccountType       `json:"type,omitempty"`
+	Code     string            `json:"code,omitempty"`
+	Parent   string            `json:"parent,omitempty"`
 	Metadata map[string]string `json:"metadata,omitempty"`
 }
 
@@ -411,8 +416,19 @@ func (s *AccountSpec) validate() *Error {
 	if err := validateCurrency(s.Currency); err != nil {
 		return err
 	}
-	if !s.NormalBalance.valid() {
+	switch {
+	case s.NormalBalance != "" && !s.NormalBalance.valid():
 		return errf(CodeInvalid, "normal_balance must be debit or credit")
+	case s.NormalBalance == "" && s.Type == "" && s.Parent == "":
+		return errf(CodeInvalid, "normal_balance must be debit or credit, or give a type to imply it")
+	case s.Type != "" && !s.Type.valid():
+		return errf(CodeInvalid, "type must be asset, liability, equity, revenue or expense")
+	case s.Code != "" && !ValidAccountCode(s.Code):
+		return errf(CodeInvalid, "code must be 1 to %d characters of letters, digits and _ . : -", MaxAccountCode)
+	case s.Parent != "" && !ValidID(s.Parent):
+		return errf(CodeInvalid, "parent is not a valid account id")
+	case s.Parent == s.ID:
+		return errf(CodeInvalid, "an account can't be its own parent")
 	}
 	if s.NonNegative && s.NonPositive {
 		return errf(CodeInvalid, "an account can't be both non_negative and non_positive")

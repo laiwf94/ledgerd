@@ -339,6 +339,10 @@ func TestAccountScopes(t *testing.T) {
 	}
 	f.must(200, "GET", "/v1/export/key", "", tenant...)
 
+	// A child's parent must be in scope too: its roll-up would move.
+	f.must(201, "POST", "/v1/accounts", `{"id":"t1:c","currency":"USD","normal_balance":"debit","parent":"t1:a"}`, tenant...)
+	denied(f.call("POST", "/v1/accounts", `{"id":"t1:d","currency":"USD","normal_balance":"debit","parent":"t2:a"}`, tenant...), "account t2:a is "+outside)
+
 	// Balance monitors and alerts.
 	cond := `"condition":{"field":"available","operator":"less_than","value":0}`
 	f.must(201, "POST", "/v1/balance-monitors", `{"id":"m1","account":"t1:a",`+cond+`}`, tenant...)

@@ -81,8 +81,10 @@ const (
 	// are not compared. Version 14 lists transfers in the order of the
 	// entries that created them instead of by ID, so writing one sorts
 	// nothing and loading one reads the journal in order; readers never
-	// relied on the order, so the items are the same.
-	snapVersion    = 14
+	// relied on the order, so the items are the same. Version 15 adds the
+	// chart of accounts: an account's type, code and parent, and the
+	// roll-up of each account in a tree. Older accounts have none.
+	snapVersion    = 15
 	snapPrefix     = "snapshot-"
 	snapSuffix     = ".snap"
 	snapTmpSuffix  = ".tmp"
@@ -122,6 +124,8 @@ type snapAccount struct {
 	version uint64
 	life    []statusChange
 	limits  []limitChange
+	inTree  bool
+	roll    Balance
 }
 
 type snapIdem struct {
@@ -162,7 +166,8 @@ func (l *Ledger) capture(num uint64, now time.Time) *snapshot {
 		xfers:    st.captureTransfers(),
 		entries:  st.journal()}
 	for _, a := range st.accounts {
-		s.accounts = append(s.accounts, snapAccount{Account: a.Account, bal: a.bal, version: a.version, life: a.life, limits: a.limits})
+		s.accounts = append(s.accounts, snapAccount{Account: a.Account, bal: a.bal, version: a.version, life: a.life, limits: a.limits,
+			inTree: a.inTree(), roll: a.roll})
 	}
 	s.hookGen = st.hookGen
 	for _, h := range st.hooks {
@@ -393,6 +398,11 @@ func (w *snapWriter) account(a *Account) {
 	w.flag(a.NonPositive)
 	if w.ver >= 7 {
 		w.flag(a.Exchange)
+	}
+	if w.ver >= 15 {
+		w.str(string(a.Type))
+		w.str(a.Code)
+		w.str(a.Parent)
 	}
 	w.meta(a.Metadata)
 	w.when(a.CreatedAt)
@@ -671,6 +681,12 @@ func (w *snapWriter) encode(s *snapshot) error {
 				w.str(string(c.kind))
 				w.i(c.amount)
 				w.str(c.reason)
+			}
+		}
+		if w.ver >= 15 {
+			w.flag(a.inTree)
+			if a.inTree {
+				w.balance(a.roll)
 			}
 		}
 		w.item()
@@ -1169,9 +1185,14 @@ func (r *snapReader) account() Account {
 	if r.ver >= 7 {
 		a.Exchange = r.flag()
 	}
+	if r.ver >= 15 {
+		a.Type, a.Code, a.Parent = AccountType(r.sym()), r.str(), r.str()
+	}
 	a.Metadata, a.CreatedAt = r.meta(), r.when()
 	if r.err == nil {
-		if c, ok := money.Lookup(a.Currency); !ok || c.Exponent != a.Exponent || !ValidID(a.ID) {
+		if c, ok := money.Lookup(a.Currency); !ok || c.Exponent != a.Exponent || !ValidID(a.ID) ||
+			a.Type != "" && !a.Type.valid() || a.Code != "" && !ValidAccountCode(a.Code) ||
+			a.Parent != "" && (!ValidID(a.Parent) || a.Parent == a.ID) {
 			r.fail("bad account %q", a.ID)
 		}
 	}
@@ -1583,11 +1604,15 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 	created := make([]uint64, (nEntries+63)/64)
 	st.xs.ix.presize(int(nTransfers))
 	var scratch Transfer
+	rolls := map[string]Balance{}
 	for k := uint64(0); k < nAccounts && r.err == nil; k++ {
 		r.expect(snapItemAcct)
 		a := &account{Account: r.account(), bal: r.balance(), version: r.u()}
 		a.life = r.life(a.ID, s.head)
 		a.limits = r.limits(a.ID, s.head)
+		if r.ver >= 15 && r.flag() {
+			rolls[a.ID] = r.balance()
+		}
 		if r.err != nil {
 			break
 		}
@@ -1743,6 +1768,11 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 			if f != a.bal || a.version != uint64(a.hist.len()) {
 				r.fail("account %s totals or version do not match its journal entries", id)
 				break
+			}
+		}
+		if r.err == nil {
+			if msg := st.treeProblem(rolls); msg != "" {
+				r.fail("chart of accounts: %s", msg)
 			}
 		}
 	}

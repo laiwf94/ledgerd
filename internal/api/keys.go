@@ -548,7 +548,13 @@ func (s *Server) authorizeCommand(r *http.Request, cmd *ledger.Command) error {
 	}
 	switch {
 	case cmd.CreateAccount != nil:
-		return accounts(cmd.CreateAccount.ID)
+		if err := accounts(cmd.CreateAccount.ID); err != nil {
+			return err
+		}
+		if cmd.CreateAccount.Parent != "" {
+			return accounts(cmd.CreateAccount.Parent)
+		}
+		return nil
 	case cmd.CreateTransfer != nil:
 		return transfer(cmd.CreateTransfer)
 	case cmd.CreateBatch != nil:

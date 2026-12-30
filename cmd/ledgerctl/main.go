@@ -59,8 +59,9 @@ const usage = `usage: ledgerctl [global flags] command [subcommand] [flags] [arg
 
 Commands:
   status                              the server's role, journal head and epoch
-  accounts create ID -currency C -normal debit|credit [-non-negative] [-non-positive] [-meta k=v]...
-  accounts list [-currency C] [-prefix P] [-meta k=v]... [-limit N] [-cursor C] [-all]
+  accounts create ID -currency C (-normal debit|credit | -type T | -parent P) [-code C]
+                   [-non-negative] [-non-positive] [-meta k=v]...
+  accounts list [-currency C] [-prefix P] [-type T] [-parent P] [-code C] [-meta k=v]... [-limit N] [-cursor C] [-all]
   accounts get ID [-as-of-seq N]
   accounts statement ID [-after-seq N] [-limit N] [-all]
   accounts freeze|unfreeze|close ID [-reason R]

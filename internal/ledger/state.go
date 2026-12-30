@@ -21,6 +21,10 @@ type account struct {
 	// num numbers the account in the journal's lines: state.acctIDs[num]
 	// is its ID.
 	num uint32
+	// kids counts the account's children in the chart of accounts, and
+	// roll, kept while the account has a parent or a child, is its
+	// roll-up: the totals of the account and its descendants. See chart.go.
+	kids int32
 	// life lists the account's status changes, oldest first; nil while it
 	// has never left open. A new change replaces the slice, so readers may
 	// keep the old one without a lock.
@@ -28,6 +32,7 @@ type account struct {
 	// limits lists the account's set_limit changes, oldest first, replaced
 	// the same way as life.
 	limits []limitChange
+	roll   Balance
 }
 
 // state is the committed ledger. Only the writer goroutine changes it, and
@@ -54,6 +59,10 @@ type state struct {
 	reconByID map[string]uint64      // run ID to number
 	// reconItems counts the matches and breaks all runs hold.
 	reconItems int
+	// codes maps account codes to account IDs, and kids each parent's ID
+	// to its children's, in the order they were added. See chart.go.
+	codes map[string]string
+	kids  map[string][]string
 
 	// view is set while the invariant checker scans a frozen copy of the
 	// state. commit saves into it whatever it is about to overwrite.
@@ -62,7 +71,8 @@ type state struct {
 
 func newState() *state {
 	return &state{accounts: map[string]*account{}, xs: newXstore(), curNum: map[string]uint32{}, ix: newIndexes(), hooks: map[string]*Webhook{},
-		monitors: map[string]*monState{}, byAccount: map[string][]*monState{}, reconByID: map[string]uint64{}}
+		monitors: map[string]*monState{}, byAccount: map[string][]*monState{}, reconByID: map[string]uint64{},
+		codes: map[string]string{}, kids: map[string][]string{}}
 }
 
 func (s *state) head() uint64 { return uint64(s.entries.len()) }
@@ -77,6 +87,12 @@ func (s *state) addAccount(a *account) {
 	s.accounts[a.ID] = a
 	s.order = append(s.order, a.ID)
 	s.ix.addAccount(&a.Account)
+	if a.Code != "" {
+		s.codes[a.Code] = a.ID
+	}
+	if a.Parent != "" {
+		s.kids[a.Parent] = append(s.kids[a.Parent], a.ID)
+	}
 }
 
 // expiry schedules a pending transfer's timeout. Entries are removed lazily:
@@ -128,7 +144,11 @@ type txn struct {
 	recons    []*reconRun         // runs saved or reviewed, in order
 	// newAccounts counts the accounts the txn creates, for caps.accounts.
 	newAccounts int
-	caps        caps // set by the writer for live commands; zero on replay; see caps.go
+	// codes maps the codes of the accounts the txn creates to their IDs,
+	// and rolls holds the roll-ups post is changing; see chart.go.
+	codes map[string]string
+	rolls []rollStage
+	caps  caps // set by the writer for live commands; zero on replay; see caps.go
 
 	// Scratch kept between batches by the writer, which reuses one txn
 	// (see reset): next holds a posting's new balances, and spare holds
@@ -206,7 +226,7 @@ type pendingRow struct {
 }
 
 func newTxn(st *state, now time.Time) *txn {
-	return &txn{st: st, now: now, accounts: map[string]*account{}, transfers: map[string]*Transfer{}}
+	return &txn{st: st, now: now, accounts: map[string]*account{}, transfers: map[string]*Transfer{}, codes: map[string]string{}}
 }
 
 // reset readies a committed or dropped txn for the next batch, keeping its
@@ -216,6 +236,7 @@ func (t *txn) reset(st *state, now time.Time) {
 	t.st, t.now = st, now
 	clear(t.accounts)
 	clear(t.transfers)
+	clear(t.codes)
 	clear(t.order)
 	t.order = t.order[:0]
 	clear(t.entries)
@@ -286,7 +307,7 @@ func (t *txn) commit() {
 			if v != nil {
 				v.keepAccount(a)
 			}
-			a.bal, a.version, a.life, a.limits = c.bal, c.version, c.life, c.limits
+			a.bal, a.version, a.life, a.limits, a.roll, a.kids = c.bal, c.version, c.life, c.limits, c.roll, c.kids
 			// Nothing else points at the copy: outcomes hold values, and
 			// a savepoint's copies were either restored into t.accounts
 			// or dropped with the batch.
@@ -420,9 +441,20 @@ func (t *txn) createAccount(s *AccountSpec) (Outcome, *Error) {
 	if err := t.roomForAccount(); err != nil {
 		return Outcome{}, err
 	}
-	t.newAccounts++
 	a := &account{Account: Account{ID: s.ID, Currency: cur.Code, Exponent: cur.Exponent, NormalBalance: s.NormalBalance,
-		NonNegative: s.NonNegative, NonPositive: s.NonPositive, Exchange: s.Exchange, Metadata: copyMap(s.Metadata), CreatedAt: t.now}}
+		NonNegative: s.NonNegative, NonPositive: s.NonPositive, Exchange: s.Exchange, Type: s.Type, Code: s.Code, Parent: s.Parent,
+		Metadata: copyMap(s.Metadata), CreatedAt: t.now}}
+	parent, err := t.placeAccount(s, &a.Account)
+	if err != nil {
+		return Outcome{}, err
+	}
+	t.newAccounts++
+	if parent != nil {
+		t.adoptChild(parent)
+	}
+	if a.Code != "" {
+		t.codes[a.Code] = a.ID
+	}
 	t.accounts[s.ID] = a
 	st := a.state(t.st.head() + uint64(len(t.entries)))
 	return Outcome{Account: &st}, nil
@@ -436,6 +468,11 @@ func (a *account) state(asOf uint64) AccountState {
 		s.Status = StatusOpen
 	}
 	s.Limits = limitsView(&a.Account, a.limits, asOf)
+	if a.kids > 0 {
+		s.Children = int(a.kids)
+		r := a.roll.View(a.NormalBalance)
+		s.Rollup = &r
+	}
 	return s
 }
 
@@ -894,6 +931,8 @@ func currenciesOf(ps []Posting) []string {
 // every check passes.
 func (t *txn) post(kind EntryKind, transferID, currency string, lines []Line, fx, conv *FX) (uint64, *Error) {
 	accts := make([]*account, len(lines))
+	clear(t.rolls) // what a refused entry staged
+	t.rolls = t.rolls[:0]
 	t.next = slices.Grow(t.next[:0], len(lines))[:len(lines)]
 	next := t.next
 	for i, ln := range lines {
@@ -914,6 +953,11 @@ func (t *txn) post(kind EntryKind, transferID, currency string, lines []Line, fx
 		if err := a.bounds().check(a.ID, a.NormalBalance, a.bal, nb); err != nil {
 			return 0, err
 		}
+		if a.inTree() {
+			if err := t.stageRollups(a, ln); err != nil {
+				return 0, err
+			}
+		}
 		accts[i], next[i] = a, nb
 	}
 	if conv != nil {
@@ -922,6 +966,7 @@ func (t *txn) post(kind EntryKind, transferID, currency string, lines []Line, fx
 			return 0, errf(CodeInvalid, "%s", msg)
 		}
 	}
+	t.applyRollups()
 	seq := t.nextSeq()
 	for i, a := range accts {
 		a.bal = next[i]

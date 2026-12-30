@@ -29,14 +29,30 @@ type Ready struct {
 	Epoch  uint64 `json:"epoch"`
 }
 
-// AccountRequest opens an account.
+// AccountType is the accounting class of an account in the chart of
+// accounts.
+type AccountType string
+
+const (
+	Asset     AccountType = "asset"
+	Liability AccountType = "liability"
+	Equity    AccountType = "equity"
+	Revenue   AccountType = "revenue"
+	Expense   AccountType = "expense"
+)
+
+// AccountRequest opens an account. NormalBalance may be left out when Type,
+// or the parent's type, implies it.
 type AccountRequest struct {
 	ID            string            `json:"id"`
 	Currency      string            `json:"currency"`
-	NormalBalance Direction         `json:"normal_balance"`
+	NormalBalance Direction         `json:"normal_balance,omitempty"`
 	NonNegative   bool              `json:"non_negative,omitempty"`
 	NonPositive   bool              `json:"non_positive,omitempty"`
 	Exchange      bool              `json:"exchange,omitempty"`
+	Type          AccountType       `json:"type,omitempty"`
+	Code          string            `json:"code,omitempty"`
+	Parent        string            `json:"parent,omitempty"`
 	Metadata      map[string]string `json:"metadata,omitempty"`
 }
 
@@ -49,6 +65,9 @@ type Account struct {
 	NonNegative     bool              `json:"non_negative"`
 	NonPositive     bool              `json:"non_positive"`
 	Exchange        bool              `json:"exchange,omitempty"`
+	Type            AccountType       `json:"type,omitempty"`
+	Code            string            `json:"code,omitempty"`
+	Parent          string            `json:"parent,omitempty"`
 	Metadata        map[string]string `json:"metadata,omitempty"`
 	CreatedAt       time.Time         `json:"created_at"`
 	Version         uint64            `json:"version"`
@@ -58,6 +77,8 @@ type Account struct {
 	StatusChangedAt *time.Time        `json:"status_changed_at,omitempty"`
 	Limits          Limits            `json:"limits"`
 	AsOfSeq         uint64            `json:"as_of_seq"`
+	Children        int               `json:"children,omitempty"`
+	Rollup          *Balance          `json:"rollup,omitempty"`
 }
 
 // Balance is an account's four running totals and the balances derived

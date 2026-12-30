@@ -80,7 +80,7 @@ func (s *Server) position(kind cursorKind, q listQuery) (string, error) {
 func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) error {
 	q, err := parseListQuery(r, func(name string) bool {
 		_, meta := metadataParam(name)
-		return name == "currency" || name == "prefix" || meta
+		return name == "currency" || name == "prefix" || name == "type" || name == "parent" || name == "code" || meta
 	})
 	if err != nil {
 		return err
@@ -100,9 +100,16 @@ func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) error {
 		if v == "" {
 			return badRequest("%s must not be empty", name)
 		}
-		if name == "prefix" {
+		switch name {
+		case "prefix":
 			f.Prefix = v
-		} else {
+		case "type":
+			f.Type = ledger.AccountType(v)
+		case "parent":
+			f.Parent = v
+		case "code":
+			f.Code = v
+		default:
 			f.Currency = v
 		}
 	}

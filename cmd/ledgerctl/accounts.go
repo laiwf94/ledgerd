@@ -73,7 +73,10 @@ func cmdAccountCreate(e *env, args []string) int {
 	var req ledgerd.AccountRequest
 	md := kv{}
 	fs.StringVar(&req.Currency, "currency", "", "currency code, such as USD")
-	normal := fs.String("normal", "", "normal balance: debit or credit")
+	normal := fs.String("normal", "", "normal balance: debit or credit (implied by -type when left out)")
+	typ := fs.String("type", "", "account type: asset, liability, equity, revenue or expense")
+	fs.StringVar(&req.Code, "code", "", "account code, unique in the ledger, such as 1100")
+	fs.StringVar(&req.Parent, "parent", "", "the account this one rolls up into")
 	fs.BoolVar(&req.NonNegative, "non-negative", false, "refuse transfers that take the balance below zero")
 	fs.BoolVar(&req.NonPositive, "non-positive", false, "refuse transfers that take the balance above zero")
 	fs.BoolVar(&req.Exchange, "exchange", false, "an exchange account, which may take postings in any currency")
@@ -83,9 +86,9 @@ func cmdAccountCreate(e *env, args []string) int {
 	if !ok {
 		return e.code
 	}
-	req.ID, req.NormalBalance = pos[0], ledgerd.Direction(*normal)
-	if req.Currency == "" || (*normal != "debit" && *normal != "credit") {
-		return e.usageError("accounts create needs -currency and -normal debit or credit")
+	req.ID, req.NormalBalance, req.Type = pos[0], ledgerd.Direction(*normal), ledgerd.AccountType(*typ)
+	if req.Currency == "" || (*normal != "debit" && *normal != "credit" && (*normal != "" || *typ == "" && req.Parent == "")) {
+		return e.usageError("accounts create needs -currency and -normal debit or credit, or a -type or -parent that implies it")
 	}
 	if len(md) > 0 {
 		req.Metadata = md
@@ -103,6 +106,9 @@ func cmdAccountList(e *env, args []string) int {
 	md := kv{}
 	fs.StringVar(&p.Currency, "currency", "", "only accounts in this currency")
 	fs.StringVar(&p.Prefix, "prefix", "", "only accounts whose ID starts with this")
+	typ := fs.String("type", "", "only accounts of this type")
+	fs.StringVar(&p.Parent, "parent", "", "only the children of this account")
+	fs.StringVar(&p.Code, "code", "", "only the account with this code")
 	fs.Var(md, "meta", "only accounts with metadata key=value (repeatable)")
 	fs.IntVar(&p.Limit, "limit", 0, "accounts per page (the server's default when 0)")
 	fs.StringVar(&p.Cursor, "cursor", "", "the next_cursor of the previous page")
@@ -110,6 +116,7 @@ func cmdAccountList(e *env, args []string) int {
 	if _, ok := e.parse(fs, args, 0, ""); !ok {
 		return e.code
 	}
+	p.Type = ledgerd.AccountType(*typ)
 	if len(md) > 0 {
 		p.Metadata = md
 	}
@@ -273,10 +280,22 @@ func (e *env) showAccount(a *ledgerd.Account) int {
 		if a.Exchange {
 			flags = append(flags, "exchange")
 		}
-		kvTable(w,
+		rows := [][2]string{
 			row("id", a.ID),
 			row("currency", fmt.Sprintf("%s (exponent %d)", a.Currency, a.Exponent)),
 			row("normal balance", string(a.NormalBalance)),
+		}
+		// The chart of accounts, shown only for accounts placed in it.
+		if a.Type != "" {
+			rows = append(rows, row("type", string(a.Type)))
+		}
+		if a.Code != "" {
+			rows = append(rows, row("code", a.Code))
+		}
+		if a.Parent != "" {
+			rows = append(rows, row("parent", a.Parent))
+		}
+		rows = append(rows,
 			row("status", status),
 			row("flags", orDash(strings.Join(flags, ", "))),
 			row("posted", i(a.Balance.Posted)),
@@ -284,6 +303,14 @@ func (e *env) showAccount(a *ledgerd.Account) int {
 			row("available", i(a.Balance.Available)),
 			row("debits posted / pending", i(a.Balance.DebitsPosted)+" / "+i(a.Balance.DebitsPending)),
 			row("credits posted / pending", i(a.Balance.CreditsPosted)+" / "+i(a.Balance.CreditsPending)),
+		)
+		if a.Rollup != nil {
+			rows = append(rows,
+				row("children", strconv.Itoa(a.Children)),
+				row("roll-up posted / pending / available", i(a.Rollup.Posted)+" / "+i(a.Rollup.Pending)+" / "+i(a.Rollup.Available)),
+			)
+		}
+		rows = append(rows,
 			row("overdraft limit", limit(a.Limits.Overdraft)),
 			row("credit limit", limit(a.Limits.Credit)),
 			row("metadata", meta(a.Metadata)),
@@ -291,6 +318,7 @@ func (e *env) showAccount(a *ledgerd.Account) int {
 			row("version", u(a.Version)),
 			row("as of seq", u(a.AsOfSeq)),
 		)
+		kvTable(w, rows...)
 	})
 }
 

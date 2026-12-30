@@ -38,7 +38,7 @@ func fingerprint(t testing.TB, l *Ledger) string {
 	sort.Strings(order) // a snapshot restores accounts in ID order
 	for _, id := range order {
 		a := l.st.accounts[id]
-		fmt.Fprintf(&b, "%s %+v v%d rows%d %v %v\n", id, a.bal, a.version, a.hist.len(), a.life, a.limits)
+		fmt.Fprintf(&b, "%s %+v v%d rows%d %v %v roll %+v kids %d\n", id, a.bal, a.version, a.hist.len(), a.life, a.limits, a.roll, a.kids)
 	}
 	ids := make([]string, 0, l.st.transferCount())
 	for tr := range l.st.transfers() {

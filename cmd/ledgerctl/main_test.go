@@ -187,6 +187,40 @@ func TestAccounts(t *testing.T) {
 	has(t, r.stderr, `not_found`)
 }
 
+// The chart of accounts: a type implies the normal balance, a child its
+// parent's type, and a parent shows its roll-up.
+func TestChartOfAccounts(t *testing.T) {
+	s := newServer(t, false)
+	ok(t, s.url, "accounts", "create", "assets", "-currency", "USD", "-type", "asset", "-code", "1000")
+	var a ledgerd.Account
+	okJSON(t, s.url, &a, "accounts", "create", "cash", "-currency", "USD", "-parent", "assets", "-code", "1100")
+	if a.Type != ledgerd.Asset || a.NormalBalance != ledgerd.Debit || a.Parent != "assets" || a.Code != "1100" {
+		t.Fatalf("child %+v", a)
+	}
+	ok(t, s.url, "accounts", "create", "owner", "-currency", "USD", "-type", "equity")
+	ok(t, s.url, "transfers", "create", "-from", "cash", "-to", "owner", "-amount", "250", "-currency", "USD")
+	out := ok(t, s.url, "accounts", "get", "assets")
+	has(t, out, `type:\s+asset`, `code:\s+1000`, `children:\s+1`, `roll-up posted / pending / available:\s+250 / 0 / 250`, `posted:\s+0`)
+	has(t, ok(t, s.url, "accounts", "get", "cash"), `parent:\s+assets`)
+	var page ledgerd.AccountPage
+	okJSON(t, s.url, &page, "accounts", "list", "-parent", "assets")
+	if len(page.Accounts) != 1 || page.Accounts[0].ID != "cash" {
+		t.Fatalf("children %+v", page.Accounts)
+	}
+	okJSON(t, s.url, &page, "accounts", "list", "-type", "equity")
+	if len(page.Accounts) != 1 || page.Accounts[0].ID != "owner" {
+		t.Fatalf("equity %+v", page.Accounts)
+	}
+	okJSON(t, s.url, &page, "accounts", "list", "-code", "1100")
+	if len(page.Accounts) != 1 || page.Accounts[0].ID != "cash" {
+		t.Fatalf("code 1100 %+v", page.Accounts)
+	}
+	r := ctl(t, s.url, "", "accounts", "create", "x", "-currency", "USD")
+	if r.code == exitOK || !strings.Contains(r.stderr, "-type or -parent") {
+		t.Fatalf("no normal balance: %+v", r)
+	}
+}
+
 func TestTransfersAndStatements(t *testing.T) {
 	s := newServer(t, false)
 	ok(t, s.url, "accounts", "create", "cash", "-currency", "USD", "-normal", "debit")

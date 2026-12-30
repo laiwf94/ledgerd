@@ -186,6 +186,62 @@ spends can never both pass against the same headroom. The invariant
 checker applies the same rule to every account's history: each entry,
 against the balance before it and the limits in force at its sequence.
 
+### The chart of accounts
+
+An account may name a `type`, a `code` and a `parent` when it is opened
+(`internal/ledger/chart.go`); all three are optional and never change.
+The type is one of `asset`, `liability`, `equity`, `revenue` and
+`expense`. It implies the normal balance, debit for assets and expenses
+and credit for the rest, so `normal_balance` may be left out; a contra
+account, such as accumulated depreciation under assets, gives its own. A
+code is 1 to 32 letters, digits and `_ . : -`, and no two accounts share
+one (`already_exists`). A parent must exist (`not_found`), not be closed
+(`account_closed`) and hold the same currency (`currency_mismatch`); the
+child takes the parent's type, and naming another is `invalid_argument`.
+Because a parent exists before its child and never changes, the accounts
+form a forest without cycles. A tree is at most 8 levels deep
+(`MaxAccountDepth`), which bounds the work per posting; the depth is found
+by walking up when an account is opened rather than stored.
+
+Every account in a tree, one with a parent or a child, keeps a **roll-up**:
+the four totals of the account and all its descendants. It is maintained
+in `post`, on the writer, where the account's own totals change: a line
+that moves an account in a tree moves the roll-up of the account and of
+each ancestor by the same posted and pending amounts, so posted, pending,
+voided, expired and reversed entries all roll up, and money moving within
+a subtree leaves the subtree's roll-up as it was. The changes are staged
+next to the account checks and written only when the entry is accepted
+(several lines of one entry that reach the same ancestor stage it once),
+so a refused entry or a refused batch leaves no trace. A roll-up obeys the
+rule every balance does, each side's posted plus pending within an
+`int64`; an entry that would carry an ancestor past it is refused with
+`overflow`. An account outside any tree pays one field test per line.
+When an account gets its first child it starts its roll-up from its own
+totals. Reads are O(1): an account with children reports `children` and a
+`rollup` balance next to its own, and as of an earlier entry the roll-up is
+the sum of the subtree's balances then, read from each account's history.
+
+| Transfer from a leaf at depth | 0 (no tree) | 1 | 4 | 7 |
+|---|---|---|---|---|
+| ns per transfer, in memory, one at a time | 18,123 | 18,392 | 18,532 | 18,447 |
+| allocations | 7 | 7 | 7 | 7 |
+
+(`BenchmarkRollupPost`, 200,000 transfers, median of three on the 4-vCPU
+2.1 GHz Xeon VM.) The staging reuses a slice kept on the writer's txn, so
+roll-ups allocate nothing. Each account is 80 bytes larger in memory
+(the three strings and a roll-up), 392 bytes instead of 312.
+
+Snapshots (format 15) store each account's type, code and parent and, for
+an account in a tree, its roll-up. Loading one rebuilds the code and child
+indexes and checks the chart: every parent exists, in the same currency
+and type, codes are unique, no account is more than 8 levels deep or on a
+cycle, and every stored roll-up equals the totals of its subtree folded
+from the journal; anything else makes the snapshot invalid. The invariant
+checker recomputes every roll-up from the frozen view, children's
+roll-ups plus the account's own totals, and counts each account's
+children. API keys scoped to some accounts must have both the new account
+and its parent in scope.
+
 ### How the rules combine
 
 Every entry that touches an account passes the checks in `post` in one
@@ -921,8 +977,8 @@ order. Items, in file order:
 
 | Tag | Item | Fields |
 |---|---|---|
-| `H` | header, first | `u` format version (14), `u` snapshot number, `u` journal head, `time` taken, `u` counts of accounts, transfers, entries and keys; from format 8 `u` count of webhook endpoints and `u` newest webhook version; from format 9 `u` counts of monitor definitions, balance monitors and balance alerts; from format 11 `u` count of reconciliation runs; from format 13 `bool` chained, then if set the 32-byte SHA-256 of the snapshot's log record line |
-| `A` | account, by ID | `str` ID, `str` currency, `i` exponent, `str` normal balance, `bool` non-negative, `bool` non-positive, from format 7 `bool` exchange, `meta`, `time` created; `i` debits posted, credits posted, debits pending, credits pending; `u` version; `u` count then per status change `u` journal head, `time`, `str` status, `str` reason; `u` count then per limit change `u` journal head, `time`, `str` kind, `i` amount (-1 for none), `str` reason |
+| `H` | header, first | `u` format version (15), `u` snapshot number, `u` journal head, `time` taken, `u` counts of accounts, transfers, entries and keys; from format 8 `u` count of webhook endpoints and `u` newest webhook version; from format 9 `u` counts of monitor definitions, balance monitors and balance alerts; from format 11 `u` count of reconciliation runs; from format 13 `bool` chained, then if set the 32-byte SHA-256 of the snapshot's log record line |
+| `A` | account, by ID | `str` ID, `str` currency, `i` exponent, `str` normal balance, `bool` non-negative, `bool` non-positive, from format 7 `bool` exchange, from format 15 `str` type, code and parent, `meta`, `time` created; `i` debits posted, credits posted, debits pending, credits pending; `u` version; `u` count then per status change `u` journal head, `time`, `str` status, `str` reason; `u` count then per limit change `u` journal head, `time`, `str` kind, `i` amount (-1 for none), `str` reason; from format 15 `bool` in a tree, then if set the roll-up's four totals as above |
 | `T` | transfer, in the order of the entries that created them from format 14 (any transfer that is not created by an entry of its own, which only deliberately damaged state holds, after those by ID), by ID before | `str` ID, state, currency; `u` posting count then per posting `str` account, `str` direction, `i` amount, posted, reversed, and from format 7 `str` currency (empty for the transfer's own); `str` reference, `meta`, `time` created, `time` expires, `str` reverses; `u` count then `str` reversal IDs; `u` count then per entry `u` sequence, `str` kind; from format 5 a balancing byte (0 none, else bit 0 `balance_debit`, bit 1 `balance_credit`) followed, when not 0, by `i` requested amount and `i` amount; from format 7 a rate: `bool` set, then if set `str` base, quote, rate and source and `time` quoted, present exactly when a posting names another currency |
 | `E` | journal entry, by sequence from 1 | `u` sequence, `time`, `str` kind, transfer ID, currency; `u` line count then per line `str` account, `str` direction, `i` posted, `i` pending, and from format 7 `str` currency (empty for the entry's own); from format 6 `time` expires, set only on an `extend_pending` entry, which alone has no lines; from format 7 a rate as in `T`, only on the entry that creates a multi-currency transfer and equal to that transfer's |
 | `I` | idempotency key, oldest first | `str` key, 32-byte request hash, `time` stored, flags byte (1 error, 2 account result, 4 transfer result, 8 batch result, 16 error names a batch item, 32 webhook result, 64 monitor result, 128 reconciliation result); then if flagged: `str` code and message, and `u` item index if flag 16; an account as in `A` with `u` version, the four totals, `u` as-of sequence, then `str` status, `str` status reason and `time` changed, then `i` overdraft and credit limits (-1 for none) and `u` effective sequence; a transfer as in `T`; `i` count of reservations expired; `u` number of batch transfers if flag 8; then an endpoint as in `W` if flag 32; then, if flag 64, a monitor: a definition as in `D` followed by the fields of `M` after its definition; finally, if flag 128, `str` run ID, `u` run number, `u` matches changed |
@@ -949,8 +1005,9 @@ exchange flag, posting and line currencies, and rates), format 8 webhook
 endpoints, format 9 balance monitors and alerts, format 10 the alert
 subscriptions of webhook endpoints (older endpoints have none), format
 11 saved reconciliation runs, format 12 their tolerances, format 13 the
-chain head (older files are not compared with the chain) and format 14
-lists transfers in creation order rather than by ID; format 1 and 2
+chain head (older files are not compared with the chain), format 14
+lists transfers in creation order rather than by ID and format 15 adds
+the chart of accounts (older accounts have no type, code or parent); format 1 and 2
 files, which lack those fields, still load with every account open and at
 the limits its flags give, and format 3 to 8 files, written before
 batches, balancing transfers, hold changes, multi-currency transfers,
@@ -1775,8 +1832,11 @@ the whole scan, so it is for tests and offline checks.
 ### Listing accounts
 
 `GET /v1/accounts` pages through accounts in ID order (`Ledger.ListAccounts`,
-`internal/ledger/list.go`). Filters are `currency=` and any number (up to 8)
-of `metadata[key]=value` pairs, and an account must match all of them. The
+`internal/ledger/list.go`). Filters are `currency=`, `type=`, `parent=`,
+`code=` and any number (up to 8) of `metadata[key]=value` pairs, and an
+account must match all of them. `code=` names at most one account and
+`parent=` walks only that account's children, from indexes the ledger
+keeps beside the accounts, so neither scans. The
 listing walks the smallest index set that every match must be in (all
 accounts, the currency's set, or a metadata pair's set) and checks the other
 filters on each account; a filter value no account has answers at once with
@@ -2855,7 +2915,11 @@ breaks. Both runs, the review and the closed break survive the restart, and
     posted change to its account with the journal's amount, transfer and
     date, nothing appears twice, every match and break is what its kind
     says, its summary counts its items, and its match statuses are valid
-    (see [saved reconciliation runs](#saved-reconciliation-runs)).
+    (see [saved reconciliation runs](#saved-reconciliation-runs));
+12. every account has as many children as name it as their parent, and
+    every account in a tree has a roll-up equal to its own totals plus
+    its children's roll-ups (see
+    [the chart of accounts](#the-chart-of-accounts)).
 
 The checker is linear in the journal size, but commits do not wait for it.
 It checks a frozen, copy-on-write view of the committed state as of the

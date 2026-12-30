@@ -43,6 +43,12 @@ type AccountFilter struct {
 	Currency string
 	// Metadata pairs must all be present with exactly these values.
 	Metadata map[string]string
+	// Type, Parent and Code select by place in the chart of accounts:
+	// accounts of a type, the children of an account, or the account with
+	// a code. Parent and Code walk only their matches.
+	Type   AccountType
+	Parent string
+	Code   string
 }
 
 func (f *AccountFilter) validate() *Error {
@@ -53,6 +59,15 @@ func (f *AccountFilter) validate() *Error {
 		if err := validateCurrency(f.Currency); err != nil {
 			return err
 		}
+	}
+	if f.Type != "" && !f.Type.valid() {
+		return errf(CodeInvalid, "type must be asset, liability, equity, revenue or expense")
+	}
+	if f.Parent != "" && !ValidID(f.Parent) {
+		return errf(CodeInvalid, "%q is not a valid account id", f.Parent)
+	}
+	if f.Code != "" && !ValidAccountCode(f.Code) {
+		return errf(CodeInvalid, "%q is not a valid account code", f.Code)
 	}
 	if len(f.Metadata) > MaxListMetadata {
 		return errf(CodeInvalid, "at most %d metadata filters", MaxListMetadata)
@@ -73,6 +88,9 @@ func (f *AccountFilter) matches(a *Account) bool {
 		return false
 	}
 	if f.Currency != "" && a.Currency != f.Currency {
+		return false
+	}
+	if f.Type != "" && a.Type != f.Type || f.Parent != "" && a.Parent != f.Parent || f.Code != "" && a.Code != f.Code {
 		return false
 	}
 	for k, v := range f.Metadata {
@@ -136,6 +154,25 @@ func (l *Ledger) ListAccounts(f AccountFilter, after string, limit int) (Account
 	walk := src.ascend(after, after == "")
 	if f.Prefix != "" && after < f.Prefix {
 		walk = src.ascendFrom(f.Prefix)
+	}
+	// A code names one account, and a parent's children are listed apart,
+	// so these walk only the accounts that may match.
+	var only []string
+	switch {
+	case f.Code != "":
+		if id, ok := st.codes[f.Code]; ok {
+			only = []string{id}
+		}
+	case f.Parent != "":
+		only = slices.Clone(st.kids[f.Parent])
+		slices.Sort(only)
+	}
+	if f.Code != "" || f.Parent != "" {
+		start, _ := slices.BinarySearch(only, max(after, f.Prefix))
+		if start < len(only) && only[start] == after {
+			start++
+		}
+		walk = slices.Values(only[start:])
 	}
 	for id := range walk {
 		if !strings.HasPrefix(id, f.Prefix) {
