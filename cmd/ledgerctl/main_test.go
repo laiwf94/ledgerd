@@ -253,6 +253,19 @@ func TestPeriods(t *testing.T) {
 		t.Fatalf("moved %+v", tr.Dates)
 	}
 	has(t, ok(t, s.url, "transfers", "get", tr.ID), `adjusted from:\s+2030-02-10`)
+	// February is closed: 40 + 3 dated into it, the 5 moved to March.
+	has(t, ok(t, s.url, "reports", "trial-balance", "-from", "2030-02-01", "-to", "2030-02-28"),
+		`closed:\s+true`, `cash\s+-\s+USD\s+0\s+43\s+0\s+43\s+43\s+0`, `USD\s+43\s+43\s+43\s+43\s+true`)
+	var tb ledgerd.TrialBalance
+	okJSON(t, s.url, &tb, "reports", "trial-balance", "-branch", "cash", "-as-of-seq", "1", "-include-zero")
+	if tb.Branch != "cash" || len(tb.Accounts) != 1 || tb.Accounts[0].Closing.Balance != 100 {
+		t.Fatalf("trial balance %+v", tb)
+	}
+	has(t, ok(t, s.url, "reports", "balance-sheet", "-to", "2030-03-01"), `total assets\s+148`, `earnings\s+148`, `balanced\s+true`)
+	has(t, ok(t, s.url, "reports", "income-statement", "-from", "2030-03-01", "-currency", "USD"), `total revenue\s+105`, `net income\s+105`)
+	if r := ctl(t, s.url, "", "reports", "balance-sheet", "-from", "2030-02-01"); r.code != exitUsage {
+		t.Fatalf("balance sheet with -from: %+v", r)
+	}
 	var rev ledgerd.Transfer
 	okJSON(t, s.url, &rev, "transfers", "reverse", tr.ID, "-amount", "2", "-value-date", "2030-03-02")
 	if rev.ValueDate != "2030-03-02" || rev.Reverses != tr.ID {

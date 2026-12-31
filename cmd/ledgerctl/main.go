@@ -88,6 +88,10 @@ Commands:
   periods list                        the closed periods and the first open day
   periods close -through D [-reason R]
                                       close every value date through D, a day that has ended
+  reports trial-balance [-from D] [-to D] [-branch A] [-currency C] [-as-of-seq N] [-include-zero]
+  reports income-statement [-from D] [-to D] [-branch A] [-currency C] [-as-of-seq N] [-include-zero]
+  reports balance-sheet [-to D] [-branch A] [-currency C] [-as-of-seq N] [-include-zero]
+                                      reports folded from the journal by value date
   backup [-name N]                    copy the newest snapshot and the log after it to the backup target
   replication segments                the leader's log segments
   replication fence -epoch N          fence a leader after a follower was promoted at epoch N
@@ -177,6 +181,7 @@ func init() {
 		"transfers":   sub("transfers", transferCommands),
 		"recon":       sub("recon", reconCommands),
 		"periods":     sub("periods", periodCommands),
+		"reports":     sub("reports", reportCommands),
 		"backup":      cmdBackup,
 		"replication": sub("replication", replicationCommands),
 		"verify":      cmdVerify,

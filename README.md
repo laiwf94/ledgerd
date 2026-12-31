@@ -66,6 +66,19 @@ and `effective_at` to count only the entries effective by a time, so
 believed at month end the balance was on the 15th". See
 [accounting periods and value dates](docs/DESIGN.md#accounting-periods-and-value-dates).
 
+The books come straight from the journal. `GET /v1/reports/trial-balance`
+lists every account's posted debits and credits before a period, in it and
+through its end, in chart order with roll-ups, and its closing balance in
+the debit or the credit column, with totals per currency that balance for
+the whole ledger. `GET /v1/reports/balance-sheet` gives assets,
+liabilities, equity and unclosed earnings at the end of a day, and
+`GET /v1/reports/income-statement` revenue, expenses and net income for a
+period. Each takes `from` and `to` (value dates, inclusive), `branch` (an
+account and its descendants), `currency`, `as_of_seq` and `include_zero`,
+and says `closed` when its days are all in closed periods, so its figures
+are final. A year of a million entries folds in about 16 ms. See
+[trial balance and financial statements](docs/DESIGN.md#trial-balance-and-financial-statements).
+
 A transfer has 2 to 64 postings in one currency (or two, for a conversion), debits must equal credits in each,
 and either every posting applies or none does. Amounts are `int64` minor
 units and every addition is overflow-checked; there is no floating point
@@ -506,6 +519,8 @@ ledgerctl transfers post tr_... -amount 700
 ledgerctl transfers create -from cash -to alice -amount 120 -currency USD -effective-at 2027-01-30T16:00:00Z
 ledgerctl periods close -through 2027-01-31 -reason "January"
 ledgerctl accounts get alice -effective-at 2027-01-31 -recorded-at 2027-02-03
+ledgerctl reports trial-balance -from 2027-01-01 -to 2027-01-31
+ledgerctl reports balance-sheet -to 2027-01-31 -branch assets
 ledgerctl accounts statement alice -all
 ledgerctl recon run alice -file bank.csv -save -id march
 ledgerctl recon confirm march -all -note "checked"
@@ -637,6 +652,9 @@ buckets, by key ID.
 | `GET /v1/entries/stream` | The journal feed live, as Server-Sent Events: one `entry` event per entry with its sequence as the event id, the same filters and `after_seq`; resumes after `Last-Event-ID` on reconnect, sends `heartbeat` events carrying its position while idle, and disconnects consumers that stop reading. Takes the feed's `alerts=` subscription too. |
 | `GET /v1/export` | Stream the journal as a file: `?from=&to=` (dates or RFC 3339 times, `[from, to)` by entry time, either end open) and `format=ndjson` (default) or `csv`. The last line is a manifest (`{"manifest":...,"signature":...}`, in CSV a `#ledgerd-export` comment line) with the head the export was taken at, entry and row counts, the sequence range, the SHA-256 of everything before it with a checkpoint every 65,536 entries, and an Ed25519 signature. A file without one was cut short. Holds no lock and keeps no more than one entry in memory; at most 4 run at once. |
 | `GET /v1/export/key` | The Ed25519 public key (`public_key`, base64) and `key_id` that verify export manifests. |
+| `GET /v1/reports/trial-balance` | Every account's posted `opening`, `period` and `closing` debits, credits and balance, its `debit_balance` or `credit_balance`, and a `rollup` for a parent, in chart order with `depth`; `totals` per currency with `balanced`. `?from=&to=` (value dates, inclusive; the beginning and today by default), `branch=` (an account and its descendants), `currency=`, `as_of_seq=`, `include_zero=true`. `closed` is true when every day through `to` is closed. Needs an unscoped key. |
+| `GET /v1/reports/balance-sheet` | Per currency, `assets`, `liabilities` and `equity` sections (accounts with balance and roll-up, and a `total` on the section's side) at the end of `to`, with `earnings` (revenue less expenses), `unclassified` (accounts without a type) and `balanced`. Same parameters but `from`. |
+| `GET /v1/reports/income-statement` | Per currency, `revenue` and `expenses` sections dated in the period and `net_income`. Same parameters as the trial balance. |
 | `POST /v1/webhooks` | Register a webhook endpoint: `{"id","url"}`, optional `secret` (generated and returned when left out), the feed's `account`, `kinds` and `currency` filters and its `alerts` (`include` or `only`), `alert_monitor` and `alert_account` subscription, `max_batch` (1 to 1,000, default 100) and `after_seq` (default: the journal head, so only new entries). |
 | `GET /v1/webhooks` | Every endpoint with its `delivered_through_seq` and `dead_letter_count`, without secrets. |
 | `GET /v1/webhooks/{id}` | One endpoint with its secret, position and dead letters. |

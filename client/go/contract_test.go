@@ -520,6 +520,25 @@ func TestContract(t *testing.T) {
 	if ps := must[*PeriodList](t, "periods")(c.Periods(ctx)); ps.OpenFrom != "2030-03-01" || len(ps.Closed) != 1 {
 		t.Fatalf("periods %+v", ps)
 	}
+	// Reports: February is closed, so its trial balance is final.
+	tb := must[*TrialBalance](t, "trial balance")(c.TrialBalance(ctx, ReportParams{From: "2030-02-01", To: "2030-02-28"}))
+	if !tb.Closed || tb.From != "2030-02-01" || len(tb.Accounts) != 2 || len(tb.Totals) != 1 || !tb.Totals[0].Balanced || tb.Totals[0].PeriodDebits != 15 {
+		t.Fatalf("trial balance %+v", tb)
+	}
+	bs := must[*BalanceSheet](t, "balance sheet")(c.BalanceSheet(ctx, ReportParams{To: "2030-02-28", Currency: "USD", IncludeZero: true}))
+	if bs.Currency != "USD" || len(bs.Currencies) != 1 || bs.Currencies[0].Unclassified != 0 || !bs.Currencies[0].Balanced {
+		t.Fatalf("balance sheet %+v", bs)
+	}
+	if _, err := c.BalanceSheet(ctx, ReportParams{From: "2030-02-01"}); err == nil {
+		t.Fatal("a balance sheet with From")
+	}
+	is := must[*IncomeStatement](t, "income statement")(c.IncomeStatement(ctx, ReportParams{From: "2030-02-01", AsOfSeq: 1}))
+	if is.AsOfSeq != 1 || is.Currencies == nil {
+		t.Fatalf("income statement %+v", is)
+	}
+	if _, err := c.TrialBalance(ctx, ReportParams{Branch: "nobody"}); !IsCode(err, CodeNotFound) {
+		t.Fatalf("missing branch: %v", err)
+	}
 	again := Move("USD", "cash", "merchant", 5)
 	again.ValueDate = "2030-02-10"
 	if _, err := c.CreateTransfer(ctx, again); !IsCode(err, CodePeriodClosed) {

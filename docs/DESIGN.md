@@ -324,6 +324,81 @@ journal head no later than the snapshot's, and no entry after it is dated
 into it. The invariant checker makes the same check of the closes over
 its frozen view, and checks each transfer's dates against its entry.
 
+### Trial balance and financial statements
+
+Three reports read the books straight from the journal
+(`internal/ledger/reports.go`): `GET /v1/reports/trial-balance`,
+`balance-sheet` and `income-statement`. Each is a fold of the journal by
+value date. An entry belongs to the day its value date names; a report
+over `from` to `to` (inclusive, by default the ledger's beginning and the
+ledger clock's day) counts the posted amounts of every entry dated in
+those days, and everything dated before `from` as the opening balance.
+Pending amounts are not in the books until they post, so a hold counts on
+the day its post is dated and a voided or expired one never does. An
+entry dated after `to`, such as a forward-dated payment, is left out.
+
+- **Trial balance.** Every account's posted debits, credits and balance
+  before the period (`opening`), in it (`period`) and through its end
+  (`closing`), its closing balance in the `debit_balance` or the
+  `credit_balance` column, and, for an account with children, the
+  `rollup` of its subtree. `totals` add up each currency; for the whole
+  ledger each balances (opening debits equal credits, period debits equal
+  credits, and the two columns are equal), because every entry balances in
+  each of its currencies. A branch need not.
+- **Balance sheet.** At the end of `to`, per currency: `assets`,
+  `liabilities` and `equity` sections, each the accounts of that type
+  with their own balance and roll-up, and a `total` on the type's normal
+  side, so a contra account (accumulated depreciation under assets)
+  reduces it. `earnings` is revenue less expenses through `to`, which no
+  closing entry has moved into equity, and `unclassified` the debit
+  balance of accounts without a type, so that assets plus unclassified
+  equal liabilities plus equity plus earnings: `balanced`. `from` does not
+  apply and is refused.
+- **Income statement.** Per currency, the `revenue` and `expenses`
+  sections dated in the period, and `net_income`.
+
+Every report takes `branch`, an account whose subtree alone it covers,
+`currency`, `as_of_seq`, the journal entry to read the ledger at (the
+newest by default), and `include_zero`; without it, accounts with nothing
+in the report are left out, but a parent of one that has something stays.
+Accounts come in chart order, each followed by its subtree, siblings by
+code and then those without a code by ID, with a `depth` below the
+report's top. The order depends only on codes and IDs, which never
+change, so it is the same on a follower and after a restart, when the
+snapshot loads accounts by ID. Amounts in different currencies are never
+added. A total that would leave an `int64` is `overflow`, and a report of
+more than 100,000 accounts (`MaxReportAccounts`) is refused, to be asked
+for by branch or currency.
+
+`closed` is true when every day through `to` is in a period closed at or
+before `as_of_seq`. Since no entry recorded after a close may be dated
+into it (see above), such a report is final: read at any later entry it
+gives the same figures, which a test holds after a late entry is moved
+into the open period.
+
+**Cost.** The report copies what it needs of the accounts (ID, code,
+type, parent, currency, normal balance) under the read lock, with the
+journal, which is an immutable prefix (see [the compact
+journal](#the-compact-journal)); the sort into chart order and the fold
+run without the lock, so a report never holds up the writer for longer
+than the copy. The fold reads each entry once: its value date as a day
+number (the entry's time divided by a day, or the parsed `value_date` of
+a dated entry), then the posted amount of each line whose account is in
+the report into that account's opening or period totals. It allocates
+per account, not per entry.
+
+| Report over a year of 1,000,000 two-line entries, 205 accounts | ms | ns per entry | allocations |
+|---|---|---|---|
+| trial balance | 16.7 | 16.7 | 55 |
+| balance sheet | 16.4 | 16.4 | 73 |
+| income statement | 16.0 | 16.0 | 66 |
+
+(`BenchmarkReports`, in memory, on the 4-vCPU 2.1 GHz Xeon VM.) Ten million
+entries take about a sixth of a second. A test folds random histories,
+with dated entries, holds and posts, entry by entry through the journal's
+own value dates and compares every account's figures for random periods,
+branches and journal positions.
+
 ### How the rules combine
 
 Every entry that touches an account passes the checks in `post` in one
@@ -3641,7 +3716,8 @@ command again after a lost terminal and get the first run's result back.
 **Commands.** `status`; `accounts create|list|get|statement|freeze|
 unfreeze|close|limits|set-limit`; `transfers create|batch|list|get|post|
 void|increase|extend|reverse`; `recon run|list|get|confirm|reopen|aging`;
-`periods list|close`; `backup`; `replication segments|fence|promote`; `verify`; `export`;
+`periods list|close`; `reports trial-balance|balance-sheet|income-statement`; `backup`;
+`replication segments|fence|promote`; `verify`; `export`;
 `keys reload`. Flags may come before, after or among the arguments, and
 `--` ends them. The global `-server`, `-token`, `-o` and `-timeout` go
 before the command or among its flags; `LEDGERD_URL` and `LEDGERD_TOKEN`

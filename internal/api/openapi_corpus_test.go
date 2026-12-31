@@ -206,6 +206,11 @@ func newSpecRun(t *testing.T) *specRun {
 	sr.do("POST /v1/transfers", "/v1/transfers", xfer("cash", "merchant", 5, `,"value_date":"2030-02-20","next_open_period":true`), 201)
 	sr.do("POST /v1/transfers/{id}/reverse", "/v1/transfers/"+late+"/reverse", `{"amount":1,"value_date":"2030-02-26","next_open_period":true}`, 201)
 	sr.do("GET /v1/periods", "/v1/periods", "", 200)
+	sr.do("GET /v1/reports/trial-balance", "/v1/reports/trial-balance?from=2030-02-01&to=2030-03-31", "", 200)
+	sr.do("GET /v1/reports/trial-balance", "/v1/reports/trial-balance?from=2030-04-01&to=2030-03-31", "", 400)
+	sr.do("GET /v1/reports/balance-sheet", "/v1/reports/balance-sheet?to=2030-03-31&currency=USD", "", 200)
+	sr.do("GET /v1/reports/income-statement", "/v1/reports/income-statement?from=2030-03-01&to=2030-03-31&include_zero=true", "", 200)
+	sr.do("GET /v1/reports/income-statement", "/v1/reports/income-statement?branch=nobody", "", 404)
 	sr.do("GET /v1/accounts/{id}", "/v1/accounts/merchant?effective_at=2030-02-28&recorded_at=2030-03-01T09:00:00Z", "", 200)
 	sr.do("GET /v1/entries", "/v1/entries?account=merchant", "", 200)
 

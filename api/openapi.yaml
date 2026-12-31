@@ -48,6 +48,8 @@ tags:
     description: Balance monitors and the alerts they raise.
   - name: periods
     description: Accounting periods, closed by value date.
+  - name: reports
+    description: Trial balance and financial statements, folded from the journal by value date.
   - name: reconciliation
     description: Matching bank statements against the ledger, and reviewing the result.
   - name: webhooks
@@ -929,6 +931,84 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/Period"}
         default: {$ref: "#/components/responses/Error"}
+  /v1/reports/trial-balance:
+    get:
+      operationId: getTrialBalance
+      summary: Trial balance
+      description: >-
+        Every account's posted debits and credits before the period
+        (opening), in it and through its end (closing), in chart order,
+        with its closing balance in the debit or the credit column, and
+        totals per currency. Entries count by value date; pending amounts
+        are not in the books until they post. For the whole ledger each
+        currency balances. Needs a key for the whole ledger.
+      tags: [reports]
+      x-permission: read
+      parameters:
+        - $ref: "#/components/parameters/ReportFrom"
+        - $ref: "#/components/parameters/ReportTo"
+        - $ref: "#/components/parameters/ReportBranch"
+        - $ref: "#/components/parameters/ReportCurrency"
+        - $ref: "#/components/parameters/ReportAsOfSeq"
+        - $ref: "#/components/parameters/ReportIncludeZero"
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          description: The trial balance.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/TrialBalance"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/reports/balance-sheet:
+    get:
+      operationId: getBalanceSheet
+      summary: Balance sheet
+      description: >-
+        Assets, liabilities and equity at the end of a day, per currency,
+        with the earnings (revenue less expenses) no closing entry has moved
+        into equity yet, and the balance of accounts without a type. It
+        counts every entry dated through that day. Needs a key for the
+        whole ledger.
+      tags: [reports]
+      x-permission: read
+      parameters:
+        - $ref: "#/components/parameters/ReportTo"
+        - $ref: "#/components/parameters/ReportBranch"
+        - $ref: "#/components/parameters/ReportCurrency"
+        - $ref: "#/components/parameters/ReportAsOfSeq"
+        - $ref: "#/components/parameters/ReportIncludeZero"
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          description: The balance sheet.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/BalanceSheet"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/reports/income-statement:
+    get:
+      operationId: getIncomeStatement
+      summary: Income statement
+      description: >-
+        Revenue and expenses dated in a period, per currency, and the net
+        income. Needs a key for the whole ledger.
+      tags: [reports]
+      x-permission: read
+      parameters:
+        - $ref: "#/components/parameters/ReportFrom"
+        - $ref: "#/components/parameters/ReportTo"
+        - $ref: "#/components/parameters/ReportBranch"
+        - $ref: "#/components/parameters/ReportCurrency"
+        - $ref: "#/components/parameters/ReportAsOfSeq"
+        - $ref: "#/components/parameters/ReportIncludeZero"
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          description: The income statement.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/IncomeStatement"}
+        default: {$ref: "#/components/responses/Error"}
   /v1/reconciliations:
     get:
       operationId: listReconciliations
@@ -1219,6 +1299,36 @@ components:
     Text:
       schema: {type: string}
   parameters:
+    ReportFrom:
+      name: from
+      in: query
+      description: The first value date of the period; the ledger's beginning by default.
+      schema: {$ref: "#/components/schemas/Day"}
+    ReportTo:
+      name: to
+      in: query
+      description: The last value date of the period; today (UTC) by default.
+      schema: {$ref: "#/components/schemas/Day"}
+    ReportBranch:
+      name: branch
+      in: query
+      description: Report on this account and its descendants only.
+      schema: {$ref: "#/components/schemas/Id"}
+    ReportCurrency:
+      name: currency
+      in: query
+      description: Report on the accounts in this currency only.
+      schema: {type: string}
+    ReportAsOfSeq:
+      name: as_of_seq
+      in: query
+      description: Read the ledger as it was at this journal entry; the newest by default.
+      schema: {type: integer, minimum: 0}
+    ReportIncludeZero:
+      name: include_zero
+      in: query
+      description: List accounts with nothing in the report too.
+      schema: {type: boolean}
     AccountId:
       name: id
       in: path
@@ -2012,6 +2122,154 @@ components:
           $ref: "#/components/schemas/Day"
           description: The first value date of the open period, once a period has closed.
         as_of_seq: {type: integer}
+    ReportAmounts:
+      type: object
+      additionalProperties: false
+      required: [debits, credits, balance]
+      properties:
+        debits: {type: integer}
+        credits: {type: integer}
+        balance:
+          type: integer
+          description: Debits less credits, or credits less debits for a credit-normal account.
+    TrialBalanceLine:
+      type: object
+      additionalProperties: false
+      required: [account, depth, currency, exponent, normal_balance, opening, period, closing, debit_balance, credit_balance]
+      properties:
+        account: {$ref: "#/components/schemas/Id"}
+        code: {$ref: "#/components/schemas/AccountCode"}
+        type: {$ref: "#/components/schemas/AccountType"}
+        parent: {$ref: "#/components/schemas/Id"}
+        depth: {type: integer}
+        currency: {type: string}
+        exponent: {type: integer}
+        normal_balance: {$ref: "#/components/schemas/Direction"}
+        opening: {$ref: "#/components/schemas/ReportAmounts"}
+        period: {$ref: "#/components/schemas/ReportAmounts"}
+        closing: {$ref: "#/components/schemas/ReportAmounts"}
+        debit_balance: {type: integer}
+        credit_balance: {type: integer}
+        rollup:
+          $ref: "#/components/schemas/ReportAmounts"
+          description: For an account with children in the report, the closing totals of its subtree.
+    TrialBalanceTotals:
+      type: object
+      additionalProperties: false
+      required: [currency, exponent, opening_debits, opening_credits, period_debits, period_credits, debit_balances, credit_balances, balanced]
+      properties:
+        currency: {type: string}
+        exponent: {type: integer}
+        opening_debits: {type: integer}
+        opening_credits: {type: integer}
+        period_debits: {type: integer}
+        period_credits: {type: integer}
+        debit_balances: {type: integer}
+        credit_balances: {type: integer}
+        balanced: {type: boolean}
+    TrialBalance:
+      type: object
+      additionalProperties: false
+      required: [to, as_of_seq, closed, accounts, totals]
+      properties:
+        from: {$ref: "#/components/schemas/Day"}
+        to: {$ref: "#/components/schemas/Day"}
+        branch: {$ref: "#/components/schemas/Id"}
+        currency: {type: string}
+        as_of_seq: {type: integer}
+        closed:
+          type: boolean
+          description: Every day through to is in a closed period, so the figures can't change.
+        accounts:
+          type: array
+          items: {$ref: "#/components/schemas/TrialBalanceLine"}
+        totals:
+          type: array
+          items: {$ref: "#/components/schemas/TrialBalanceTotals"}
+    ReportLine:
+      type: object
+      additionalProperties: false
+      required: [account, depth, currency, exponent, normal_balance, balance]
+      properties:
+        account: {$ref: "#/components/schemas/Id"}
+        code: {$ref: "#/components/schemas/AccountCode"}
+        type: {$ref: "#/components/schemas/AccountType"}
+        parent: {$ref: "#/components/schemas/Id"}
+        depth: {type: integer}
+        currency: {type: string}
+        exponent: {type: integer}
+        normal_balance: {$ref: "#/components/schemas/Direction"}
+        balance: {type: integer}
+        rollup:
+          type: integer
+          description: For an account with children in the statement, the balance of its subtree.
+    ReportSection:
+      type: object
+      additionalProperties: false
+      required: [accounts, total]
+      properties:
+        accounts:
+          type: array
+          items: {$ref: "#/components/schemas/ReportLine"}
+        total:
+          type: integer
+          description: On the section's normal side, so a contra account reduces it.
+    BalanceSheetCurrency:
+      type: object
+      additionalProperties: false
+      required: [currency, exponent, assets, liabilities, equity, earnings, unclassified, balanced]
+      properties:
+        currency: {type: string}
+        exponent: {type: integer}
+        assets: {$ref: "#/components/schemas/ReportSection"}
+        liabilities: {$ref: "#/components/schemas/ReportSection"}
+        equity: {$ref: "#/components/schemas/ReportSection"}
+        earnings:
+          type: integer
+          description: Revenue less expenses through to.
+        unclassified:
+          type: integer
+          description: The debit balance of accounts without a type.
+        balanced:
+          type: boolean
+          description: Assets plus unclassified equal liabilities plus equity plus earnings.
+    BalanceSheet:
+      type: object
+      additionalProperties: false
+      required: [to, as_of_seq, closed, currencies]
+      properties:
+        to: {$ref: "#/components/schemas/Day"}
+        branch: {$ref: "#/components/schemas/Id"}
+        currency: {type: string}
+        as_of_seq: {type: integer}
+        closed: {type: boolean}
+        currencies:
+          type: array
+          items: {$ref: "#/components/schemas/BalanceSheetCurrency"}
+    IncomeStatementCurrency:
+      type: object
+      additionalProperties: false
+      required: [currency, exponent, revenue, expenses, net_income]
+      properties:
+        currency: {type: string}
+        exponent: {type: integer}
+        revenue: {$ref: "#/components/schemas/ReportSection"}
+        expenses: {$ref: "#/components/schemas/ReportSection"}
+        net_income: {type: integer}
+    IncomeStatement:
+      type: object
+      additionalProperties: false
+      required: [to, as_of_seq, closed, currencies]
+      properties:
+        from: {$ref: "#/components/schemas/Day"}
+        to: {$ref: "#/components/schemas/Day"}
+        branch: {$ref: "#/components/schemas/Id"}
+        currency: {type: string}
+        as_of_seq: {type: integer}
+        closed: {type: boolean}
+        currencies:
+          type: array
+          items: {$ref: "#/components/schemas/IncomeStatementCurrency"}
     EntryPage:
       type: object
       additionalProperties: false
