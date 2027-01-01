@@ -499,6 +499,98 @@ paths:
         "200":
           $ref: "#/components/responses/Transfer"
         default: {$ref: "#/components/responses/Error"}
+  /v1/scheduled-transfers:
+    post:
+      operationId: scheduleTransfer
+      summary: Schedule a transfer
+      description: >-
+        Stores a transfer to be created at execute_at, which must be in the
+        future and at most ten years away. The transfer is checked now as
+        POST /v1/transfers would check it and its accounts must exist; the
+        rest (balances, limits, status, preconditions, closed periods) is
+        checked when it runs. The schedule's id is the id its transfer will
+        have. It runs once, within a second of its time, or at the first
+        moment after it if the server was down; a refused run fails the
+        schedule with the error, and nothing retries it.
+      tags: [transfers]
+      x-permission: write
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ScheduleRequest"}
+      responses:
+        "201":
+          $ref: "#/components/responses/ScheduledTransfer"
+        default: {$ref: "#/components/responses/Error"}
+    get:
+      operationId: listScheduledTransfers
+      summary: List scheduled transfers
+      description: >-
+        Scheduled transfers in the order they were made. A page resumes
+        after next_after. A key scoped to some accounts must filter by an
+        account in its scope, and sees only the transfers whose every
+        account is.
+      tags: [transfers]
+      x-permission: read
+      parameters:
+        - name: state
+          in: query
+          description: Only scheduled transfers in this state.
+          schema: {$ref: "#/components/schemas/ScheduleState"}
+        - name: account
+          in: query
+          description: Only scheduled transfers with a posting on this account.
+          schema: {$ref: "#/components/schemas/Id"}
+        - name: after
+          in: query
+          description: Only scheduled transfers numbered after this one.
+          schema: {type: integer, minimum: 0}
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          description: A page of scheduled transfers.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ScheduledTransferPage"}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/scheduled-transfers/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ScheduleId"
+    get:
+      operationId: getScheduledTransfer
+      summary: Read a scheduled transfer
+      tags: [transfers]
+      x-permission: read
+      parameters:
+        - $ref: "#/components/parameters/MinSeq"
+      responses:
+        "200":
+          $ref: "#/components/responses/ScheduledTransfer"
+        default: {$ref: "#/components/responses/Error"}
+  /v1/scheduled-transfers/{id}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/ScheduleId"
+    post:
+      operationId: cancelScheduledTransfer
+      summary: Cancel a scheduled transfer
+      description: Takes back a scheduled transfer that has not run; one that ran, failed or was cancelled is invalid_state.
+      tags: [transfers]
+      x-permission: write
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/CancelScheduleRequest"}
+      responses:
+        "200":
+          $ref: "#/components/responses/ScheduledTransfer"
+        default: {$ref: "#/components/responses/Error"}
   /v1/transfers/{id}/post:
     parameters:
       - $ref: "#/components/parameters/TransferId"
@@ -1353,6 +1445,12 @@ components:
       required: true
       description: The monitor's ID.
       schema: {$ref: "#/components/schemas/Id"}
+    ScheduleId:
+      name: id
+      in: path
+      required: true
+      description: The scheduled transfer's ID, which is also the ID of the transfer it creates.
+      schema: {$ref: "#/components/schemas/Id"}
     ReconciliationId:
       name: id
       in: path
@@ -1484,6 +1582,16 @@ components:
       content:
         application/json:
           schema: {$ref: "#/components/schemas/Transfer"}
+    ScheduledTransfer:
+      description: The scheduled transfer.
+      headers:
+        Ledger-Seq: {$ref: "#/components/headers/LedgerSeq"}
+        Idempotent-Replayed:
+          description: true when the answer is a stored result.
+          schema: {type: string}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ScheduledTransfer"}
     Webhook:
       description: The endpoint, with its secret and dead letters.
       content:
@@ -2110,6 +2218,76 @@ components:
         seq:
           type: integer
           description: The journal head when the period closed; every later entry is dated after it.
+    ScheduleRequest:
+      type: object
+      additionalProperties: false
+      required: [execute_at, transfer]
+      properties:
+        execute_at:
+          type: string
+          format: date-time
+          description: When to create the transfer; later than now and at most ten years away.
+        transfer: {$ref: "#/components/schemas/TransferRequest"}
+    CancelScheduleRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason: {type: string, maxLength: 500}
+    ScheduleState:
+      type: string
+      description: >-
+        scheduled until it runs; then executed, or failed when the transfer
+        was refused; or cancelled before it ran.
+      enum: [scheduled, executed, failed, cancelled]
+    ScheduleError:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code: {$ref: "#/components/schemas/ErrorCode"}
+        message: {type: string}
+    ScheduledTransfer:
+      type: object
+      additionalProperties: false
+      required: [id, number, state, execute_at, transfer, created_at]
+      properties:
+        id:
+          $ref: "#/components/schemas/Id"
+          description: The schedule's ID, which is also the ID of the transfer it creates.
+        number:
+          type: integer
+          description: Counts the scheduled transfers in the order they were made, from 1.
+        state: {$ref: "#/components/schemas/ScheduleState"}
+        execute_at: {type: string, format: date-time}
+        transfer: {$ref: "#/components/schemas/TransferRequest"}
+        created_at: {type: string, format: date-time}
+        ran_at:
+          type: string
+          format: date-time
+          description: When it executed or failed.
+        seq:
+          type: integer
+          description: The journal entry that created the transfer, once executed.
+        error:
+          $ref: "#/components/schemas/ScheduleError"
+          description: Why the transfer was refused, once failed.
+        cancelled_at: {type: string, format: date-time}
+        cancel_reason: {type: string}
+    ScheduledTransferPage:
+      type: object
+      additionalProperties: false
+      required: [scheduled_transfers, has_more, next_after, outstanding]
+      properties:
+        scheduled_transfers:
+          type: array
+          items: {$ref: "#/components/schemas/ScheduledTransfer"}
+        has_more: {type: boolean}
+        next_after:
+          type: integer
+          description: Pass as after for the next page.
+        outstanding:
+          type: integer
+          description: How many scheduled transfers in the whole ledger are waiting to run.
     PeriodList:
       type: object
       additionalProperties: false

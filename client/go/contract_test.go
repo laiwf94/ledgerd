@@ -560,6 +560,28 @@ func TestContract(t *testing.T) {
 		t.Fatalf("merchant recorded %+v", a)
 	}
 
+	// Scheduled transfers: one scheduled, read and listed, one cancelled.
+	// The server's clock stands still, so neither runs.
+	rent := Move("USD", "cash", "merchant", 7)
+	rent.Reference = "rent"
+	sc := must[*ScheduledTransfer](t, "schedule")(c.ScheduleTransfer(ctx, ScheduleRequest{ExecuteAt: time.Date(2030, 4, 1, 0, 0, 0, 0, time.UTC), Transfer: rent}))
+	if sc.State != ScheduleWaiting || sc.Transfer.Reference != "rent" || sc.Number != 1 {
+		t.Fatalf("scheduled %+v", sc)
+	}
+	if g := must[*ScheduledTransfer](t, "get schedule")(c.GetScheduledTransfer(ctx, sc.ID)); g.ID != sc.ID || !g.ExecuteAt.Equal(sc.ExecuteAt) {
+		t.Fatalf("read %+v", g)
+	}
+	if _, err := c.ScheduleTransfer(ctx, ScheduleRequest{ExecuteAt: time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC), Transfer: rent}); !IsCode(err, CodeInvalidArgument) {
+		t.Fatalf("scheduling in the past: %v", err)
+	}
+	cx := must[*ScheduledTransfer](t, "cancel")(c.CancelScheduledTransfer(ctx, sc.ID, "moved out"))
+	if cx.State != ScheduleCancelled || cx.CancelReason != "moved out" || cx.CancelledAt == nil {
+		t.Fatalf("cancelled %+v", cx)
+	}
+	if pg := must[*ScheduledTransferPage](t, "list schedules")(c.ListScheduledTransfers(ctx, ListScheduledTransfersParams{State: ScheduleCancelled, Account: "merchant"})); len(pg.ScheduledTransfers) != 1 || pg.Outstanding != 0 {
+		t.Fatalf("listed %+v", pg)
+	}
+
 	must[*Account](t, "freeze")(c.FreezeAccount(ctx, "spare", "review"))
 	if a := must[*Account](t, "frozen")(c.GetAccount(ctx, "spare")); a.Status != "frozen" || a.StatusReason != "review" {
 		t.Fatalf("frozen %+v", a)

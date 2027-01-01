@@ -406,6 +406,16 @@ func stateDiff(l *Ledger, s *snapshot, st *state) string {
 			}
 		}
 		return fmt.Sprintf("the snapshot holds %d reconciliation runs, the log %d", len(st.recons), len(l.st.recons))
+	case !reflect.DeepEqual(l.st.scheds, st.scheds) || l.st.schedOpen != st.schedOpen || !reflect.DeepEqual(liveSchedules(l.st), liveSchedules(st)):
+		for i, sc := range l.st.scheds {
+			if i >= len(st.scheds) || !reflect.DeepEqual(sc, st.scheds[i]) {
+				return fmt.Sprintf("scheduled transfer %s differs", sc.ID)
+			}
+		}
+		if len(l.st.scheds) != len(st.scheds) {
+			return fmt.Sprintf("the snapshot holds %d scheduled transfers, the log %d", len(st.scheds), len(l.st.scheds))
+		}
+		return "the scheduled transfers still to run differ"
 	}
 	if d := indexDiff(l.st.ix, st.ix); d != "" {
 		return "secondary indexes differ: " + d
@@ -437,6 +447,19 @@ func liveExpiries(st *state) []string {
 	for _, e := range st.expiries {
 		if tr, ok := st.transfer(e.id); ok && tr.State == StatePending && tr.ExpiresAt.Equal(e.at) {
 			out = append(out, e.id+"@"+e.at.String())
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// liveSchedules lists the heap's entries for schedules still waiting,
+// sorted.
+func liveSchedules(st *state) []string {
+	var out []string
+	for _, d := range st.schedHeap {
+		if n, ok := st.schedByID[d.id]; ok && st.scheds[n-1].State == ScheduleWaiting && st.scheds[n-1].ExecuteAt.Equal(d.at) {
+			out = append(out, d.id+"@"+d.at.String())
 		}
 	}
 	sort.Strings(out)

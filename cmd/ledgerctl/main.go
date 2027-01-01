@@ -79,6 +79,11 @@ Commands:
   transfers extend ID -seconds N
   transfers reverse ID [-amount N | -part account=amount ...] [-reference R]
                    [-effective-at T] [-value-date D] [-next-open-period]
+  schedules create -at T (-from A -to B -amount N | -posting ... | -file F) [transfers create flags]
+                                      create the transfer at T, once; the schedule's ID is the transfer's
+  schedules list [-state S] [-account A] [-after N] [-limit N] [-all]
+  schedules get ID
+  schedules cancel ID [-reason R]
   recon run ACCOUNT -file F [-camt] [-save] [-id ID] [-window-days N] [-from D] [-to D]
                     [-tolerance X | -tolerance-pct P] [-statement-account A]
   recon list [-account A] [-after N] [-limit N] [-all]
@@ -181,6 +186,7 @@ func init() {
 		"transfers":   sub("transfers", transferCommands),
 		"recon":       sub("recon", reconCommands),
 		"periods":     sub("periods", periodCommands),
+		"schedules":   sub("schedules", scheduleCommands),
 		"reports":     sub("reports", reportCommands),
 		"backup":      cmdBackup,
 		"replication": sub("replication", replicationCommands),

@@ -592,6 +592,10 @@ func (s *Server) authorizeCommand(r *http.Request, cmd *ledger.Command) error {
 		return s.requireRecon(r, cmd.ConfirmRecon.Run)
 	case cmd.ReopenRecon != nil:
 		return s.requireRecon(r, cmd.ReopenRecon.Run)
+	case cmd.ScheduleTransfer != nil:
+		return transfer(&cmd.ScheduleTransfer.Transfer)
+	case cmd.CancelSchedule != nil:
+		return s.requireSchedule(r, cmd.CancelSchedule.ID)
 	}
 	return requireUnscoped(r)
 }

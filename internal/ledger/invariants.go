@@ -60,6 +60,12 @@ type frozen struct {
 	recons     []*reconRun
 	reconSaved map[uint64]*reconRun
 	periods    []Period // st.periods as of head
+	// scheds is st.scheds as of head, schedSaved holds, by number, the
+	// versions commits have replaced since, and schedOpen is the count of
+	// waiting ones.
+	scheds     []*ScheduledTransfer
+	schedSaved map[uint64]*ScheduledTransfer
+	schedOpen  int
 }
 
 // accountImage is what commit changes in place on an account.
@@ -172,6 +178,9 @@ func (l *Ledger) freeze() *frozen {
 	v.recons = st.recons[:len(st.recons):len(st.recons)]
 	v.reconSaved = map[uint64]*reconRun{}
 	v.periods = st.periods[:len(st.periods):len(st.periods)]
+	v.scheds = st.scheds[:len(st.scheds):len(st.scheds)]
+	v.schedSaved = map[uint64]*ScheduledTransfer{}
+	v.schedOpen = st.schedOpen
 	st.view = v
 	return v
 }
@@ -230,6 +239,10 @@ func (l *Ledger) step(name string) {
 //     day ended, and no entry recorded after a close is dated into it,
 //     by value date or effective time; every transfer has the dates of
 //     the entry that created it.
+//  14. every scheduled transfer is numbered in turn; a waiting or cancelled
+//     one has no transfer, a failed one has an error and no transfer, an
+//     executed one's transfer was created by the entry it names when it
+//     ran, no run came before its time, and the waiting count is right.
 //
 // It checks a frozen view of the committed state (see frozen), so commits
 // continue while it runs: they wait for at most one chunk of auditChunk
@@ -651,6 +664,7 @@ func (l *Ledger) Audit() (head uint64, violations []string) {
 		}
 		return nil
 	}, bad)
+	l.scheduleProblems(v, bad)
 	l.mu.RLock()
 	runs := v.reconsAsOf()
 	numbers := make(map[string]uint64, len(runs))

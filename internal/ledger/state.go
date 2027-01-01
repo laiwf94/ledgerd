@@ -67,6 +67,14 @@ type state struct {
 	// the journal by time. See period.go.
 	periods []Period
 	tl      timeline
+	// scheds lists the scheduled transfers, number n at scheds[n-1];
+	// schedByID maps IDs to numbers, schedHeap holds the waiting ones by
+	// time (only the writer touches it) and schedOpen counts them. A
+	// change replaces an element. See schedule.go.
+	scheds    []*ScheduledTransfer
+	schedByID map[string]uint64
+	schedHeap schedHeap
+	schedOpen int
 
 	// view is set while the invariant checker scans a frozen copy of the
 	// state. commit saves into it whatever it is about to overwrite.
@@ -76,7 +84,7 @@ type state struct {
 func newState() *state {
 	return &state{accounts: map[string]*account{}, xs: newXstore(), curNum: map[string]uint32{}, ix: newIndexes(), hooks: map[string]*Webhook{},
 		monitors: map[string]*monState{}, byAccount: map[string][]*monState{}, reconByID: map[string]uint64{},
-		codes: map[string]string{}, kids: map[string][]string{}}
+		codes: map[string]string{}, kids: map[string][]string{}, schedByID: map[string]uint64{}}
 }
 
 func (s *state) head() uint64 { return uint64(s.entries.len()) }
@@ -147,6 +155,15 @@ type txn struct {
 	monOps    []monitorOp         // monitors created and deleted, in order
 	recons    []*reconRun         // runs saved or reviewed, in order
 	periods   []Period            // closes made, in order; see period.go
+	// scheds lists the IDs of the schedules the txn made or changed, in
+	// order, schedByID their newest versions, schedDue the new ones' due
+	// times; schedOpen is the change in waiting schedules and newScheds
+	// the number made. See schedule.go.
+	scheds    []string
+	schedByID map[string]*ScheduledTransfer
+	schedDue  []schedDue
+	schedOpen int
+	newScheds int
 	// newAccounts counts the accounts the txn creates, for caps.accounts.
 	newAccounts int
 	// codes maps the codes of the accounts the txn creates to their IDs,
@@ -256,6 +273,7 @@ func (t *txn) reset(st *state, now time.Time) {
 	clear(t.recons)
 	t.recons = t.recons[:0]
 	t.periods = t.periods[:0]
+	t.resetSchedules()
 }
 
 func (t *txn) nextSeq() uint64 { return t.st.head() + uint64(len(t.entries)) + 1 }
@@ -352,6 +370,7 @@ func (t *txn) commit() {
 	t.commitHooks()
 	t.commitRecons()
 	t.st.periods = append(t.st.periods, t.periods...)
+	t.commitSchedules()
 }
 
 // exec executes one command. id is the ID for a transfer the command creates
@@ -435,6 +454,10 @@ func (t *txn) apply(c *Command, id string) (Outcome, *Error) {
 		return t.reviewRecon(c.ReopenRecon, MatchReopened)
 	case c.ClosePeriod != nil:
 		return t.closePeriod(c.ClosePeriod)
+	case c.ScheduleTransfer != nil:
+		return t.scheduleTransfer(c.ScheduleTransfer, id)
+	case c.CancelSchedule != nil:
+		return t.cancelSchedule(c.CancelSchedule)
 	}
 	return Outcome{}, errf(CodeInvalid, "empty command")
 }

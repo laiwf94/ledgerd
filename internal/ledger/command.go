@@ -221,6 +221,9 @@ type Command struct {
 	ReopenRecon  *ReconReviewSpec `json:"reopen_matches,omitempty"`
 
 	ClosePeriod *ClosePeriodSpec `json:"close_period,omitempty"`
+
+	ScheduleTransfer *ScheduleSpec `json:"schedule_transfer,omitempty"`
+	CancelSchedule   *ScheduleRef  `json:"cancel_schedule,omitempty"`
 }
 
 // Idem identifies a request for idempotency. Scope separates callers (the API
@@ -312,7 +315,7 @@ func (c *Command) Validate() *Error {
 		c.IncreasePending != nil, c.ExtendPending != nil, c.FreezeAccount != nil, c.UnfreezeAccount != nil, c.CloseAccount != nil, c.SetLimit != nil, c.CreateBatch != nil,
 		c.CreateWebhook != nil, c.DeleteWebhook != nil, c.WebhookProgress != nil, c.ReplayWebhook != nil,
 		c.CreateMonitor != nil, c.DeleteMonitor != nil, c.SaveRecon != nil, c.ConfirmRecon != nil, c.ReopenRecon != nil,
-		c.ClosePeriod != nil} {
+		c.ClosePeriod != nil, c.ScheduleTransfer != nil, c.CancelSchedule != nil} {
 		if set {
 			n++
 		}
@@ -372,6 +375,10 @@ func (c *Command) Validate() *Error {
 		return c.ReopenRecon.validate()
 	case c.ClosePeriod != nil:
 		return c.ClosePeriod.validate()
+	case c.ScheduleTransfer != nil:
+		return c.ScheduleTransfer.validate()
+	case c.CancelSchedule != nil:
+		return c.CancelSchedule.validate()
 	default:
 		r := c.Reverse
 		if !ValidID(r.TransferID) {

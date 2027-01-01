@@ -223,6 +223,29 @@ func newSpecRun(t *testing.T) *specRun {
 	sr.do("GET /v1/balance-monitors/{id}", "/v1/balance-monitors/alice-low", "", 200)
 	sr.do("GET /v1/balance-alerts", "/v1/balance-alerts?account=alice", "", 200)
 
+	sched := func(at, body string) string { return `{"execute_at":"` + at + `","transfer":` + body + `}` }
+	rent := sr.do("POST /v1/scheduled-transfers", "/v1/scheduled-transfers",
+		sched("2030-03-01T09:05:00Z", xfer("cash", "merchant", 7, `,"reference":"rent","metadata":{"month":"march"}`)), 201, idem("rent")...).id()
+	sr.do("POST /v1/scheduled-transfers", "/v1/scheduled-transfers",
+		sched("2030-03-01T09:05:00Z", xfer("cash", "merchant", 7, `,"reference":"rent","metadata":{"month":"march"}`)), 201, idem("rent")...)
+	broke := sr.do("POST /v1/scheduled-transfers", "/v1/scheduled-transfers", sched("2030-03-01T09:05:00Z", xfer("alice", "merchant", 1000000, "")), 201).id()
+	later := sr.do("POST /v1/scheduled-transfers", "/v1/scheduled-transfers", sched("2030-04-01T00:00:00Z", xfer("cash", "alice", 1, "")), 201).id()
+	sr.do("POST /v1/scheduled-transfers", "/v1/scheduled-transfers", sched("2030-03-01T08:00:00Z", xfer("cash", "alice", 1, "")), 400)
+	sr.do("POST /v1/scheduled-transfers", "/v1/scheduled-transfers", sched("2030-04-01T00:00:00Z", xfer("cash", "nobody", 1, "")), 404)
+	sr.do("POST /v1/scheduled-transfers/{id}/cancel", "/v1/scheduled-transfers/"+later+"/cancel", `{"reason":"not needed"}`, 200)
+	sr.do("POST /v1/scheduled-transfers/{id}/cancel", "/v1/scheduled-transfers/"+later+"/cancel", "", 409)
+	sr.f.clock.Advance(10 * time.Minute)
+	if _, err := sr.f.l.ExpireDue(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	sr.do("GET /v1/scheduled-transfers/{id}", "/v1/scheduled-transfers/"+rent, "", 200)
+	sr.do("GET /v1/scheduled-transfers/{id}", "/v1/scheduled-transfers/"+broke, "", 200)
+	sr.do("GET /v1/scheduled-transfers/{id}", "/v1/scheduled-transfers/tr_none", "", 404)
+	sr.do("GET /v1/transfers/{id}", "/v1/transfers/"+rent, "", 200)
+	sr.do("GET /v1/scheduled-transfers", "/v1/scheduled-transfers?account=merchant&limit=1", "", 200)
+	sr.do("GET /v1/scheduled-transfers", "/v1/scheduled-transfers?state=cancelled&after=1", "", 200)
+	sr.do("GET /v1/scheduled-transfers", "/v1/scheduled-transfers?state=done", "", 400)
+
 	csv := []string{"Content-Type", "text/csv"}
 	stmt := reconHeader + "s1,2030-03-01,40.00,USD,pay-1\ns2,2030-03-01,9.99,USD,unknown\n"
 	sr.do("POST /v1/accounts/{id}/reconcile", "/v1/accounts/merchant/reconcile?save=true&id=r1", stmt, 201, csv...)

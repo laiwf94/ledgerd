@@ -23,6 +23,9 @@ const (
 	recCmd    = "cmd"
 	recExpire = "expire"
 	recReject = "reject"
+	// recExecute runs a due scheduled transfer (schedule.go): ID names
+	// it, and Seq is the entry its transfer made, or Err why it was refused.
+	recExecute = "execute"
 	// recSnapshot marks the point in the log a snapshot was taken at: Snap
 	// is the snapshot's number and Seq the journal head.
 	recSnapshot = "snapshot"

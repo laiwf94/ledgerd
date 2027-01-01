@@ -79,6 +79,16 @@ and says `closed` when its days are all in closed periods, so its figures
 are final. A year of a million entries folds in about 16 ms. See
 [trial balance and financial statements](docs/DESIGN.md#trial-balance-and-financial-statements).
 
+A transfer can be scheduled: `POST /v1/scheduled-transfers
+{"execute_at":"2027-02-01T00:00:00Z","transfer":{...}}` checks the
+transfer as `POST /v1/transfers` would and stores it, and the writer
+creates it at its time, under the schedule's ID, exactly once across
+restarts: each run is a log record, and a schedule that fell due while
+the server was down runs when it comes back. A run the rules refuse fails
+the schedule with the error. `POST /v1/scheduled-transfers/{id}/cancel`
+takes one back before it runs. See
+[scheduled transfers](docs/DESIGN.md#scheduled-transfers).
+
 A transfer has 2 to 64 postings in one currency (or two, for a conversion), debits must equal credits in each,
 and either every posting applies or none does. Amounts are `int64` minor
 units and every addition is overflow-checked; there is no floating point
@@ -502,7 +512,7 @@ format is documented for libraries in other languages
 
 [cmd/ledgerctl](cmd/ledgerctl) is the command line for operators, built on
 the Go client. It covers accounts, transfers, statements, reconciliation,
-accounting periods, backups, replication (segments, fencing, promotion) and verification. It
+accounting periods, scheduled transfers, backups, replication (segments, fencing, promotion) and verification. It
 prints tables, or the API's JSON with `-o json`:
 
 ```sh
@@ -518,6 +528,8 @@ ledgerctl transfers create -from alice -to cash -amount 900 -currency USD -pendi
 ledgerctl transfers post tr_... -amount 700
 ledgerctl transfers create -from cash -to alice -amount 120 -currency USD -effective-at 2027-01-30T16:00:00Z
 ledgerctl periods close -through 2027-01-31 -reason "January"
+ledgerctl schedules create -at 2027-02-01 -from alice -to cash -amount 900 -currency USD -reference rent
+ledgerctl schedules list -state scheduled
 ledgerctl accounts get alice -effective-at 2027-01-31 -recorded-at 2027-02-03
 ledgerctl reports trial-balance -from 2027-01-01 -to 2027-01-31
 ledgerctl reports balance-sheet -to 2027-01-31 -branch assets
@@ -648,6 +660,10 @@ buckets, by key ID.
 | `POST /v1/transfers/batch` | Create up to 8,190 transfers atomically: `{"transfers":[...]}`, each as for `POST /v1/transfers`. 201 with `results` in order, each `{"status":"created","transfer":{...}}`. If one is refused, nothing happens: the status and `error` are that transfer's, `error.item` is its index, and `results` has it as `failed` and the rest as `not_applied`. One `Idempotency-Key` covers the whole batch. Bodies up to 16 MiB. |
 | `GET /v1/transfers` | List transfers in creation order, `order=desc` for newest first; `?account=&state=&currency=&reference=&metadata[key]=value&limit=&cursor=`. `reference=` finds the transfers that carry an external reference. Same cursors as accounts. |
 | `GET /v1/transfers/{id}` | A transfer with its postings, state, links and entries. |
+| `POST /v1/scheduled-transfers` | Schedule a transfer: `{"execute_at","transfer"}`, the transfer as for `POST /v1/transfers`. `execute_at` must be in the future and at most ten years away, and the accounts must exist; the rest is checked when it runs. 201 with the schedule, whose `id` is the ID its transfer will have. Outstanding schedules count against `LEDGERD_MAX_OPEN_TRANSFERS`. |
+| `GET /v1/scheduled-transfers` | Scheduled transfers in the order they were made, with `number`, `state` (`scheduled`, `executed`, `failed`, `cancelled`) and `outstanding`; `?state=&account=&after=&limit=`, paged by `next_after`. |
+| `GET /v1/scheduled-transfers/{id}` | One scheduled transfer: once it ran, `ran_at` and the `seq` of the entry that created its transfer, or the `error` it was refused with. |
+| `POST /v1/scheduled-transfers/{id}/cancel` | Take back a scheduled transfer that has not run; optional `{"reason":"..."}`. `invalid_state` once it ran or was cancelled. |
 | `GET /v1/entries` | The journal feed: entries in sequence order with their lines; `?after_seq=&account=&kind=posted,pending&currency=&limit=`. Every page has `next_after_seq` (pass it back as `after_seq` to resume exactly where you stopped), `has_more` and `head_seq`. `alerts=include` adds the entries that raised a balance alert and `alerts=only` keeps only those, each with its `alerts`; `alert_monitor=` and `alert_account=` narrow the alerts. Reads never hold up writes. |
 | `GET /v1/entries/stream` | The journal feed live, as Server-Sent Events: one `entry` event per entry with its sequence as the event id, the same filters and `after_seq`; resumes after `Last-Event-ID` on reconnect, sends `heartbeat` events carrying its position while idle, and disconnects consumers that stop reading. Takes the feed's `alerts=` subscription too. |
 | `GET /v1/export` | Stream the journal as a file: `?from=&to=` (dates or RFC 3339 times, `[from, to)` by entry time, either end open) and `format=ndjson` (default) or `csv`. The last line is a manifest (`{"manifest":...,"signature":...}`, in CSV a `#ledgerd-export` comment line) with the head the export was taken at, entry and row counts, the sequence range, the SHA-256 of everything before it with a checkpoint every 65,536 entries, and an Ed25519 signature. A file without one was cut short. Holds no lock and keeps no more than one entry in memory; at most 4 run at once. |

@@ -818,3 +818,43 @@ func TestExportKeepsBadDownloadsOut(t *testing.T) {
 		t.Fatalf("the verified export was not written: %v", err)
 	}
 }
+
+// Scheduling a transfer with the transfer flags, reading, listing and
+// cancelling it. The server's clock stands still, so nothing runs.
+func TestSchedules(t *testing.T) {
+	s := newServer(t, false)
+	ok(t, s.url, "accounts", "create", "cash", "-currency", "USD", "-normal", "debit")
+	ok(t, s.url, "accounts", "create", "rent", "-currency", "USD", "-normal", "credit")
+	if r := ctl(t, s.url, "", "schedules", "create", "-from", "cash", "-to", "rent", "-amount", "5", "-currency", "USD"); r.code != exitUsage || !strings.Contains(r.stderr, "-at") {
+		t.Fatalf("no -at: %+v", r)
+	}
+	if r := ctl(t, s.url, "", "schedules", "create", "-at", "2030-04-01", "-currency", "USD"); r.code != exitUsage || !strings.Contains(r.stderr, "schedules create needs exactly one") {
+		t.Fatalf("no transfer: %+v", r)
+	}
+	if r := ctl(t, s.url, "", "schedules", "create", "-at", "2030-02-01", "-from", "cash", "-to", "rent", "-amount", "5", "-currency", "USD"); r.code != exitRefused || !strings.Contains(r.stderr, "not in the future") {
+		t.Fatalf("in the past: %+v", r)
+	}
+	var sc ledgerd.ScheduledTransfer
+	okJSON(t, s.url, &sc, "schedules", "create", "-at", "2030-04-01", "-from", "cash", "-to", "rent", "-amount", "900", "-currency", "USD",
+		"-reference", "april", "-meta", "unit=4b", "-key", "rent-april")
+	if sc.State != ledgerd.ScheduleWaiting || !sc.ExecuteAt.Equal(time.Date(2030, 4, 1, 0, 0, 0, 0, time.UTC)) || sc.Transfer.Metadata["unit"] != "4b" {
+		t.Fatalf("scheduled %+v", sc)
+	}
+	has(t, ok(t, s.url, "schedules", "get", sc.ID), `state:\s+scheduled`, `execute at:\s+2030-04-01T00:00:00Z`, `postings:\s+cash:debit:900 rent:credit:900`, `reference:\s+april`)
+	file := `{"currency":"USD","postings":[{"account":"cash","direction":"debit","amount":1},{"account":"rent","direction":"credit","amount":1}]}`
+	r := ctl(t, s.url, file, "schedules", "create", "-at", "2030-05-01T12:00:00+02:00", "-file", "-", "-o", "json")
+	var second ledgerd.ScheduledTransfer
+	if err := json.Unmarshal([]byte(r.stdout), &second); r.code != exitOK || err != nil || !second.ExecuteAt.Equal(time.Date(2030, 5, 1, 10, 0, 0, 0, time.UTC)) {
+		t.Fatalf("from a file: %+v %+v", r, second)
+	}
+	has(t, ok(t, s.url, "schedules", "cancel", second.ID, "-reason", "paid early"), `state:\s+cancelled`, `reason:\s+paid early`)
+	if r := ctl(t, s.url, "", "schedules", "cancel", second.ID); r.code != exitRefused || !strings.Contains(r.stderr, "invalid_state") {
+		t.Fatalf("cancelled twice: %+v", r)
+	}
+	out := ok(t, s.url, "schedules", "list", "-account", "rent", "-limit", "1", "-all")
+	has(t, out, `1\s+`+sc.ID+`\s+scheduled\s+2030-04-01T00:00:00Z\s+USD\s+cash:debit:900 rent:credit:900\s+april`, `2\s+`+second.ID+`\s+cancelled`, `outstanding: 1`)
+	has(t, ok(t, s.url, "schedules", "list", "-state", "cancelled"), second.ID)
+	if r := ctl(t, s.url, "", "schedules", "get", "nope"); r.code != exitRefused || !strings.Contains(r.stderr, "not_found") {
+		t.Fatalf("get nothing: %+v", r)
+	}
+}

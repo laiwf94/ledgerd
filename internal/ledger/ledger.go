@@ -551,7 +551,7 @@ func (l *Ledger) replay(p []byte, first bool) error {
 		return nil
 	case recEpoch:
 		return l.replayEpoch(r)
-	case recCmd, recExpire:
+	case recCmd, recExpire, recExecute:
 		// Recovery runs before the writer starts, so it can use the
 		// writer's txn.
 		t := l.w.txn
@@ -564,9 +564,22 @@ func (l *Ledger) replay(p []byte, first bool) error {
 		t.caps = caps{} // the log holds only commands that fit when they ran
 		var out Outcome
 		var aerr *Error
-		if r.Type == recExpire {
+		switch r.Type {
+		case recExpire:
 			out, aerr = t.release(r.ID, KindExpirePending, StateExpired)
-		} else {
+		case recExecute:
+			sc, err := t.runSchedule(r.ID)
+			if err != nil {
+				return fmt.Errorf("replaying execute record: %v", err)
+			}
+			var ran *Error
+			if sc.Error != nil {
+				ran = &Error{Code: sc.Error.Code, Message: sc.Error.Message}
+			}
+			if (ran == nil) != (r.Err == nil) || (r.Err != nil && r.Err.Code != ran.Code) {
+				return fmt.Errorf("scheduled transfer %s ran to %s, the log says %s", r.ID, scheduleResult(ran), scheduleResult(r.Err))
+			}
+		default:
 			if r.Cmd == nil {
 				return errors.New("command record without a command")
 			}
@@ -725,10 +738,27 @@ func (l *Ledger) Do(ctx context.Context, cmd Command, idem *Idem) (Outcome, erro
 }
 
 // ExpireDue releases every pending transfer whose timeout has passed and
-// returns how many it released. The background sweep calls the same code.
+// runs every scheduled transfer that is due, and returns how many
+// reservations it released. The background sweep calls the same code.
 func (l *Ledger) ExpireDue(ctx context.Context) (int, error) {
 	out, err := l.submit(ctx, nil, nil)
 	return out.Expired, err
+}
+
+// RunDue is ExpireDue that returns both counts: reservations released and
+// scheduled transfers run.
+func (l *Ledger) RunDue(ctx context.Context) (expired, executed int, err error) {
+	out, err := l.submit(ctx, nil, nil)
+	return out.Expired, out.Executed, err
+}
+
+// scheduleResult describes how a scheduled transfer's run ended, for
+// errors.
+func scheduleResult(e *Error) string {
+	if e == nil {
+		return "a transfer"
+	}
+	return "a refusal (" + string(e.Code) + ")"
 }
 
 func (l *Ledger) submit(ctx context.Context, cmd *Command, idem *Idem) (Outcome, error) {
@@ -937,7 +967,7 @@ func (l *Ledger) run() {
 			reply <- l.backupSnapshot()
 		case <-tick:
 			l.pruneIdem()
-			if l.dueExpiries() {
+			if l.dueExpiries() || l.dueSchedules() {
 				l.process(nil)
 				l.maybeSnapshot()
 			}
@@ -1046,10 +1076,27 @@ func (l *Ledger) process(batch []*request) {
 			return
 		}
 	}
+	ran, err := t.runDue()
+	if err != nil {
+		l.halt(err)
+		failAll(l.unavailable())
+		return
+	}
+	for _, sc := range ran {
+		rec := record{Type: recExecute, Time: now, Seq: sc.Seq, ID: sc.ID}
+		if sc.Error != nil {
+			rec.Err = &Error{Code: sc.Error.Code, Message: sc.Error.Message}
+		}
+		if err := enc.add(rec); err != nil {
+			l.halt(fmt.Errorf("encoding a log record: %w", err))
+			failAll(l.unavailable())
+			return
+		}
+	}
 	committed, rejected := 0, 0
 	for i, req := range batch {
 		if req.cmd == nil {
-			results[i].out = Outcome{Expired: len(expired)}
+			results[i].out = Outcome{Expired: len(expired), Executed: len(ran)}
 			continue
 		}
 		if err := req.ctx.Err(); err != nil {
@@ -1059,7 +1106,7 @@ func (l *Ledger) process(batch []*request) {
 		var id string
 		var ids []string
 		switch {
-		case req.cmd.CreateTransfer != nil || req.cmd.Reverse != nil:
+		case req.cmd.CreateTransfer != nil || req.cmd.Reverse != nil || req.cmd.ScheduleTransfer != nil:
 			id = l.opts.NewID()
 		case req.cmd.CreateBatch != nil:
 			ids = make([]string, len(req.cmd.CreateBatch.Transfers))

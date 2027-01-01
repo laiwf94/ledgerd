@@ -431,9 +431,14 @@ type Outcome struct {
 	Recon *ReconOutcome
 	// Period is the close a close_period command made.
 	Period *Period
+	// Schedule is the scheduled transfer a schedule command made or
+	// cancelled.
+	Schedule *ScheduledTransfer
 	// Replayed is true when the result was returned from the idempotency
 	// store instead of executing the command again.
 	Replayed bool
 	// Expired is the number of reservations released, for ExpireDue.
 	Expired int
+	// Executed is the number of scheduled transfers run, for ExpireDue.
+	Executed int
 }

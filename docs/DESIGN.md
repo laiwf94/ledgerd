@@ -399,6 +399,67 @@ with dated entries, holds and posts, entry by entry through the journal's
 own value dates and compares every account's figures for random periods,
 branches and journal positions.
 
+### Scheduled transfers
+
+`schedule_transfer` (`POST /v1/scheduled-transfers
+{"execute_at": ..., "transfer": {...}}`, `internal/ledger/schedule.go`)
+stores a transfer to be created later. The transfer is validated as
+`create_transfer` validates it, its accounts (posting and precondition)
+must exist, and `execute_at` must be later than the ledger clock and at
+most ten years ahead; balances, limits, status, preconditions and closed
+periods are checked when it runs, against the ledger as it is then. The
+schedule gets the ID the transfer will have, generated and logged like a
+transfer's, so a client can watch for the transfer before it exists and
+no schedule can create two: the ID is taken once.
+
+**Running.** The writer keeps the waiting schedules in a heap by time
+(ties by ID), next to the reservation timeouts. At the start of every
+batch, after expiring due reservations, it pops every schedule due at or
+before the batch's time and creates its transfer in the batch's
+transaction, earliest first, each seeing the ones before it; the batch's
+commands then see all of them. With nothing to do the sweep tick
+(`SweepInterval`, 1 s) does the same, so a schedule runs within a second
+of its time. The transfer is created exactly as a client's would be, at
+the time it runs: `created_at` is then, a hold's timeout counts from
+then, and an undated transfer is effective then. A run the rules refuse
+(`limit_exceeded`, `account_frozen`, `failed_precondition`,
+`period_closed`, ...) moves nothing: the schedule becomes `failed` with
+the error, and nothing retries it. A scheduled hold is not refused at
+`LEDGERD_MAX_OPEN_TRANSFERS` (see [caps](#caps-on-what-the-ledger-holds)),
+because the schedule was counted against that cap when it was made and
+because a run must give the same result on replay, which checks no cap.
+`cancel_schedule` (`POST /v1/scheduled-transfers/{id}/cancel`) takes back
+a schedule that has not run; a cancelled one stays in the heap until it
+surfaces and is skipped, as an extended hold's old timeout is.
+
+**Exactly once.** Each run is a log record of its own, `execute`, like
+`expire`: it names the schedule, the time, and the entry the transfer
+made, or the error it was refused with, and it is in the same fsync as
+the batch it ran in. Replay runs the same transfer at the record's time
+against the same state and must reach the same outcome, or recovery
+stops with the log called damaged; it never consults the clock, so
+recovery is deterministic and a follower applies the leader's runs
+instead of running its own. A schedule that fell due while the ledger
+was down is still waiting when it comes back, and runs at the first batch
+or tick after recovery; one that ran before the crash has its record, and
+is executed in the recovered state. The test restarts a ledger from the
+log alone and from a snapshot with schedules run, failed, cancelled, due
+during the outage and due later, and checks that each runs once.
+
+Each schedule keeps its `number` (the order schedules were made in, which
+the listing pages by), `state` (`scheduled`, `executed`, `failed`,
+`cancelled`), `created_at`, and once it runs `ran_at` and `seq` or
+`error`, or once cancelled `cancelled_at` and `cancel_reason`. A change
+replaces the version the ledger holds, so a version a reader was handed
+never changes. `GET /v1/scheduled-transfers` filters by `state` and by an
+account a posting names; a scoped key must filter by an account in its
+scope and sees only the schedules whose every account is in it.
+Snapshots (format 17) store each schedule as the JSON of its current
+version and the schedule a keyed schedule command returned; loading one
+rebuilds the heap from the waiting ones and checks every schedule against
+the journal, as invariant 14 does (see [what the invariant checker
+proves](#what-the-invariant-checker-proves)).
+
 ### How the rules combine
 
 Every entry that touches an account passes the checks in `post` in one
@@ -1092,9 +1153,10 @@ in the log.
 | `t` | Fields | Written when |
 |---|---|---|
 | `header` | `v` (log format version, 1) | first record of a new log |
-| `cmd` | `time`, `cmd` (the command as accepted), `seq` (last entry it produced, if any), `id` (the ID it generated for a new transfer or reversal), `ids` (the IDs it generated for a batch's transfers, in order), `idem` (`scope`, `key`, request `hash`) if it had a key | a command is accepted |
+| `cmd` | `time`, `cmd` (the command as accepted), `seq` (last entry it produced, if any), `id` (the ID it generated for a new transfer, reversal or scheduled transfer), `ids` (the IDs it generated for a batch's transfers, in order), `idem` (`scope`, `key`, request `hash`) if it had a key | a command is accepted |
 | `reject` | `time`, `idem`, `err` (`code`, `message`, and `item`, the refused transfer's index, for a batch) | a command with an idempotency key is refused |
 | `expire` | `time`, `id`, `seq` | a pending transfer times out |
+| `execute` | `time`, `id` (the scheduled transfer, and the transfer it creates), then `seq` (the entry its transfer made) or `err` (`code`, `message`: why the transfer was refused) | a scheduled transfer falls due and runs |
 | `snapshot` | `time`, `snap` (snapshot number), `seq` (journal head), `epoch` (the log's epoch, omitted while 0) | a snapshot is taken |
 | `epoch` | `time`, `seq` (journal head), `epoch` (the new epoch, one past any the follower had seen) | a follower is promoted to leader |
 
@@ -1134,12 +1196,13 @@ order. Items, in file order:
 
 | Tag | Item | Fields |
 |---|---|---|
-| `H` | header, first | `u` format version (16), `u` snapshot number, `u` journal head, `time` taken, `u` counts of accounts, transfers, entries and keys; from format 8 `u` count of webhook endpoints and `u` newest webhook version; from format 9 `u` counts of monitor definitions, balance monitors and balance alerts; from format 11 `u` count of reconciliation runs; from format 13 `bool` chained, then if set the 32-byte SHA-256 of the snapshot's log record line; from format 16 `u` count of period closes |
+| `H` | header, first | `u` format version (17), `u` snapshot number, `u` journal head, `time` taken, `u` counts of accounts, transfers, entries and keys; from format 8 `u` count of webhook endpoints and `u` newest webhook version; from format 9 `u` counts of monitor definitions, balance monitors and balance alerts; from format 11 `u` count of reconciliation runs; from format 13 `bool` chained, then if set the 32-byte SHA-256 of the snapshot's log record line; from format 16 `u` count of period closes; from format 17 `u` count of scheduled transfers |
 | `P` | period close, oldest first, from format 16 | `str` last day closed (YYYY-MM-DD), `str` reason, `time` closed, `u` journal head when closed |
+| `S` | scheduled transfer, by number, from format 17 | `str` the JSON of its current version, as `GET /v1/scheduled-transfers/{id}` answers it |
 | `A` | account, by ID | `str` ID, `str` currency, `i` exponent, `str` normal balance, `bool` non-negative, `bool` non-positive, from format 7 `bool` exchange, from format 15 `str` type, code and parent, `meta`, `time` created; `i` debits posted, credits posted, debits pending, credits pending; `u` version; `u` count then per status change `u` journal head, `time`, `str` status, `str` reason; `u` count then per limit change `u` journal head, `time`, `str` kind, `i` amount (-1 for none), `str` reason; from format 15 `bool` in a tree, then if set the roll-up's four totals as above |
 | `T` | transfer, in the order of the entries that created them from format 14 (any transfer that is not created by an entry of its own, which only deliberately damaged state holds, after those by ID), by ID before | `str` ID, state, currency; `u` posting count then per posting `str` account, `str` direction, `i` amount, posted, reversed, and from format 7 `str` currency (empty for the transfer's own); `str` reference, `meta`, `time` created, `time` expires, `str` reverses; `u` count then `str` reversal IDs; `u` count then per entry `u` sequence, `str` kind; from format 5 a balancing byte (0 none, else bit 0 `balance_debit`, bit 1 `balance_credit`) followed, when not 0, by `i` requested amount and `i` amount; from format 7 a rate: `bool` set, then if set `str` base, quote, rate and source and `time` quoted, present exactly when a posting names another currency; from format 16 dates: `bool` set, then if set `time` effective, `str` value date and `str` adjusted from, equal to its creating entry's |
 | `E` | journal entry, by sequence from 1 | `u` sequence, `time`, `str` kind, transfer ID, currency; `u` line count then per line `str` account, `str` direction, `i` posted, `i` pending, and from format 7 `str` currency (empty for the entry's own); from format 6 `time` expires, set only on an `extend_pending` entry, which alone has no lines; from format 7 a rate as in `T`, only on the entry that creates a multi-currency transfer and equal to that transfer's; from format 16 dates as in `T`, set only when they are not the defaults |
-| `I` | idempotency key, oldest first | `str` key, 32-byte request hash, `time` stored, flags byte (1 error, 2 account result, 4 transfer result, 8 batch result, 16 error names a batch item, 32 webhook result, 64 monitor result, 128 reconciliation result); then if flagged: `str` code and message, and `u` item index if flag 16; an account as in `A` with `u` version, the four totals, `u` as-of sequence, then `str` status, `str` status reason and `time` changed, then `i` overdraft and credit limits (-1 for none) and `u` effective sequence; a transfer as in `T`; `i` count of reservations expired; `u` number of batch transfers if flag 8; then an endpoint as in `W` if flag 32; then, if flag 64, a monitor: a definition as in `D` followed by the fields of `M` after its definition; then, if flag 128, `str` run ID, `u` run number, `u` matches changed; from format 16 a second flags byte (1 period result) and, if set, a close as in `P` |
+| `I` | idempotency key, oldest first | `str` key, 32-byte request hash, `time` stored, flags byte (1 error, 2 account result, 4 transfer result, 8 batch result, 16 error names a batch item, 32 webhook result, 64 monitor result, 128 reconciliation result); then if flagged: `str` code and message, and `u` item index if flag 16; an account as in `A` with `u` version, the four totals, `u` as-of sequence, then `str` status, `str` status reason and `time` changed, then `i` overdraft and credit limits (-1 for none) and `u` effective sequence; a transfer as in `T`; `i` count of reservations expired; `u` number of batch transfers if flag 8; then an endpoint as in `W` if flag 32; then, if flag 64, a monitor: a definition as in `D` followed by the fields of `M` after its definition; then, if flag 128, `str` run ID, `u` run number, `u` matches changed; from format 16 a second flags byte (1 period result, and from format 17 2 scheduled transfer result) and, if set, a close as in `P`, then a scheduled transfer as in `S` |
 | `B` | one transfer of a batch result, right after its `I` item, in batch order | a transfer as in `T` |
 | `W` | webhook endpoint, by ID, from format 8 | `str` ID, URL, secret, account filter; `u` count then `str` kinds; `str` currency filter; from format 10 `str` alert mode, alert monitor, alert account; `u` max batch, `time` created, `u` version, `u` position, `u` next dead letter ID; `u` count then per dead letter `u` ID, after sequence, through sequence, entries, attempts, `str` error, `time` failed, `bool` replaying |
 | `D` | monitor definition, numbered from 0, from format 9: the live monitors' in ID order, then deleted monitors' in the order of their first alert | `str` ID, account; condition: `str` field, `str` operator, `i` value; `str` description, `time` created, `u` first entry watched |
@@ -1166,7 +1229,8 @@ subscriptions of webhook endpoints (older endpoints have none), format
 chain head (older files are not compared with the chain), format 14
 lists transfers in creation order rather than by ID, format 15 adds
 the chart of accounts (older accounts have no type, code or parent) and
-format 16 accounting periods and entry dates (older ledgers have neither); format 1 and 2
+format 16 accounting periods and entry dates (older ledgers have neither) and
+format 17 scheduled transfers (older ledgers have none); format 1 and 2
 files, which lack those fields, still load with every account open and at
 the limits its flags give, and format 3 to 8 files, written before
 batches, balancing transfers, hold changes, multi-currency transfers,
@@ -3089,6 +3153,11 @@ breaks. Both runs, the review and the closed break survive the restart, and
     recorded after a close is dated into it by value date or effective
     time, and every transfer has the dates of the entry that created it
     (see [accounting periods and value dates](#accounting-periods-and-value-dates)).
+14. the scheduled transfers are numbered in the order they were made; one
+    waiting or cancelled has no transfer, one failed has an error and no
+    transfer, one executed names the entry that created its transfer at
+    the time it ran, none ran before its time, and the count of waiting
+    ones is right (see [scheduled transfers](#scheduled-transfers)).
 
 The checker is linear in the journal size, but commits do not wait for it.
 It checks a frozen, copy-on-write view of the committed state as of the
@@ -3264,7 +3333,7 @@ process. Three caps do that, each off by default:
 | Variable | Counts | Checked |
 |---|---|---|
 | `LEDGERD_MAX_ACCOUNTS` | accounts, open or not | by the writer, when `create_account` runs |
-| `LEDGERD_MAX_OPEN_TRANSFERS` | pending transfers not yet posted, voided or expired | by the writer, when a pending transfer (alone or in a batch) is created |
+| `LEDGERD_MAX_OPEN_TRANSFERS` | pending transfers not yet posted, voided or expired; separately, scheduled transfers not yet run or cancelled | by the writer, when a pending transfer (alone or in a batch) is created, and when a transfer is scheduled; a scheduled transfer's run is not refused at the cap, since it was counted when it was scheduled |
 | `LEDGERD_MAX_IDEMPOTENCY_KEYS` | keys kept for retries, plus keyed requests still running | by `Do`, before a keyed request is queued |
 
 A request past a cap gets **429 `resource_exhausted`** and a message naming

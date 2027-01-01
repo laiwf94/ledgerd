@@ -234,6 +234,25 @@ func conformanceCall(ctx context.Context, c *Client, s *conformance.Step, vars c
 		out, err = c.GetMonitor(ctx, id, opts...)
 	case "deleteMonitor":
 		out, err = c.DeleteMonitor(ctx, id, opts...)
+	case "scheduleTransfer":
+		var sr ScheduleRequest
+		if err := decode(&sr); err != nil {
+			return nil, info, err
+		}
+		out, err = c.ScheduleTransfer(ctx, sr, opts...)
+	case "getScheduledTransfer":
+		out, err = c.GetScheduledTransfer(ctx, id, opts...)
+	case "listScheduledTransfers":
+		out, err = c.ListScheduledTransfers(ctx, ListScheduledTransfersParams{State: q["state"], Account: q["account"],
+			After: unum("after"), Limit: num("limit")}, opts...)
+	case "cancelScheduledTransfer":
+		var cb struct {
+			Reason string `json:"reason"`
+		}
+		if err := decode(&cb); err != nil {
+			return nil, info, err
+		}
+		out, err = c.CancelScheduledTransfer(ctx, id, cb.Reason, opts...)
 	case "listAlerts":
 		out, err = c.ListAlerts(ctx, ListAlertsParams{AfterSeq: unum("after_seq"), Monitor: q["monitor"],
 			Account: q["account"], Limit: num("limit")}, opts...)

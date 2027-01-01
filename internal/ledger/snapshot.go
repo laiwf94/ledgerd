@@ -86,8 +86,11 @@ const (
 	// roll-up of each account in a tree. Older accounts have none. Version
 	// 16 adds accounting periods: the closes, the dates of entries and
 	// transfers that are not the defaults, and the close a keyed
-	// close_period command returned. Older ledgers have neither.
-	snapVersion    = 16
+	// close_period command returned. Older ledgers have neither. Version
+	// 17 adds scheduled transfers, each as the JSON of its current
+	// version, and the schedule a keyed schedule command returned. Older
+	// ledgers have none.
+	snapVersion    = 17
 	snapPrefix     = "snapshot-"
 	snapSuffix     = ".snap"
 	snapTmpSuffix  = ".tmp"
@@ -108,6 +111,7 @@ const (
 	snapItemMatch  = 'Q'
 	snapItemBreak  = 'K'
 	snapItemPeriod = 'P'
+	snapItemSched  = 'S'
 	snapItemFooter = 'Z'
 )
 
@@ -148,10 +152,11 @@ type snapshot struct {
 	idem     []snapIdem // in the order they were stored
 	hooks    []*Webhook // committed endpoints are immutable, so these are shared
 	hookGen  uint64
-	monitors []monState  // copies: commit changes monitors in place
-	alerts   []alertRec  // a prefix of the alert list, which is append-only
-	recons   []*reconRun // a copy: reviews replace runs in place; runs themselves never change
-	periods  []Period    // a prefix of the closes, which are append-only
+	monitors []monState           // copies: commit changes monitors in place
+	alerts   []alertRec           // a prefix of the alert list, which is append-only
+	recons   []*reconRun          // a copy: reviews replace runs in place; runs themselves never change
+	periods  []Period             // a prefix of the closes, which are append-only
+	scheds   []*ScheduledTransfer // a copy: changes replace elements; versions themselves never change
 	// chain is the hash of the snapshot's log record line, when chained is
 	// set: the head of the log's hash chain as of the snapshot.
 	chain   wal.Hash
@@ -185,6 +190,7 @@ func (l *Ledger) capture(num uint64, now time.Time) *snapshot {
 	s.alerts = st.alerts[:len(st.alerts):len(st.alerts)]
 	s.recons = slices.Clone(st.recons)
 	s.periods = st.periods[:len(st.periods):len(st.periods)]
+	s.scheds = slices.Clone(st.scheds)
 	// Keys past their retention are left out: once the segments before the
 	// snapshot are dropped, nothing on disk holds them any more.
 	cutoff := now.Add(-l.opts.IdempotencyTTL)
@@ -689,11 +695,21 @@ func (w *snapWriter) encode(s *snapshot) error {
 	if w.ver >= 16 {
 		w.u(uint64(len(s.periods)))
 	}
+	if w.ver >= 17 {
+		w.u(uint64(len(s.scheds)))
+	}
 	w.item()
 	if w.ver >= 16 {
 		for i := range s.periods {
 			w.tag(snapItemPeriod)
 			w.period(&s.periods[i])
+			w.item()
+		}
+	}
+	if w.ver >= 17 {
+		for _, sc := range s.scheds {
+			w.tag(snapItemSched)
+			w.str(encodeSchedule(sc))
 			w.item()
 		}
 	}
@@ -804,6 +820,9 @@ func (w *snapWriter) encode(s *snapshot) error {
 			if q.e.out.Period != nil {
 				more |= 1
 			}
+			if w.ver >= 17 && q.e.out.Schedule != nil {
+				more |= 2
+			}
 			w.buf = append(w.buf, more)
 		}
 		if q.e.err != nil {
@@ -850,6 +869,9 @@ func (w *snapWriter) encode(s *snapshot) error {
 		}
 		if p := q.e.out.Period; w.ver >= 16 && p != nil {
 			w.period(p)
+		}
+		if sc := q.e.out.Schedule; w.ver >= 17 && sc != nil {
+			w.str(encodeSchedule(sc))
 		}
 		w.item()
 		// A batch result can hold thousands of transfers, more than one
@@ -1376,6 +1398,20 @@ func (r *snapReader) dates() *Dates {
 	return d
 }
 
+// schedule reads a scheduled transfer written as JSON.
+func (r *snapReader) schedule() *ScheduledTransfer {
+	s := r.str()
+	if r.err != nil {
+		return nil
+	}
+	sc, err := decodeSchedule(s)
+	if err != nil {
+		r.fail("bad scheduled transfer: %v", err)
+		return nil
+	}
+	return sc
+}
+
 // period reads what snapWriter.period wrote.
 func (r *snapReader) period() Period {
 	p := Period{Through: r.str(), Reason: r.str(), ClosedAt: r.when(), Seq: r.u()}
@@ -1663,16 +1699,19 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 			}
 		}
 	}
-	var nPeriods uint64
+	var nPeriods, nScheds uint64
 	if r.ver >= 16 {
 		nPeriods = r.u()
+	}
+	if r.ver >= 17 {
+		nScheds = r.u()
 	}
 	if r.err == nil && nEntries != s.head {
 		r.fail("head %d but %d entries", s.head, nEntries)
 	}
 	// Every item takes several bytes, so the file's size bounds the counts
 	// and a damaged count cannot make the reader allocate without limit.
-	if fi, err := f.Stat(); err == nil && r.err == nil && max(nAccounts, nTransfers, nEntries, nIdem, nDefs, nAlerts, nPeriods) > uint64(fi.Size()) {
+	if fi, err := f.Stat(); err == nil && r.err == nil && max(nAccounts, nTransfers, nEntries, nIdem, nDefs, nAlerts, nPeriods, nScheds) > uint64(fi.Size()) {
 		r.fail("counts exceed the file size")
 	}
 	if r.err != nil {
@@ -1683,6 +1722,12 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 	for k := uint64(0); k < nPeriods && r.err == nil; k++ {
 		r.expect(snapItemPeriod)
 		st.periods = append(st.periods, r.period())
+	}
+	for k := uint64(0); k < nScheds && r.err == nil; k++ {
+		r.expect(snapItemSched)
+		if sc := r.schedule(); r.err == nil {
+			st.scheds = append(st.scheds, sc)
+		}
 	}
 	// The journal's slots are made now, so that reading the transfers can
 	// mark each entry with the transfer that lists it (its ID and the kind
@@ -1892,6 +1937,12 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 				r.fail("periods: %s", msg)
 			}
 		}
+		if r.err == nil {
+			st.loadSchedules()
+			if msg := scheduleProblem(st.scheds, st.schedOpen, st.head(), st.transfer); msg != "" {
+				r.fail("scheduled transfers: %s", msg)
+			}
+		}
 	}
 
 	s.idem = make([]snapIdem, 0, min(nIdem, 1<<20))
@@ -1924,7 +1975,11 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 		if r.ver >= 16 {
 			more = r.byte1()
 		}
-		if flags&^known != 0 || flags&16 != 0 && flags&1 == 0 || more&^1 != 0 {
+		knownMore := byte(1)
+		if r.ver >= 17 {
+			knownMore = 3
+		}
+		if flags&^known != 0 || flags&16 != 0 && flags&1 == 0 || more&^knownMore != 0 {
 			r.fail("bad idempotency flags")
 			break
 		}
@@ -1989,6 +2044,9 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 		if more&1 != 0 {
 			p := r.period()
 			q.e.out.Period = &p
+		}
+		if more&2 != 0 {
+			q.e.out.Schedule = r.schedule()
 		}
 		s.idem = append(s.idem, q)
 	}

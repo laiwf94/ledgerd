@@ -148,6 +148,16 @@ func scopeCases(ids map[string]string) []scopeCase {
 			{"/v1/transfers/batch", `{"transfers":[` + move("t1:a", "t1:b", "") + "," + move("t1:a", "float", "") + `]}`, 403},
 		}},
 		{"GET /v1/transfers", in("/v1/transfers?account=t1:b", "", 200), forbidden("/v1/transfers", "/v1/transfers?account=float")},
+		{"POST /v1/scheduled-transfers", in("/v1/scheduled-transfers", `{"execute_at":"2030-04-01T00:00:00Z","transfer":`+move("t1:a", "t1:b", "")+`}`, 201), []scopeCall{
+			{"/v1/scheduled-transfers", `{"execute_at":"2030-04-01T00:00:00Z","transfer":` + move("t1:a", "float", "") + `}`, 403},
+			{"/v1/scheduled-transfers", `{"execute_at":"2030-04-01T00:00:00Z","transfer":` + move("t1:a", "t1:b", `,"preconditions":[{"account":"t2:a","version":0}]`) + `}`, 403},
+		}},
+		{"GET /v1/scheduled-transfers", in("/v1/scheduled-transfers?account=t1:a", "", 200),
+			forbidden("/v1/scheduled-transfers", "/v1/scheduled-transfers?account=float", "/v1/scheduled-transfers?state=scheduled")},
+		{"GET /v1/scheduled-transfers/{id}", in("/v1/scheduled-transfers/"+ids["s1"], "", 200),
+			[]scopeCall{{"/v1/scheduled-transfers/" + ids["s2"], "", 404}, {"/v1/scheduled-transfers/" + ids["sm"], "", 404}}},
+		{"POST /v1/scheduled-transfers/{id}/cancel", in("/v1/scheduled-transfers/"+ids["s1"]+"/cancel", "", 200),
+			[]scopeCall{{"/v1/scheduled-transfers/" + ids["s2"] + "/cancel", "", 404}, {"/v1/scheduled-transfers/" + ids["sm"] + "/cancel", "", 404}}},
 		{"GET /v1/transfers/{id}", in("/v1/transfers/"+ids["x1"], "", 200), hiddenTransfers("", "", false)},
 		{"GET /v1/entries", in("/v1/entries?account=t1:a", "", 200),
 			forbidden("/v1/entries", "/v1/entries?account=t2:a", "/v1/entries?account=t1:a&alerts=include", "/v1/entries?account=t1:a&alerts=include&alert_account=float")},
@@ -217,6 +227,12 @@ func scopeFixture(t *testing.T) (*fixture, map[string]string) {
 		"x1": move("t1:a", "t1:b", false), "x2": move("t2:a", "float", false), "xm": move("t1:a", "float", false),
 		"p1": move("t1:a", "t1:b", true), "p2": move("t2:a", "float", true), "pm": move("t1:a", "float", true),
 	}
+	sched := func(from, to string) string {
+		return f.must(201, "POST", "/v1/scheduled-transfers", fmt.Sprintf(
+			`{"execute_at":"2030-04-01T00:00:00Z","transfer":{"currency":"USD","postings":[{"account":%q,"direction":"debit","amount":5},{"account":%q,"direction":"credit","amount":5}]}}`,
+			from, to))["id"].(string)
+	}
+	ids["s1"], ids["s2"], ids["sm"] = sched("t1:a", "t1:b"), sched("t2:a", "float"), sched("t1:a", "float")
 	cond := `"condition":{"field":"available","operator":"less_than","value":0}`
 	f.must(201, "POST", "/v1/balance-monitors", `{"id":"m1","account":"t1:a",`+cond+`}`)
 	f.must(201, "POST", "/v1/balance-monitors", `{"id":"m2","account":"float",`+cond+`}`)

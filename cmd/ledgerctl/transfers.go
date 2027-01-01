@@ -63,45 +63,76 @@ func decodeStrict(b []byte, v any) error {
 
 func cmdTransferCreate(e *env, args []string) int {
 	fs := e.flags("transfers create")
-	var req ledgerd.TransferRequest
-	md := kv{}
-	var postings list
-	file := fs.String("file", "", "the transfer as JSON (POST /v1/transfers body), - for standard input")
-	from := fs.String("from", "", "the account debited")
-	to := fs.String("to", "", "the account credited")
-	amount := fs.Int64("amount", 0, "the amount moved from -from to -to, in minor units")
-	fs.Var(&postings, "posting", "a posting account:debit|credit:amount[:currency] (repeatable)")
-	fs.StringVar(&req.Currency, "currency", "", "the transfer's currency")
-	fs.BoolVar(&req.Pending, "pending", false, "reserve the amounts (a hold) instead of posting them")
-	hold := fs.Duration("hold-timeout", 0, "how long a pending transfer is held before it expires (whole seconds)")
-	fs.StringVar(&req.Reference, "reference", "", "a reference, such as an invoice number")
-	fs.Var(md, "meta", "metadata key=value (repeatable)")
-	fs.BoolVar(&req.BalanceDebit, "balance-debit", false, "move at most what the debited account has available")
-	fs.BoolVar(&req.BalanceCredit, "balance-credit", false, "move at most what the credited account can take")
-	dating := addDatingFlags(fs, "the transfer")
+	tf := addTransferFlags(fs, "POST /v1/transfers body")
 	key := fs.String("key", "", "idempotency key")
 	if _, ok := e.parse(fs, args, 0, ""); !ok {
 		return e.code
 	}
-	simple := *from != "" || *to != "" || *amount != 0
+	req, code, ok := tf.request(e, "transfers create")
+	if !ok {
+		return code
+	}
+	t, err := e.client.CreateTransfer(e.ctx, req, keyOpt(*key)...)
+	if err != nil {
+		return e.fail(err)
+	}
+	return e.showTransfer(t)
+}
+
+// transferFlags are the flags that describe a new transfer, for transfers
+// create and schedules create.
+type transferFlags struct {
+	req      ledgerd.TransferRequest
+	md       kv
+	postings list
+	file     *string
+	from, to *string
+	amount   *int64
+	hold     *time.Duration
+	dating   *datingFlags
+}
+
+func addTransferFlags(fs *flag.FlagSet, fileWhat string) *transferFlags {
+	tf := &transferFlags{md: kv{}}
+	tf.file = fs.String("file", "", "the transfer as JSON ("+fileWhat+"), - for standard input")
+	tf.from = fs.String("from", "", "the account debited")
+	tf.to = fs.String("to", "", "the account credited")
+	tf.amount = fs.Int64("amount", 0, "the amount moved from -from to -to, in minor units")
+	fs.Var(&tf.postings, "posting", "a posting account:debit|credit:amount[:currency] (repeatable)")
+	fs.StringVar(&tf.req.Currency, "currency", "", "the transfer's currency")
+	fs.BoolVar(&tf.req.Pending, "pending", false, "reserve the amounts (a hold) instead of posting them")
+	tf.hold = fs.Duration("hold-timeout", 0, "how long a pending transfer is held before it expires (whole seconds)")
+	fs.StringVar(&tf.req.Reference, "reference", "", "a reference, such as an invoice number")
+	fs.Var(tf.md, "meta", "metadata key=value (repeatable)")
+	fs.BoolVar(&tf.req.BalanceDebit, "balance-debit", false, "move at most what the debited account has available")
+	fs.BoolVar(&tf.req.BalanceCredit, "balance-credit", false, "move at most what the credited account can take")
+	tf.dating = addDatingFlags(fs, "the transfer")
+	return tf
+}
+
+// request builds the transfer the flags describe, or reports a usage
+// error and returns its exit code and false. cmd names the command in the messages.
+func (tf *transferFlags) request(e *env, cmd string) (ledgerd.TransferRequest, int, bool) {
+	req := tf.req
+	simple := *tf.from != "" || *tf.to != "" || *tf.amount != 0
 	ways := 0
-	for _, b := range []bool{*file != "", simple, len(postings) > 0} {
+	for _, b := range []bool{*tf.file != "", simple, len(tf.postings) > 0} {
 		if b {
 			ways++
 		}
 	}
 	if ways != 1 {
-		return e.usageError("transfers create needs exactly one of -from/-to/-amount, -posting or -file")
+		return req, e.usageError("%s needs exactly one of -from/-to/-amount, -posting or -file", cmd), false
 	}
 	switch {
-	case *file != "":
-		b, err := e.readInput(*file)
+	case *tf.file != "":
+		b, err := e.readInput(*tf.file)
 		if err != nil {
-			return e.usageError("-file: %v", err)
+			return req, e.usageError("-file: %v", err), false
 		}
 		var fromFile ledgerd.TransferRequest
 		if err := decodeStrict(b, &fromFile); err != nil {
-			return e.usageError("-file %s: %v", *file, err)
+			return req, e.usageError("-file %s: %v", *tf.file, err), false
 		}
 		// Flags given with -file override the file's fields.
 		if req.Currency != "" {
@@ -115,43 +146,39 @@ func cmdTransferCreate(e *env, args []string) int {
 		}
 		req = fromFile
 	case simple:
-		if *from == "" || *to == "" || *amount <= 0 {
-			return e.usageError("transfers create needs -from, -to and a positive -amount together")
+		if *tf.from == "" || *tf.to == "" || *tf.amount <= 0 {
+			return req, e.usageError("%s needs -from, -to and a positive -amount together", cmd), false
 		}
-		req.Postings = []ledgerd.PostingRequest{{Account: *from, Direction: ledgerd.Debit, Amount: *amount},
-			{Account: *to, Direction: ledgerd.Credit, Amount: *amount}}
+		req.Postings = []ledgerd.PostingRequest{{Account: *tf.from, Direction: ledgerd.Debit, Amount: *tf.amount},
+			{Account: *tf.to, Direction: ledgerd.Credit, Amount: *tf.amount}}
 	default:
-		for _, s := range postings {
+		for _, s := range tf.postings {
 			p, err := parsePosting(s)
 			if err != nil {
-				return e.usageError("%v", err)
+				return req, e.usageError("%v", err), false
 			}
 			req.Postings = append(req.Postings, p)
 		}
 	}
-	if *hold != 0 {
-		if *hold < time.Second || *hold%time.Second != 0 {
-			return e.usageError("-hold-timeout %s: want whole seconds", *hold)
+	if *tf.hold != 0 {
+		if *tf.hold < time.Second || *tf.hold%time.Second != 0 {
+			return req, e.usageError("-hold-timeout %s: want whole seconds", *tf.hold), false
 		}
-		req.TimeoutSeconds = int64(*hold / time.Second)
+		req.TimeoutSeconds = int64(*tf.hold / time.Second)
 	}
-	if len(md) > 0 {
+	if len(tf.md) > 0 {
 		if req.Metadata == nil {
 			req.Metadata = map[string]string{}
 		}
-		for k, v := range md {
+		for k, v := range tf.md {
 			req.Metadata[k] = v
 		}
 	}
-	dating.apply(&req.Dating)
+	tf.dating.apply(&req.Dating)
 	if req.Currency == "" {
-		return e.usageError("transfers create needs -currency (or currency in -file)")
+		return req, e.usageError("%s needs -currency (or currency in -file)", cmd), false
 	}
-	t, err := e.client.CreateTransfer(e.ctx, req, keyOpt(*key)...)
-	if err != nil {
-		return e.fail(err)
-	}
-	return e.showTransfer(t)
+	return req, exitOK, true
 }
 
 func cmdTransferBatch(e *env, args []string) int {

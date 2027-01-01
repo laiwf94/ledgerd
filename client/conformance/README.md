@@ -28,6 +28,7 @@ check both sides:
 | `holds.json` | A hold that is increased, extended and captured in part, a hold voided, and a second post or void refused |
 | `batch.json` | An atomic payout batch, and a batch refused whole with each item's result |
 | `monitors.json` | A balance monitor that clears and triggers, its alerts, and deleting it |
+| `scheduled.json` | A transfer scheduled with a key and replayed, a past time and a missing account refused, reading, listing by state, account and page, and a cancel that is refused the second time |
 
 The suite's tests check every step against [api/openapi.yaml](../../api/openapi.yaml).
 Each operation must exist, with the step's method and path, and every

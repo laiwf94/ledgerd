@@ -1,0 +1,722 @@
+{
+  "name": "scheduled",
+  "description": "Scheduled transfers: scheduling one with a key and again, refusals for a past time and a missing account, reading, listing, and cancelling one.",
+  "steps": [
+    {
+      "name": "open cash",
+      "operation": "createAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts",
+        "headers": {
+          "Idempotency-Key": "open-cash"
+        },
+        "body": {
+          "currency": "USD",
+          "id": "cash",
+          "normal_balance": "debit"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "2"
+        },
+        "body": {
+          "as_of_seq": 0,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "cash",
+          "limits": {
+            "credit": null,
+            "overdraft": null
+          },
+          "non_negative": false,
+          "non_positive": false,
+          "normal_balance": "debit",
+          "status": "open",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "open landlord",
+      "operation": "createAccount",
+      "request": {
+        "method": "POST",
+        "path": "/v1/accounts",
+        "headers": {
+          "Idempotency-Key": "open-landlord"
+        },
+        "body": {
+          "currency": "USD",
+          "id": "landlord",
+          "normal_balance": "credit"
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "3"
+        },
+        "body": {
+          "as_of_seq": 0,
+          "balance": {
+            "available": 0,
+            "credits_pending": 0,
+            "credits_posted": 0,
+            "debits_pending": 0,
+            "debits_posted": 0,
+            "pending": 0,
+            "posted": 0
+          },
+          "created_at": "2030-03-01T09:00:00Z",
+          "currency": "USD",
+          "exponent": 2,
+          "id": "landlord",
+          "limits": {
+            "credit": null,
+            "overdraft": null
+          },
+          "non_negative": false,
+          "non_positive": false,
+          "normal_balance": "credit",
+          "status": "open",
+          "version": 0
+        }
+      },
+      "vary": [
+        "/created_at"
+      ]
+    },
+    {
+      "name": "schedule the rent",
+      "operation": "scheduleTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scheduled-transfers",
+        "headers": {
+          "Idempotency-Key": "rent-april"
+        },
+        "body": {
+          "execute_at": "2030-04-01T00:00:00Z",
+          "transfer": {
+            "currency": "USD",
+            "metadata": {
+              "unit": "4b"
+            },
+            "postings": [
+              {
+                "account": "cash",
+                "amount": 90000,
+                "direction": "debit"
+              },
+              {
+                "account": "landlord",
+                "amount": 90000,
+                "direction": "credit"
+              }
+            ],
+            "reference": "rent-april"
+          }
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "4"
+        },
+        "body": {
+          "created_at": "2030-03-01T09:00:00Z",
+          "execute_at": "2030-04-01T00:00:00Z",
+          "id": "tr_b0f6e5dcf76a45b07981b17c",
+          "number": 1,
+          "state": "scheduled",
+          "transfer": {
+            "currency": "USD",
+            "metadata": {
+              "unit": "4b"
+            },
+            "postings": [
+              {
+                "account": "cash",
+                "amount": 90000,
+                "direction": "debit"
+              },
+              {
+                "account": "landlord",
+                "amount": 90000,
+                "direction": "credit"
+              }
+            ],
+            "reference": "rent-april"
+          }
+        }
+      },
+      "capture": {
+        "rent": "/id"
+      },
+      "vary": [
+        "/created_at",
+        "/execute_at",
+        "/id"
+      ]
+    },
+    {
+      "name": "schedule it again with the same key",
+      "operation": "scheduleTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scheduled-transfers",
+        "headers": {
+          "Idempotency-Key": "rent-april"
+        },
+        "body": {
+          "execute_at": "2030-04-01T00:00:00Z",
+          "transfer": {
+            "currency": "USD",
+            "metadata": {
+              "unit": "4b"
+            },
+            "postings": [
+              {
+                "account": "cash",
+                "amount": 90000,
+                "direction": "debit"
+              },
+              {
+                "account": "landlord",
+                "amount": 90000,
+                "direction": "credit"
+              }
+            ],
+            "reference": "rent-april"
+          }
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Idempotent-Replayed": "true",
+          "Ledger-Seq": "4"
+        },
+        "body": {
+          "created_at": "2030-03-01T09:00:00Z",
+          "execute_at": "2030-04-01T00:00:00Z",
+          "id": "{{rent}}",
+          "number": 1,
+          "state": "scheduled",
+          "transfer": {
+            "currency": "USD",
+            "metadata": {
+              "unit": "4b"
+            },
+            "postings": [
+              {
+                "account": "cash",
+                "amount": 90000,
+                "direction": "debit"
+              },
+              {
+                "account": "landlord",
+                "amount": 90000,
+                "direction": "credit"
+              }
+            ],
+            "reference": "rent-april"
+          }
+        }
+      },
+      "vary": [
+        "/created_at",
+        "/execute_at"
+      ]
+    },
+    {
+      "name": "a time that has passed",
+      "operation": "scheduleTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scheduled-transfers",
+        "body": {
+          "execute_at": "2030-02-01T00:00:00Z",
+          "transfer": {
+            "currency": "USD",
+            "postings": [
+              {
+                "account": "cash",
+                "amount": 1,
+                "direction": "debit"
+              },
+              {
+                "account": "landlord",
+                "amount": 1,
+                "direction": "credit"
+              }
+            ]
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "4"
+        },
+        "body": {
+          "error": {
+            "code": "invalid_argument",
+            "message": "execute_at 2030-02-01T00:00:00Z is not in the future; create the transfer now instead",
+            "request_id": "01a66461773333c2580d7339"
+          }
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    },
+    {
+      "name": "an account that does not exist",
+      "operation": "scheduleTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scheduled-transfers",
+        "body": {
+          "execute_at": "2030-04-01T00:00:00Z",
+          "transfer": {
+            "currency": "USD",
+            "postings": [
+              {
+                "account": "cash",
+                "amount": 1,
+                "direction": "debit"
+              },
+              {
+                "account": "nobody",
+                "amount": 1,
+                "direction": "credit"
+              }
+            ]
+          }
+        }
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "4"
+        },
+        "body": {
+          "error": {
+            "code": "not_found",
+            "message": "account nobody does not exist",
+            "request_id": "1ea6e8c8c14414d30b97f626"
+          }
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    },
+    {
+      "name": "schedule a deposit",
+      "operation": "scheduleTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scheduled-transfers",
+        "headers": {
+          "Idempotency-Key": "deposit"
+        },
+        "body": {
+          "execute_at": "2030-05-01T00:00:00Z",
+          "transfer": {
+            "currency": "USD",
+            "postings": [
+              {
+                "account": "cash",
+                "amount": 5000,
+                "direction": "debit"
+              },
+              {
+                "account": "landlord",
+                "amount": 5000,
+                "direction": "credit"
+              }
+            ],
+            "reference": "deposit"
+          }
+        }
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "5"
+        },
+        "body": {
+          "created_at": "2030-03-01T09:00:00Z",
+          "execute_at": "2030-05-01T00:00:00Z",
+          "id": "tr_ca9f8a9fd422ccdc1559195c",
+          "number": 2,
+          "state": "scheduled",
+          "transfer": {
+            "currency": "USD",
+            "postings": [
+              {
+                "account": "cash",
+                "amount": 5000,
+                "direction": "debit"
+              },
+              {
+                "account": "landlord",
+                "amount": 5000,
+                "direction": "credit"
+              }
+            ],
+            "reference": "deposit"
+          }
+        }
+      },
+      "capture": {
+        "deposit": "/id"
+      },
+      "vary": [
+        "/created_at",
+        "/execute_at",
+        "/id"
+      ]
+    },
+    {
+      "name": "read the rent",
+      "operation": "getScheduledTransfer",
+      "request": {
+        "method": "GET",
+        "path": "/v1/scheduled-transfers/{{rent}}"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "5"
+        },
+        "body": {
+          "created_at": "2030-03-01T09:00:00Z",
+          "execute_at": "2030-04-01T00:00:00Z",
+          "id": "{{rent}}",
+          "number": 1,
+          "state": "scheduled",
+          "transfer": {
+            "currency": "USD",
+            "metadata": {
+              "unit": "4b"
+            },
+            "postings": [
+              {
+                "account": "cash",
+                "amount": 90000,
+                "direction": "debit"
+              },
+              {
+                "account": "landlord",
+                "amount": 90000,
+                "direction": "credit"
+              }
+            ],
+            "reference": "rent-april"
+          }
+        }
+      },
+      "vary": [
+        "/created_at",
+        "/execute_at"
+      ]
+    },
+    {
+      "name": "cancel the deposit",
+      "operation": "cancelScheduledTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scheduled-transfers/{{deposit}}/cancel",
+        "headers": {
+          "Idempotency-Key": "cancel-deposit"
+        },
+        "body": {
+          "reason": "paid by card"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "6"
+        },
+        "body": {
+          "cancel_reason": "paid by card",
+          "cancelled_at": "2030-03-01T09:00:00Z",
+          "created_at": "2030-03-01T09:00:00Z",
+          "execute_at": "2030-05-01T00:00:00Z",
+          "id": "{{deposit}}",
+          "number": 2,
+          "state": "cancelled",
+          "transfer": {
+            "currency": "USD",
+            "postings": [
+              {
+                "account": "cash",
+                "amount": 5000,
+                "direction": "debit"
+              },
+              {
+                "account": "landlord",
+                "amount": 5000,
+                "direction": "credit"
+              }
+            ],
+            "reference": "deposit"
+          }
+        }
+      },
+      "vary": [
+        "/cancelled_at",
+        "/created_at",
+        "/execute_at"
+      ]
+    },
+    {
+      "name": "cancel it again",
+      "operation": "cancelScheduledTransfer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scheduled-transfers/{{deposit}}/cancel",
+        "headers": {
+          "Idempotency-Key": "cancel-deposit-2"
+        }
+      },
+      "response": {
+        "status": 409,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "7"
+        },
+        "body": {
+          "error": {
+            "code": "invalid_state",
+            "message": "scheduled transfer {{deposit}} is cancelled; only a scheduled one can be cancelled",
+            "request_id": "dbff13f786e374f765fe3593"
+          }
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    },
+    {
+      "name": "list the waiting ones",
+      "operation": "listScheduledTransfers",
+      "request": {
+        "method": "GET",
+        "path": "/v1/scheduled-transfers",
+        "query": {
+          "account": "landlord",
+          "state": "scheduled"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "7"
+        },
+        "body": {
+          "has_more": false,
+          "next_after": 2,
+          "outstanding": 1,
+          "scheduled_transfers": [
+            {
+              "created_at": "2030-03-01T09:00:00Z",
+              "execute_at": "2030-04-01T00:00:00Z",
+              "id": "{{rent}}",
+              "number": 1,
+              "state": "scheduled",
+              "transfer": {
+                "currency": "USD",
+                "metadata": {
+                  "unit": "4b"
+                },
+                "postings": [
+                  {
+                    "account": "cash",
+                    "amount": 90000,
+                    "direction": "debit"
+                  },
+                  {
+                    "account": "landlord",
+                    "amount": 90000,
+                    "direction": "credit"
+                  }
+                ],
+                "reference": "rent-april"
+              }
+            }
+          ]
+        }
+      },
+      "vary": [
+        "/scheduled_transfers/0/created_at",
+        "/scheduled_transfers/0/execute_at"
+      ]
+    },
+    {
+      "name": "list a page of one",
+      "operation": "listScheduledTransfers",
+      "request": {
+        "method": "GET",
+        "path": "/v1/scheduled-transfers",
+        "query": {
+          "limit": "1"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "7"
+        },
+        "body": {
+          "has_more": true,
+          "next_after": 1,
+          "outstanding": 1,
+          "scheduled_transfers": [
+            {
+              "created_at": "2030-03-01T09:00:00Z",
+              "execute_at": "2030-04-01T00:00:00Z",
+              "id": "{{rent}}",
+              "number": 1,
+              "state": "scheduled",
+              "transfer": {
+                "currency": "USD",
+                "metadata": {
+                  "unit": "4b"
+                },
+                "postings": [
+                  {
+                    "account": "cash",
+                    "amount": 90000,
+                    "direction": "debit"
+                  },
+                  {
+                    "account": "landlord",
+                    "amount": 90000,
+                    "direction": "credit"
+                  }
+                ],
+                "reference": "rent-april"
+              }
+            }
+          ]
+        }
+      },
+      "vary": [
+        "/scheduled_transfers/0/created_at",
+        "/scheduled_transfers/0/execute_at"
+      ]
+    },
+    {
+      "name": "list the next page",
+      "operation": "listScheduledTransfers",
+      "request": {
+        "method": "GET",
+        "path": "/v1/scheduled-transfers",
+        "query": {
+          "after": "1"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "7"
+        },
+        "body": {
+          "has_more": false,
+          "next_after": 2,
+          "outstanding": 1,
+          "scheduled_transfers": [
+            {
+              "cancel_reason": "paid by card",
+              "cancelled_at": "2030-03-01T09:00:00Z",
+              "created_at": "2030-03-01T09:00:00Z",
+              "execute_at": "2030-05-01T00:00:00Z",
+              "id": "{{deposit}}",
+              "number": 2,
+              "state": "cancelled",
+              "transfer": {
+                "currency": "USD",
+                "postings": [
+                  {
+                    "account": "cash",
+                    "amount": 5000,
+                    "direction": "debit"
+                  },
+                  {
+                    "account": "landlord",
+                    "amount": 5000,
+                    "direction": "credit"
+                  }
+                ],
+                "reference": "deposit"
+              }
+            }
+          ]
+        }
+      },
+      "vary": [
+        "/scheduled_transfers/0/cancelled_at",
+        "/scheduled_transfers/0/created_at",
+        "/scheduled_transfers/0/execute_at"
+      ]
+    },
+    {
+      "name": "read one that does not exist",
+      "operation": "getScheduledTransfer",
+      "request": {
+        "method": "GET",
+        "path": "/v1/scheduled-transfers/tr_none"
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "Content-Type": "application/json",
+          "Ledger-Seq": "7"
+        },
+        "body": {
+          "error": {
+            "code": "not_found",
+            "message": "scheduled transfer tr_none does not exist",
+            "request_id": "edfa60c7a79cdd3e2d430aee"
+          }
+        }
+      },
+      "vary": [
+        "/error/request_id"
+      ]
+    }
+  ]
+}

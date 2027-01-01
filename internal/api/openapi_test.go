@@ -1015,11 +1015,12 @@ var probeValues = []string{"~!", "1"}
 // rather than a cursor, the stream has no pages, and the monitor listing
 // is not paged. The probe checks that both probe values are refused.
 var refusedParams = map[string][]string{
-	"GET /v1/balance-monitors": {"limit", "cursor"},
-	"GET /v1/balance-alerts":   {"cursor"},
-	"GET /v1/entries":          {"cursor"},
-	"GET /v1/entries/stream":   {"cursor", "limit"},
-	"GET /v1/reconciliations":  {"cursor"},
+	"GET /v1/balance-monitors":    {"limit", "cursor"},
+	"GET /v1/balance-alerts":      {"cursor"},
+	"GET /v1/entries":             {"cursor"},
+	"GET /v1/entries/stream":      {"cursor", "limit"},
+	"GET /v1/reconciliations":     {"cursor"},
+	"GET /v1/scheduled-transfers": {"cursor"},
 }
 
 // TestOpenAPIQueryParameters finds the query parameters each route reads
