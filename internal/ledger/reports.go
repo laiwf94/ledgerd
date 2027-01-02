@@ -25,6 +25,7 @@ package ledger
 import (
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/laiwf94/ledgerd/internal/money"
 )
@@ -211,50 +212,84 @@ func floorDiv(a, b int64) int64 {
 // into their totals. A balance sheet (sheet) counts everything from the
 // beginning, so its From is dropped.
 func (l *Ledger) fold(q ReportQuery, sheet bool) (*repFold, error) {
+	if err := checkReportDays(&q, sheet, l.now()); err != nil {
+		return nil, err
+	}
+	f, index, j, closed, err := l.reportScope(&q, []string{q.To})
+	if err != nil {
+		return nil, err
+	}
+	f.From, f.Closed = q.From, closed[0]
+	from := int64(minDay)
+	if q.From != "" {
+		from = dayNumber(q.From)
+	}
+	// Two slots per account: before From (open) and in the period (per).
+	n := len(f.accts)
+	bal := foldJournal(&j, q.AsOfSeq, index, n, []int64{from}, dayNumber(q.To))
+	for k := range f.accts {
+		f.accts[k].open, f.accts[k].per = bal[k], bal[n+k]
+	}
+	return f, f.finish(q.IncludeZero)
+}
+
+// checkReportDays validates q's days and currency, filling in To and, for
+// a balance sheet, dropping From.
+func checkReportDays(q *ReportQuery, sheet bool, now time.Time) error {
 	if q.From != "" && !validDay(q.From) {
-		return nil, errf(CodeInvalid, "from must be a date YYYY-MM-DD from 1970-01-01 to 9999-12-30")
+		return errf(CodeInvalid, "from must be a date YYYY-MM-DD from 1970-01-01 to 9999-12-30")
 	}
 	if q.To != "" && !validDay(q.To) {
-		return nil, errf(CodeInvalid, "to must be a date YYYY-MM-DD from 1970-01-01 to 9999-12-30")
+		return errf(CodeInvalid, "to must be a date YYYY-MM-DD from 1970-01-01 to 9999-12-30")
 	}
 	if q.To == "" {
-		q.To = dayOf(l.now())
+		q.To = dayOf(now)
 	}
 	if sheet {
 		q.From = ""
 	}
 	if q.From != "" && q.From > q.To {
-		return nil, errf(CodeInvalid, "from %s is after to %s", q.From, q.To)
+		return errf(CodeInvalid, "from %s is after to %s", q.From, q.To)
 	}
 	if q.Currency != "" {
 		if _, ok := money.Lookup(q.Currency); !ok {
-			return nil, errf(CodeInvalid, "currency %q is not an ISO 4217 code ledgerd knows", q.Currency)
+			return errf(CodeInvalid, "currency %q is not an ISO 4217 code ledgerd knows", q.Currency)
 		}
 	}
-	f := &repFold{From: q.From, ReportHeader: ReportHeader{To: q.To, Branch: q.Branch, Currency: q.Currency}}
+	return nil
+}
 
-	// Under the lock: the journal, and the accounts.
+// reportScope takes, under the read lock, the journal at q.AsOfSeq (which
+// it fills in when 0) and a copy of the accounts q covers, in no
+// particular order, with parents as indexes into the copy. index maps an
+// account's journal number to its place in the copy, or -1. closed reports,
+// for each day in ends, whether a period closed at or before q.AsOfSeq
+// covers it.
+func (l *Ledger) reportScope(q *ReportQuery, ends []string) (f *repFold, index []int32, j journal, closed []bool, err error) {
+	f = &repFold{ReportHeader: ReportHeader{To: q.To, Branch: q.Branch, Currency: q.Currency}}
 	l.mu.RLock()
-	j := l.st.journal()
+	defer l.mu.RUnlock()
+	j = l.st.journal()
 	head := j.head()
 	switch {
 	case q.AsOfSeq > head:
-		l.mu.RUnlock()
-		return nil, errf(CodeInvalid, "as_of_seq %d is after the newest entry %d", q.AsOfSeq, head)
+		return nil, nil, journal{}, nil, errf(CodeInvalid, "as_of_seq %d is after the newest entry %d", q.AsOfSeq, head)
 	case q.AsOfSeq == 0:
 		q.AsOfSeq = head
 	}
 	f.AsOfSeq = q.AsOfSeq
-	for _, p := range l.st.periods {
-		if p.Seq <= q.AsOfSeq && q.To <= p.Through {
-			f.Closed = true
-			break
+	closed = make([]bool, len(ends))
+	for i, end := range ends {
+		for _, p := range l.st.periods {
+			if p.Seq <= q.AsOfSeq && end <= p.Through {
+				closed[i] = true
+				break
+			}
 		}
 	}
-	// index maps an account's journal number to its place in the report.
 	// The accounts are copied in any order here and put in chart order
 	// once the lock is released.
-	index := make([]int32, len(j.accts))
+	index = make([]int32, len(j.accts))
 	for i := range index {
 		index[i] = -1
 	}
@@ -272,8 +307,7 @@ func (l *Ledger) fold(q ReportQuery, sheet bool) (*repFold, error) {
 	if q.Branch != "" {
 		b, ok := l.st.accounts[q.Branch]
 		if !ok {
-			l.mu.RUnlock()
-			return nil, errf(CodeNotFound, "account %s does not exist", q.Branch)
+			return nil, nil, journal{}, nil, errf(CodeNotFound, "account %s does not exist", q.Branch)
 		}
 		if take(b, -1) {
 			for k := 0; k < len(f.accts); k++ {
@@ -292,15 +326,21 @@ func (l *Ledger) fold(q ReportQuery, sheet bool) (*repFold, error) {
 			}
 		}
 	}
-	l.mu.RUnlock()
+	return f, index, j, closed, nil
+}
 
-	// The fold, without the lock.
-	from, to := int64(minDay), dayNumber(q.To)
-	if q.From != "" {
-		from = dayNumber(q.From)
-	}
+// foldJournal reads the journal through entry asOf, without the lock, and
+// adds the posted amount of every line whose account is in the report
+// (index) into that account's slot for the entry's value date. cuts are
+// the first days of consecutive periods, as day numbers, ascending: slot 0
+// is before cuts[0] and slot s from cuts[s-1] up to cuts[s]. Entries dated
+// after day to are left out. The result is len(cuts)+1 slots of n
+// accounts, slot by slot: account k's total in slot s is at s*n+k.
+func foldJournal(j *journal, asOf uint64, index []int32, n int, cuts []int64, to int64) []Balance {
+	bal := make([]Balance, n*(len(cuts)+1))
 	lastVD, lastDay := "", int64(0)
-	for seq := uint64(1); seq <= q.AsOfSeq; seq++ {
+	slotDay, row := int64(minDay-1), bal[:n]
+	for seq := uint64(1); seq <= asOf; seq++ {
 		e := j.at(seq)
 		if len(e.lines) == 0 {
 			continue
@@ -320,6 +360,12 @@ func (l *Ledger) fold(q ReportQuery, sheet bool) (*repFold, error) {
 		if day > to {
 			continue
 		}
+		if day != slotDay {
+			// Days mostly repeat from one entry to the next.
+			slotDay = day
+			s, _ := slices.BinarySearch(cuts, day+1)
+			row = bal[s*n : (s+1)*n]
+		}
 		for i := range e.lines {
 			ln := &e.lines[i]
 			if ln.posted == 0 {
@@ -329,10 +375,7 @@ func (l *Ledger) fold(q ReportQuery, sheet bool) (*repFold, error) {
 			if k < 0 {
 				continue
 			}
-			b := &f.accts[k].per
-			if day < from {
-				b = &f.accts[k].open
-			}
+			b := &row[k]
 			// A subset of an account's posted entries adds up to at most
 			// its posted total, which fits.
 			if ln.credit {
@@ -342,6 +385,12 @@ func (l *Ledger) fold(q ReportQuery, sheet bool) (*repFold, error) {
 			}
 		}
 	}
+	return bal
+}
+
+// finish puts the accounts in chart order, rolls their totals up and,
+// unless includeZero, leaves out those with nothing in the report.
+func (f *repFold) finish(includeZero bool) error {
 	f.accts = chartOrder(f.accts)
 	// Roll-ups, children before parents: chart order puts every child
 	// after its parent.
@@ -355,7 +404,7 @@ func (l *Ledger) fold(q ReportQuery, sheet bool) (*repFold, error) {
 			p.roll.CreditsPosted += a.roll.CreditsPosted
 		}
 	}
-	if !q.IncludeZero {
+	if !includeZero {
 		keep := f.accts[:0]
 		moved := make([]int32, len(f.accts))
 		for i := range f.accts {
@@ -382,9 +431,9 @@ func (l *Ledger) fold(q ReportQuery, sheet bool) (*repFold, error) {
 		f.accts = keep
 	}
 	if len(f.accts) > MaxReportAccounts {
-		return nil, errf(CodeInvalid, "the report has %d accounts, more than %d; report on a branch or a currency at a time", len(f.accts), MaxReportAccounts)
+		return errf(CodeInvalid, "the report has %d accounts, more than %d; report on a branch or a currency at a time", len(f.accts), MaxReportAccounts)
 	}
-	return f, nil
+	return nil
 }
 
 // chartOrder returns accts, whose parent fields index accts, in chart
@@ -488,6 +537,10 @@ func (l *Ledger) TrialBalance(q ReportQuery) (*TrialBalance, error) {
 	if err != nil {
 		return nil, err
 	}
+	return f.trialBalance()
+}
+
+func (f *repFold) trialBalance() (*TrialBalance, error) {
 	tb := &TrialBalance{From: f.From, ReportHeader: f.ReportHeader, Accounts: make([]TrialBalanceLine, len(f.accts)), Totals: []TrialBalanceTotals{}}
 	totals := map[string]*TrialBalanceTotals{}
 	ok := true
@@ -552,6 +605,10 @@ func (l *Ledger) BalanceSheet(q ReportQuery) (*BalanceSheet, error) {
 	if err != nil {
 		return nil, err
 	}
+	return f.balanceSheet()
+}
+
+func (f *repFold) balanceSheet() (*BalanceSheet, error) {
 	bs := &BalanceSheet{ReportHeader: f.ReportHeader, Currencies: []BalanceSheetCurrency{}}
 	ok := true
 	for _, cur := range f.currencies() {
@@ -602,6 +659,10 @@ func (l *Ledger) IncomeStatement(q ReportQuery) (*IncomeStatement, error) {
 	if err != nil {
 		return nil, err
 	}
+	return f.incomeStatement()
+}
+
+func (f *repFold) incomeStatement() (*IncomeStatement, error) {
 	is := &IncomeStatement{From: f.From, ReportHeader: f.ReportHeader, Currencies: []IncomeStatementCurrency{}}
 	ok := true
 	// Roll-ups over the period alone: roll counts opening amounts too.
@@ -646,4 +707,127 @@ func (l *Ledger) IncomeStatement(q ReportQuery) (*IncomeStatement, error) {
 		return nil, overflowed("income statement")
 	}
 	return is, nil
+}
+
+// MaxReportPeriods is the most periods a multi-period report splits its
+// days into: ten years by month.
+const MaxReportPeriods = 120
+
+// maxReportCells bounds the totals a multi-period fold holds at once: one
+// for each account in the report's scope and each period, plus one for
+// the days before the first (16 bytes each, so 256 MiB at most).
+const maxReportCells = 1 << 24
+
+// foldPeriods folds the journal once into consecutive periods and calls
+// fn with each period's fold, in order, so a caller can write a period
+// out before the next one is built. Period p runs from starts[p] to the
+// day before starts[p+1], and the last to q.To. q.From is starts[0] if
+// given. For a balance sheet (sheet) each period's fold counts everything
+// dated through its end.
+func (l *Ledger) foldPeriods(q ReportQuery, starts []string, sheet bool, fn func(*repFold) error) error {
+	n := len(starts)
+	if n == 0 || n > MaxReportPeriods {
+		return errf(CodeInvalid, "a multi-period report has 1 to %d periods, not %d", MaxReportPeriods, n)
+	}
+	for i, d := range starts {
+		if !validDay(d) {
+			return errf(CodeInvalid, "period start %q is not a date YYYY-MM-DD from 1970-01-01 to 9999-12-30", d)
+		}
+		if i > 0 && d <= starts[i-1] {
+			return errf(CodeInvalid, "period starts must ascend: %s follows %s", d, starts[i-1])
+		}
+	}
+	if q.From != "" && q.From != starts[0] {
+		return errf(CodeInvalid, "from %s is not the first period's start %s", q.From, starts[0])
+	}
+	q.From = starts[0]
+	if err := checkReportDays(&q, false, l.now()); err != nil {
+		return err
+	}
+	if starts[n-1] > q.To {
+		return errf(CodeInvalid, "the last period starts on %s, after to %s", starts[n-1], q.To)
+	}
+	ends := make([]string, n)
+	cuts := make([]int64, n)
+	for i := range starts {
+		cuts[i] = dayNumber(starts[i])
+		if i+1 < n {
+			ends[i] = dayStart(starts[i+1]).AddDate(0, 0, -1).Format(DateLayout)
+		}
+	}
+	ends[n-1] = q.To
+	f, index, j, closed, err := l.reportScope(&q, ends)
+	if err != nil {
+		return err
+	}
+	if len(f.accts)*(n+1) > maxReportCells {
+		return errf(CodeInvalid, "%d accounts over %d periods is more than %d totals; report on a branch, a currency or fewer periods at a time",
+			len(f.accts), n, maxReportCells)
+	}
+	na := len(f.accts)
+	bal := foldJournal(&j, q.AsOfSeq, index, na, cuts, dayNumber(q.To))
+	before := slices.Clone(bal[:na]) // everything dated before the period
+	for p := range n {
+		pf := &repFold{From: starts[p], ReportHeader: f.ReportHeader, accts: slices.Clone(f.accts)}
+		pf.To, pf.Closed = ends[p], closed[p]
+		for k := range pf.accts {
+			a, per := &pf.accts[k], bal[(p+1)*na+k]
+			through := Balance{DebitsPosted: before[k].DebitsPosted + per.DebitsPosted, CreditsPosted: before[k].CreditsPosted + per.CreditsPosted}
+			if sheet {
+				a.per = through
+			} else {
+				a.open, a.per = before[k], per
+			}
+			before[k] = through
+		}
+		if sheet {
+			pf.From = ""
+		}
+		if err := pf.finish(q.IncludeZero); err != nil {
+			return err
+		}
+		if err := fn(pf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// TrialBalances folds the journal once and calls fn with the trial balance
+// of each consecutive period, in order: period p runs from starts[p] to the
+// day before starts[p+1], and the last to q.To; q.From, if given, must be
+// starts[0]. Each trial balance is what TrialBalance gives for the period,
+// all read at the same journal entry. An error from fn stops the reports
+// and is returned.
+func (l *Ledger) TrialBalances(q ReportQuery, starts []string, fn func(*TrialBalance) error) error {
+	return l.foldPeriods(q, starts, false, func(f *repFold) error {
+		tb, err := f.trialBalance()
+		if err != nil {
+			return err
+		}
+		return fn(tb)
+	})
+}
+
+// BalanceSheets is TrialBalances for balance sheets: fn gets the balance
+// sheet at the end of each period.
+func (l *Ledger) BalanceSheets(q ReportQuery, starts []string, fn func(*BalanceSheet) error) error {
+	return l.foldPeriods(q, starts, true, func(f *repFold) error {
+		bs, err := f.balanceSheet()
+		if err != nil {
+			return err
+		}
+		return fn(bs)
+	})
+}
+
+// IncomeStatements is TrialBalances for income statements.
+func (l *Ledger) IncomeStatements(q ReportQuery, starts []string, fn func(*IncomeStatement) error) error {
+	return l.foldPeriods(q, starts, false, func(f *repFold) error {
+		is, err := f.incomeStatement()
+		if err != nil {
+			return err
+		}
+		return fn(is)
+	})
 }

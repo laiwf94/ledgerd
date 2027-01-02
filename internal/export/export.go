@@ -158,6 +158,14 @@ func (s *Signer) PublicKey() ed25519.PublicKey { return s.priv.Public().(ed25519
 // KeyID names the signer's key.
 func (s *Signer) KeyID() string { return s.keyID }
 
+// Sign signs context followed by msg. Each kind of signed document has its
+// own context, ending in a NUL, so a signature on one kind can't pass for
+// another: a journal export's manifest signs with "ledgerd export manifest
+// v1\x00".
+func (s *Signer) Sign(context string, msg []byte) []byte {
+	return ed25519.Sign(s.priv, append([]byte(context), msg...))
+}
+
 // KeyID names a public key: the first 8 bytes of its SHA-256, in hex.
 func KeyID(pub ed25519.PublicKey) string {
 	sum := sha256.Sum256(pub)

@@ -385,7 +385,8 @@ than the copy. The fold reads each entry once: its value date as a day
 number (the entry's time divided by a day, or the parsed `value_date` of
 a dated entry), then the posted amount of each line whose account is in
 the report into that account's opening or period totals. It allocates
-per account, not per entry.
+per account, not per entry. [Report exports](#report-exports) split
+the same fold into many periods in one pass.
 
 | Report over a year of 1,000,000 two-line entries, 205 accounts | ms | ns per entry | allocations |
 |---|---|---|---|
@@ -398,6 +399,112 @@ entries take about a sixth of a second. A test folds random histories,
 with dated entries, holds and posts, entry by entry through the journal's
 own value dates and compares every account's figures for random periods,
 branches and journal positions.
+
+### Report exports
+
+`internal/ledger/reports` writes a report for a run of periods as one file
+an accountant can load and an auditor can check: a trial balance for each
+month of a year, say, or the balance sheet at the end of each quarter.
+`reports.Export` takes the report, the format (CSV or JSON), the days
+`from` to `to` and the period length (`month`, `quarter` or `year`), and
+the query's `branch`, `currency`, `as_of_seq` and `include_zero`. Periods
+follow the calendar: a quarter starts in January, April, July or October,
+so only the first and the last period may be partial. At most 120 periods
+(`ledger.MaxReportPeriods`, ten years by month).
+
+**One fold for every period.** `ledger.TrialBalances`,
+`BalanceSheets` and `IncomeStatements` take the periods' first days and
+read the journal once. The fold keeps one row of totals per slot, account
+by account: slot 0 is everything dated before the first period, slot *p*
+period *p*. Each entry's value date picks its slot with a binary search
+over the period starts, repeated only when the day changes, which it
+mostly does not from one entry to the next. The single-period reports are
+the same fold with two slots. Each period's report is then built from the
+slots, opening totals as the running sum of the slots before it (a balance
+sheet counts everything through its end), and handed to a callback; the
+export writes it out before the next is built. So an export holds the
+fold's totals (at most 2^24, 256 MiB, refused beyond that with a hint to
+narrow the report) and one period's report, not the year. `as_of_seq` is
+pinned to the head when not given, so every period is read at the same
+entry and the header can say which. A test checks, for random histories,
+queries and splits, that each period's report from the one-pass fold is
+the reference model's report of that period alone.
+
+**Layout.** Both formats open with a header saying what the file covers and
+listing its periods, give each period a header with its number, days and
+whether it is closed, and end in a signed manifest:
+
+```text
+{"report":{"kind":"trial-balance","from":"2026-01-01","to":"2026-12-31","every":"month",
+  "as_of_seq":10000201,"include_zero":false,"periods":[{"number":1,"from":"2026-01-01","to":"2026-01-31"},...]},
+"periods":[
+{"period":{"number":1,"from":"2026-01-01","to":"2026-01-31","closed":true},"trial_balance":{...}},
+...
+],
+"manifest":{...},"signature":"<base64>"}
+```
+
+The JSON is one document (the newlines fall between tokens), whose
+reports are exactly what `GET /v1/reports/...` returns for each period.
+CSV starts with `#ledgerd-report {header}`, then a column header, then
+rows that all carry `period,period_from,period_to,closed,row`, so a
+spreadsheet can pivot on them. A trial balance has a `period` row opening
+each period, an `account` row per account with its opening, period and
+closing debits, credits and balance, its debit or credit balance and its
+roll-up, and a `total` row per currency with `balanced`. A statement has a
+`period` row, then per currency its sections' `account` and `total` rows
+(`assets`, `liabilities`, `equity`, or `revenue`, `expenses`) and its own
+lines: `earnings`, `unclassified` and `balanced`, or `net_income`. The
+file ends in `#ledgerd-report-manifest {"manifest":...,"signature":...}`,
+so readers that skip `#` comments see plain CSV.
+
+**Signature.** The manifest (version, format, report, days, `as_of_seq`,
+period and row counts, the byte count and SHA-256 of everything before
+the manifest line, creation time, `key_id`) is signed with the server's
+export key (see [exporting a period](#exporting-a-period)) over
+`ledgerd report manifest v1\0` and the manifest's bytes. The context
+differs from a journal export's, so neither signature passes for the
+other, which a test holds. The header and period headers are inside the
+digest, so what a file says it covers is signed with its figures. Nothing
+is written when the report is refused before its first period (a bad
+branch, a currency, too many periods), so the caller can still answer
+with an error; a failure after that leaves a file with no manifest.
+
+**Checking a file.** `cmd/ledgerverify` is a small standalone binary for
+whoever receives a file: `ledgerverify [-key K | -key-file F] [-json]
+file` reads a report export or a journal export, telling them apart by the
+first line, with the exit codes of `ledgerd verify-export` (0 verified, 1
+damaged, 2 intact but unsigned, 3 could not run). For a report it checks
+the digest and the signature, that the header's periods are the calendar
+periods its days and length give, that each period header is the next of
+them and each report covers those days at the header's entry, branch and
+currency, that no period is closed after an open one, and that the figures
+add up: closing is opening plus period, balances follow from totals,
+every roll-up is its subtree's closing totals (the depths and parents
+must form the tree), totals and sections are the sums of their lines,
+net income is revenue less expenses, and `balanced` is what the totals
+say. A CSV file is read back into the same report structures as JSON, and
+the tests require every period read back, in both formats, to equal the
+report of that period read on its own. Every byte flipped, every cut at a
+line, anything appended, the wrong key and a journal export's signature
+are damage; a figure changed and the manifest signed again by the key
+still fails the arithmetic. The verifier is fuzzed in CI.
+
+**Cost.** A 12-month export of 10 million two-line entries over 205
+accounts, in memory on the 4-vCPU 2.3 GHz Xeon VM (`BenchmarkExport`,
+`-export.entries=10000000`), against the roadmap's bound of 10 s:
+
+| 12 months of 10,000,000 entries | s | ns per entry | allocated |
+|---|---|---|---|
+| trial balance, CSV | 0.22 | 22.3 | 2.4 MB |
+| trial balance, JSON | 0.22 | 22.3 | 3.4 MB |
+| balance sheet, CSV | 0.24 | 23.9 | 2.2 MB |
+| balance sheet, JSON | 0.24 | 24.0 | 2.5 MB |
+| income statement, CSV | 0.26 | 25.8 | 2.0 MB |
+| income statement, JSON | 0.24 | 24.1 | 2.2 MB |
+
+Twelve periods cost about what one report does: the fold dominates, and
+what is written per period is per account.
 
 ### Scheduled transfers
 

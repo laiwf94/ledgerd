@@ -506,6 +506,9 @@ func checkReports(l *Ledger, m *model, r *rand.Rand) error {
 			}
 		}
 	}
+	if err := checkPeriodReports(l, m, r); err != nil {
+		return err
+	}
 	if len(m.periods) > 0 {
 		p := m.periods[r.Intn(len(m.periods))]
 		q := ReportQuery{To: p.through}
@@ -529,6 +532,83 @@ func checkReports(l *Ledger, m *model, r *rand.Rand) error {
 		if string(g) != string(w) {
 			return fmt.Errorf("the closed period through %s changed since it closed at entry %d:\nthen %s\nnow  %s", p.through, p.seq, w, g)
 		}
+	}
+	return nil
+}
+
+// checkPeriodReports splits a random query's days into one to four
+// periods and requires the one-pass reports of one kind, chosen at random,
+// to be the model's report of each period, read at the same entry.
+func checkPeriodReports(l *Ledger, m *model, r *rand.Rand) error {
+	q := reportQuery(r, m)
+	if q.From == "" {
+		q.From = m.now.UTC().AddDate(0, 0, -14).Format(DateLayout)
+	}
+	starts := []string{q.From}
+	for range r.Intn(4) {
+		d := dayStart(starts[len(starts)-1]).AddDate(0, 0, 1+r.Intn(6)).Format(DateLayout)
+		starts = append(starts, d)
+	}
+	if r.Intn(2) == 0 {
+		q.From = "" // given by starts
+	}
+	var got []any
+	var err error
+	kind := r.Intn(3)
+	switch kind {
+	case 0:
+		err = l.TrialBalances(q, starts, func(tb *TrialBalance) error { got = append(got, tb); return nil })
+	case 1:
+		err = l.BalanceSheets(q, starts, func(bs *BalanceSheet) error { got = append(got, bs); return nil })
+	default:
+		err = l.IncomeStatements(q, starts, func(is *IncomeStatement) error { got = append(got, is); return nil })
+	}
+	// The model reads every period at the entry the ledger read them at.
+	if q.AsOfSeq == 0 {
+		q.AsOfSeq = m.head
+	}
+	to := q.To
+	if to == "" {
+		to = m.now.UTC().Format(DateLayout)
+	}
+	var firstCode Code
+	for i := range starts {
+		pq := q
+		pq.From, pq.To = starts[i], to
+		if i+1 < len(starts) {
+			pq.To = dayStart(starts[i+1]).AddDate(0, 0, -1).Format(DateLayout)
+		}
+		var want any
+		var code Code
+		switch kind {
+		case 0:
+			want, code = m.trialBalance(pq)
+		case 1:
+			want, code = m.balanceSheet(pq)
+		default:
+			want, code = m.incomeStatement(pq)
+		}
+		if starts[len(starts)-1] > to {
+			code = CodeInvalid // the last period starts after to
+		}
+		if code != "" {
+			if firstCode == "" {
+				firstCode = code
+			}
+			continue
+		}
+		if firstCode != "" {
+			break // the ledger stopped at the first period that failed
+		}
+		if i >= len(got) {
+			return fmt.Errorf("period reports %+v %v: %d reports, then %v", q, starts, len(got), err)
+		}
+		if e := sameReport(fmt.Sprintf("period %d report", i), pq, got[i], nil, want, ""); e != nil {
+			return e
+		}
+	}
+	if codeOf(err) != firstCode {
+		return fmt.Errorf("period reports %+v %v: ledger %v, model says %q", q, starts, err, firstCode)
 	}
 	return nil
 }

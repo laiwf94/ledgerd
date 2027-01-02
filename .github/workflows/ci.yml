@@ -33,6 +33,7 @@ jobs:
           go test ./internal/api -run=^$ -fuzz=FuzzCreateTransfer -fuzztime=20s
           go test ./internal/api -run=^$ -fuzz=FuzzListQuery -fuzztime=20s
           go test ./internal/export -run=^$ -fuzz=FuzzVerify -fuzztime=20s
+          go test ./internal/ledger/reports -run=^$ -fuzz=FuzzVerify -fuzztime=20s
       - name: Flush cost (fdatasync, preallocated segments)
         run: go test ./internal/wal -run=^$ -bench=BenchmarkFlush -benchtime=2000x -count=3
       - name: Vulnerabilities
