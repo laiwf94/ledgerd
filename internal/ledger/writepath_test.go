@@ -176,6 +176,10 @@ func TestPooledRequestsKeepRepliesApart(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	// A caller that gave up leaves its request to the writer, which may
+	// still commit it. The writer takes requests in order, so once one
+	// more command is answered, every request before it is settled.
+	e.do(openAcct("barrier", "USD", Debit))
 	// Callers that gave up may still have been committed, so the balance
 	// is at least what the others saw committed.
 	posted, _, _ := e.balance("dst")
