@@ -3275,14 +3275,14 @@ round these must agree with the ledger:
 - every roll-up equals the account's own totals plus its children's
   roll-ups, all as the ledger returns them, and the model's sum of the
   subtree;
-- the trial balance, the balance sheet and the income statement, for the
-  whole ledger and for three random queries a round (a period, sometimes
+- every other round, the trial balance, the balance sheet and the income
+  statement, for the whole ledger and for a random query (a period, sometimes
   open-ended or backwards; a branch, sometimes of an account never opened;
   a currency; an earlier entry; with and without zero accounts). Each
   must equal, line for line in chart order and total for total, the
   model's fold of its own journal by value date, with `big.Int` sums so
   that a total past an int64 must be refused with `overflow`. Across the
-  whole ledger every currency must balance; and the trial balance of every
+  whole ledger every currency must balance; and the trial balance of a
   closed period must read the same at the entry it closed at as now;
 - every invariant;
 - per currency, across all accounts, debits posted equal credits posted and

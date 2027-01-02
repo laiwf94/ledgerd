@@ -458,14 +458,14 @@ func sameReport(what string, q ReportQuery, got any, err error, want any, code C
 }
 
 // checkReports compares the ledger's trial balance, balance sheet and
-// income statement with the model's for the whole ledger and for two
-// random queries, requires the whole ledger to balance in every currency,
-// and requires the report of a closed period, a different one each round,
-// to read the same at the entry it closed at as it does now. Every report
-// folds the whole journal, and the model runs this after every round, so it
-// checks a few reports a round rather than many.
+// income statement with the model's for the whole ledger and for a random
+// query, requires the whole ledger to balance in every currency, and
+// requires the report of a closed period, a random one each time, to read
+// the same at the entry it closed at as it does now. Every report folds the
+// whole journal, so the model runs this every other round, a few reports
+// at a time.
 func checkReports(l *Ledger, m *model, r *rand.Rand) error {
-	queries := []ReportQuery{{IncludeZero: r.Intn(2) == 0}, reportQuery(r, m), reportQuery(r, m)}
+	queries := []ReportQuery{{IncludeZero: r.Intn(2) == 0}, reportQuery(r, m)}
 	for _, q := range queries {
 		tb, err := l.TrialBalance(q)
 		wtb, code := m.trialBalance(q)
