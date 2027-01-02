@@ -357,6 +357,37 @@ func TestChartSnapshots(t *testing.T) {
 	_ = s
 }
 
+// A keyed command that returned an account with children answers a retry
+// with the same account, roll-up included, after a restart that loads the
+// key from a snapshot (#104).
+func TestKeyedAccountResultKeepsRollupAcrossSnapshots(t *testing.T) {
+	e := newEnv(t, true)
+	openChart(e)
+	e.do(move(dr("checking", 70), cr("sales", 70)))
+	v := int64(500)
+	c := Command{SetLimit: &LimitSpec{AccountID: "cash", Kind: LimitOverdraft, Amount: &v}}
+	o := newOp("limit-cash", c)
+	keyed := func() Outcome {
+		t.Helper()
+		out, err := e.l.Do(context.Background(), o.command(), &Idem{Key: o.key, Hash: o.hash})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	first := keyed()
+	wantRollup(t, *first.Account, 2, 70, 0)
+	e.restart() // Close takes a snapshot, which holds the key
+	again := keyed()
+	if !again.Replayed {
+		t.Fatal("the retry ran again")
+	}
+	if got, want := accountState(again.Account), accountState(first.Account); got != want {
+		t.Fatalf("after a restart the retry answered\n%s\nnot\n%s", got, want)
+	}
+	wantRollup(t, *again.Account, 2, 70, 0)
+}
+
 func find(s *snapshot, id string) *snapAccount {
 	for i := range s.accounts {
 		if s.accounts[i].ID == id {

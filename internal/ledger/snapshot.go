@@ -89,8 +89,10 @@ const (
 	// close_period command returned. Older ledgers have neither. Version
 	// 17 adds scheduled transfers, each as the JSON of its current
 	// version, and the schedule a keyed schedule command returned. Older
-	// ledgers have none.
-	snapVersion    = 17
+	// ledgers have none. Version 18 keeps, in the account a keyed command
+	// returned, its count of children and its roll-up, which older files
+	// dropped, so a retry after a restart answered without them.
+	snapVersion    = 18
 	snapPrefix     = "snapshot-"
 	snapSuffix     = ".snap"
 	snapTmpSuffix  = ".tmp"
@@ -846,6 +848,12 @@ func (w *snapWriter) encode(s *snapshot) error {
 				w.limit(a.Limits.Overdraft)
 				w.limit(a.Limits.Credit)
 				w.u(a.Limits.EffectiveSeq)
+			}
+			if w.ver >= 18 {
+				w.u(uint64(a.Children))
+				if a.Children > 0 {
+					w.balance(a.Rollup.Balance)
+				}
 			}
 		}
 		if t := q.e.out.Transfer; t != nil {
@@ -2008,6 +2016,15 @@ func readSnapshot(fsys wal.FS, path string) (*snapshot, *state, error) {
 				as.Limits = Limits{Overdraft: r.limit(), Credit: r.limit(), EffectiveSeq: r.u()}
 			} else {
 				as.Limits = limitsView(&as.Account, nil, 0)
+			}
+			if r.ver >= 18 {
+				if kids := r.u(); kids > 0 && r.err == nil {
+					if kids > 1<<31-1 {
+						r.fail("an account result with %d children", kids)
+					}
+					v := r.balance().View(as.NormalBalance)
+					as.Children, as.Rollup = int(kids), &v
+				}
 			}
 			q.e.out.Account = as
 		}

@@ -8,6 +8,16 @@ current formats.
 
 ## Unreleased
 
+### A retried keyed account command keeps its roll-up after a restart (#104)
+
+#### Fixed
+
+- Snapshots dropped `children` and `rollup` from the account that a keyed
+  account command (`create_account`, `freeze_account`, `unfreeze_account`,
+  `close_account`, `set_limit`) returned. After a restart, a retry of that
+  request was answered without them. Snapshot format 18 keeps both. Files
+  in older formats still load.
+
 ### Client ecosystem: OpenAPI, Go client, CLI and history checker (#33)
 
 #### Added
