@@ -40,6 +40,9 @@ type mAcct struct {
 	initOD, initCR int64 // limits the account was opened with, mNoLimit for none
 	od, cr         int64 // limits in force now
 	exchange       bool
+	typ            AccountType // the chart of accounts: type, code and parent
+	code, parent   string
+	kids           []string // children, in the order they were opened
 	status         AccountStatus
 	life           []mStatus
 	limits         []mLimit
@@ -96,6 +99,7 @@ type mTransfer struct {
 	fx        *mFX
 	bal       *Balancing
 	entries   []EntryRef
+	dates     *Dates
 }
 
 type mResult struct {
@@ -107,6 +111,7 @@ type mResult struct {
 	account   string   // the account as returned by account commands
 	cut       bool     // a balancing transfer moved less than it asked for
 	fx        bool     // the transfer returned converts between currencies
+	tags      []string // outcomes for the tally, see model.tags
 }
 
 func mFail(code Code) mResult { return mResult{code: code, item: -1} }
@@ -120,6 +125,21 @@ type model struct {
 	// journal holds what each entry did: journal[i] is entry i+1. Which
 	// transfer an entry belongs to is in that transfer's entries.
 	journal []mEntry
+	codes   map[string]string // account codes, to the account that has each
+	periods []mPeriod         // closes, oldest first
+	// next is the dates of the entry apply writes next, set by the command
+	// that dated it; apply takes it.
+	next *Dates
+	// tags name outcomes of the command being executed that its code alone
+	// does not tell apart, for the tally.
+	tags []string
+}
+
+// mPeriod is a close: value dates through through are closed, from journal
+// head seq on.
+type mPeriod struct {
+	through string
+	seq     uint64
 }
 
 // mEntry is the model's journal entry: its kind and its lines, or none for
@@ -127,10 +147,11 @@ type model struct {
 type mEntry struct {
 	kind  EntryKind
 	lines []mLine
+	day   string // value date
 }
 
 func newModel(now time.Time) *model {
-	return &model{accts: map[string]*mAcct{}, xfers: map[string]*mTransfer{}, now: now}
+	return &model{accts: map[string]*mAcct{}, xfers: map[string]*mTransfer{}, now: now, codes: map[string]string{}}
 }
 
 // sides returns pointers to the totals that raise and lower the normal balance.
@@ -173,8 +194,14 @@ type mLine struct {
 // must agree with its rate; required says whether moving nothing through
 // them is refused too (see convProblem).
 func (m *model) apply(lines []mLine, kind EntryKind, conv *mFX, required bool) Code {
+	dates := m.next
+	m.next = nil
 	release := kind == KindVoidPending || kind == KindExpirePending
 	next := make([]*mAcct, len(lines))
+	// Roll-ups the entry moves: each starts from the subtree's totals before
+	// the entry, and every line on an account in a tree moves it and its
+	// ancestors'.
+	rolls := map[string]*[4]big.Int{}
 	for i, ln := range lines {
 		a, ok := m.accts[ln.acct]
 		if !ok {
@@ -216,19 +243,114 @@ func (m *model) apply(lines []mLine, kind EntryKind, conv *mFX, required bool) C
 				return CodeLimitExceeded
 			}
 		}
+		if a.parent != "" || len(a.kids) > 0 {
+			for up := a.id; up != ""; up = m.accts[up].parent {
+				r := rolls[up]
+				if r == nil {
+					r = m.rollup(up, m.head)
+					rolls[up] = r
+				}
+				rp, rq := &r[0], &r[2]
+				if ln.dir == Credit {
+					rp, rq = &r[1], &r[3]
+				}
+				rp.Add(rp, big.NewInt(ln.posted))
+				rq.Add(rq, big.NewInt(ln.pending))
+				if rp.Cmp(maxI64) > 0 || rq.Cmp(maxI64) > 0 || new(big.Int).Add(rp, rq).Cmp(maxI64) > 0 {
+					m.tags = append(m.tags, "rollup:overflow")
+					return CodeOverflow
+				}
+			}
+		}
 		n.version++
 		next[i] = n
 	}
 	if conv != nil && m.convProblem(conv, lines, kind == KindPending || kind == KindIncreasePending, required) {
 		return CodeInvalid
 	}
+	if dates == nil {
+		dates, _ = m.dating(nil)
+	}
 	m.head++
-	m.journal = append(m.journal, mEntry{kind: kind, lines: lines})
+	m.journal = append(m.journal, mEntry{kind: kind, lines: lines, day: entryDay(dates, m.now)})
 	for _, n := range next {
 		n.rows = append(n.rows[:len(n.rows):len(n.rows)], mRow{seq: m.head, dp: n.dp.Int64(), cp: n.cp.Int64(), dq: n.dq.Int64(), cq: n.cq.Int64()})
 		m.accts[n.id] = n
 	}
 	return ""
+}
+
+// rollup is the totals of account id and all its descendants as of journal
+// entry seq, added up afresh from each one's history: debits posted,
+// credits posted, debits pending, credits pending. A descendant opened later
+// had nothing then.
+func (m *model) rollup(id string, seq uint64) *[4]big.Int {
+	var sum [4]big.Int
+	for stack := []string{id}; len(stack) > 0; {
+		a := m.accts[stack[len(stack)-1]]
+		stack = append(stack[:len(stack)-1], a.kids...)
+		var last mRow // rows rise by seq
+		for _, r := range a.rows {
+			if r.seq > seq {
+				break
+			}
+			last = r
+		}
+		for i, v := range []int64{last.dp, last.cp, last.dq, last.cq} {
+			sum[i].Add(&sum[i], big.NewInt(v))
+		}
+	}
+	return &sum
+}
+
+// dating is the model's account of an entry's dates, for a command that
+// gave spec (nil when it takes none): nil when they are the defaults (the
+// entry is effective when it is recorded, on that day), or why it is
+// refused. An entry dated into a closed period is refused unless it asks
+// for the next open period, which it is then moved to, keeping the value
+// date it asked for; one nobody dated is moved without asking.
+func (m *model) dating(spec *DateSpec) (*Dates, Code) {
+	dated := spec != nil && (spec.EffectiveAt != nil || spec.ValueDate != "")
+	eff, day := m.now, ""
+	if dated {
+		if spec.EffectiveAt != nil {
+			eff = *spec.EffectiveAt
+		}
+		day = spec.ValueDate
+	}
+	if day == "" {
+		day = eff.UTC().Format(DateLayout)
+	}
+	d := &Dates{EffectiveAt: eff, ValueDate: day}
+	if n := len(m.periods); n > 0 {
+		through := m.periods[n-1].through
+		t, _ := time.Parse(DateLayout, through)
+		open := t.AddDate(0, 0, 1)
+		if day <= through || eff.Before(open) {
+			if dated && !spec.NextOpenPeriod {
+				return nil, CodePeriodClosed
+			}
+			d.AdjustedFrom = day
+			if day <= through {
+				d.ValueDate = open.Format(DateLayout)
+			}
+			if eff.Before(open) {
+				d.EffectiveAt = open
+			}
+		}
+	}
+	if d.AdjustedFrom == "" && d.EffectiveAt.Equal(m.now) && d.ValueDate == m.now.UTC().Format(DateLayout) {
+		return nil, ""
+	}
+	return d, ""
+}
+
+// entryDay is the value date of an entry recorded at now with dates.
+func entryDay(d *Dates, now time.Time) string {
+	if d != nil {
+		return d.ValueDate
+	}
+	return now.UTC().Format(DateLayout)
 }
 
 // mExponents are the minor-unit exponents of the currencies the workload
@@ -285,8 +407,9 @@ func (m *model) convProblem(fx *mFX, lines []mLine, pending, required bool) bool
 }
 
 // accountAt describes account a as of journal entry seq in the same form
-// as accountState, from the model's own histories.
-func (a *mAcct) at(seq uint64) string {
+// as accountState, from the model's own histories. An account with children
+// has a roll-up: the totals of its subtree as of seq, added up afresh.
+func (m *model) accountAt(a *mAcct, seq uint64) string {
 	var row mRow
 	n := 0
 	for _, r := range a.rows {
@@ -311,18 +434,23 @@ func (a *mAcct) at(seq uint64) string {
 			eff = l.seq + 1
 		}
 	}
+	chart := fmt.Sprintf("type=%s code=%s parent=%s kids=%d", a.typ, a.code, a.parent, len(a.kids))
+	if len(a.kids) > 0 {
+		r := m.rollup(a.id, seq)
+		chart += fmt.Sprintf(" rollup=[%v %v %v %v]", &r[0], &r[1], &r[2], &r[3])
+	}
 	return describeAccount(a.id, a.cur, a.normal, a.exchange, a.meta, uint64(n), [4]int64{row.dp, row.cp, row.dq, row.cq},
-		st.status, st.reason, st.at, od, cr, eff)
+		st.status, st.reason, st.at, od, cr, eff, chart)
 }
 
 func describeAccount(id, cur string, normal Direction, exchange bool, meta map[string]string, version uint64, totals [4]int64,
-	status AccountStatus, reason string, changed time.Time, od, cr int64, eff uint64) string {
+	status AccountStatus, reason string, changed time.Time, od, cr int64, eff uint64, chart string) string {
 	at := int64(0)
 	if !changed.IsZero() {
 		at = changed.UnixNano()
 	}
-	return fmt.Sprintf("%s %s %s exchange=%v %v v%d %v %s %q %d overdraft=%d credit=%d eff=%d", id, cur, normal, exchange, meta,
-		version, totals, status, reason, at, od, cr, eff)
+	return fmt.Sprintf("%s %s %s exchange=%v %v v%d %v %s %q %d overdraft=%d credit=%d eff=%d %s", id, cur, normal, exchange, meta,
+		version, totals, status, reason, at, od, cr, eff, chart)
 }
 
 // accountState describes an account the ledger returned.
@@ -335,20 +463,24 @@ func accountState(s *AccountState) string {
 		cr = *s.Limits.Credit
 	}
 	b := s.Balance
+	chart := fmt.Sprintf("type=%s code=%s parent=%s kids=%d", s.Type, s.Code, s.Parent, s.Children)
+	if r := s.Rollup; r != nil {
+		chart += fmt.Sprintf(" rollup=[%d %d %d %d]", r.DebitsPosted, r.CreditsPosted, r.DebitsPending, r.CreditsPending)
+	}
 	return describeAccount(s.ID, s.Currency, s.NormalBalance, s.Exchange, s.Metadata, s.Version,
 		[4]int64{b.DebitsPosted, b.CreditsPosted, b.DebitsPending, b.CreditsPending},
-		s.Status, s.StatusReason, s.StatusChangedAt, od, cr, s.Limits.EffectiveSeq)
+		s.Status, s.StatusReason, s.StatusChangedAt, od, cr, s.Limits.EffectiveSeq, chart)
 }
 
 func (m *model) snapshot(t *mTransfer) string {
-	return describeTransfer(t.id, t.state, t.cur, t.postings, t.reverses, t.ref, t.meta, t.expiresAt, t.fx, t.bal, t.entries, t.reversals)
+	return describeTransfer(t.id, t.state, t.cur, t.postings, t.reverses, t.ref, t.meta, t.expiresAt, t.fx, t.bal, t.entries, t.reversals, t.dates)
 }
 
 // describeTransfer gives a transfer the model holds and one the ledger
 // returned the same form. Every comparison of a transfer goes through it,
 // many per round, so it writes with strconv rather than fmt.
 func describeTransfer(id string, state TransferState, cur string, ps []mPosting, reverses, ref string, meta map[string]string,
-	expires time.Time, fx *mFX, bal *Balancing, entries []EntryRef, reversals []string) string {
+	expires time.Time, fx *mFX, bal *Balancing, entries []EntryRef, reversals []string, dates *Dates) string {
 	b := make([]byte, 0, 256)
 	b = append(b, id...)
 	b = append(b, ' ')
@@ -418,6 +550,14 @@ func describeTransfer(id string, state TransferState, cur string, ps []mPosting,
 		b = append(b, r...)
 		b = append(b, ' ')
 	}
+	if dates != nil {
+		b = append(b, "dates="...)
+		b = strconv.AppendInt(b, dates.EffectiveAt.UnixNano(), 10)
+		b = append(b, ' ')
+		b = append(b, dates.ValueDate...)
+		b = append(b, ' ')
+		b = append(b, dates.AdjustedFrom...)
+	}
 	return string(b)
 }
 
@@ -451,6 +591,13 @@ func (m *model) pending(id string) (*mTransfer, Code) {
 func named(a Amounts) bool { return a.Amount > 0 || len(a.Postings) > 0 }
 
 func (m *model) exec(c *Command, id string, ids ...string) mResult {
+	m.tags = m.tags[:0]
+	res := m.execute(c, id, ids...)
+	res.tags = slices.Clone(m.tags)
+	return res
+}
+
+func (m *model) execute(c *Command, id string, ids ...string) mResult {
 	switch {
 	case c.CreateAccount != nil:
 		s := c.CreateAccount
@@ -458,7 +605,8 @@ func (m *model) exec(c *Command, id string, ids ...string) mResult {
 			return mFail(CodeAlreadyExists)
 		}
 		a := &mAcct{id: s.ID, cur: s.Currency, normal: s.NormalBalance, meta: mCopy(s.Metadata), initOD: mNoLimit, initCR: mNoLimit,
-			exchange: s.Exchange, status: StatusOpen, dp: new(big.Int), cp: new(big.Int), dq: new(big.Int), cq: new(big.Int)}
+			exchange: s.Exchange, typ: s.Type, code: s.Code, parent: s.Parent, status: StatusOpen,
+			dp: new(big.Int), cp: new(big.Int), dq: new(big.Int), cq: new(big.Int)}
 		if s.NonNegative {
 			a.initOD = 0
 		}
@@ -466,8 +614,69 @@ func (m *model) exec(c *Command, id string, ids ...string) mResult {
 			a.initCR = 0
 		}
 		a.od, a.cr = a.initOD, a.initCR
+		// Its place in the chart: a code nobody has, and a parent that is
+		// open, in the same currency, less than MaxAccountDepth levels
+		// deep, and of the same type if it has one, which the child takes.
+		if _, taken := m.codes[s.Code]; s.Code != "" && taken {
+			m.tags = append(m.tags, "chart:code-taken")
+			return mFail(CodeAlreadyExists)
+		}
+		if s.Parent != "" {
+			p, ok := m.accts[s.Parent]
+			switch {
+			case !ok:
+				return mFail(CodeNotFound)
+			case p.status == StatusClosed:
+				return mFail(CodeAccountClosed)
+			case p.cur != a.cur:
+				return mFail(CodeCurrencyMismatch)
+			}
+			levels := 1
+			for up := p.parent; up != ""; up = m.accts[up].parent {
+				levels++
+			}
+			if levels >= MaxAccountDepth {
+				m.tags = append(m.tags, "chart:too-deep")
+				return mFail(CodeInvalid)
+			}
+			switch {
+			case a.typ == "":
+				a.typ = p.typ
+			case p.typ != "" && a.typ != p.typ:
+				m.tags = append(m.tags, "chart:type-mismatch")
+				return mFail(CodeInvalid)
+			}
+		}
+		if a.normal == "" {
+			switch a.typ {
+			case "":
+				return mFail(CodeInvalid)
+			case TypeAsset, TypeExpense:
+				a.normal = Debit
+			default:
+				a.normal = Credit
+			}
+		}
+		if s.Parent != "" {
+			p := m.accts[s.Parent]
+			p.kids = append(p.kids, a.id)
+			m.tags = append(m.tags, "chart:child")
+		}
+		if s.Code != "" {
+			m.codes[s.Code] = a.id
+		}
 		m.accts[s.ID] = a
-		return mResult{item: -1, account: a.at(m.head)}
+		return mResult{item: -1, account: m.accountAt(a, m.head)}
+	case c.ClosePeriod != nil:
+		s := c.ClosePeriod
+		if n := len(m.periods); n > 0 && s.Through <= m.periods[n-1].through {
+			return mFail(CodeInvalidState) // periods only close forward
+		}
+		if s.Through >= m.now.UTC().Format(DateLayout) {
+			return mFail(CodeInvalid) // the day has not ended
+		}
+		m.periods = append(m.periods, mPeriod{through: s.Through, seq: m.head})
+		return mResult{item: -1}
 	case c.FreezeAccount != nil, c.UnfreezeAccount != nil, c.CloseAccount != nil:
 		s, to := c.FreezeAccount, StatusFrozen
 		if c.UnfreezeAccount != nil {
@@ -488,7 +697,7 @@ func (m *model) exec(c *Command, id string, ids ...string) mResult {
 		}
 		a.status = to
 		a.life = append(a.life, mStatus{seq: m.head, at: m.now, status: to, reason: s.Reason})
-		return mResult{item: -1, account: a.at(m.head)}
+		return mResult{item: -1, account: m.accountAt(a, m.head)}
 	case c.SetLimit != nil:
 		s := c.SetLimit
 		a, ok := m.accts[s.AccountID]
@@ -508,7 +717,7 @@ func (m *model) exec(c *Command, id string, ids ...string) mResult {
 			a.cr = amount
 		}
 		a.limits = append(a.limits, mLimit{seq: m.head, kind: s.Kind, amount: amount, reason: s.Reason})
-		return mResult{item: -1, account: a.at(m.head)}
+		return mResult{item: -1, account: m.accountAt(a, m.head)}
 	case c.CreateTransfer != nil:
 		return m.createTransfer(c.CreateTransfer, id)
 	case c.CreateBatch != nil:
@@ -522,8 +731,10 @@ func (m *model) exec(c *Command, id string, ids ...string) mResult {
 			if i < len(ids) {
 				tid = ids[i]
 			}
+			mark := len(m.tags)
 			r := m.createTransfer(&c.CreateBatch.Transfers[i], tid)
 			if r.code != "" {
+				m.tags = append(m.tags[:0], m.tags[mark:]...)
 				m.accts, m.xfers, m.order, m.head, m.journal = accts, xfers, m.order[:order], head, m.journal[:head]
 				return mResult{code: r.code, item: i}
 			}
@@ -623,8 +834,9 @@ func (m *model) exec(c *Command, id string, ids ...string) mResult {
 			}
 		}
 		// An entry with no lines: the journal moves on, no account does.
+		dates, _ := m.dating(nil)
 		m.head++
-		m.journal = append(m.journal, mEntry{kind: KindExtendPending})
+		m.journal = append(m.journal, mEntry{kind: KindExtendPending, day: entryDay(dates, m.now)})
 		t.expiresAt = at
 		t.entries = append(t.entries, EntryRef{Seq: m.head, Kind: KindExtendPending})
 		return mResult{item: -1, transfer: t.id, snapshot: m.snapshot(t)}
@@ -649,7 +861,11 @@ func (m *model) exec(c *Command, id string, ids ...string) mResult {
 		if code != "" {
 			return mFail(code)
 		}
-		r := &mTransfer{id: id, state: StatePosted, cur: t.cur, reverses: t.id, ref: c.Reverse.Reference, meta: mCopy(c.Reverse.Metadata)}
+		dates, code := m.dating(&c.Reverse.DateSpec)
+		if code != "" {
+			return mFail(code)
+		}
+		r := &mTransfer{id: id, state: StatePosted, cur: t.cur, reverses: t.id, ref: c.Reverse.Reference, meta: mCopy(c.Reverse.Metadata), dates: dates}
 		var lines []mLine
 		for i, p := range t.postings {
 			if amounts[i] > 0 {
@@ -668,9 +884,11 @@ func (m *model) exec(c *Command, id string, ids ...string) mResult {
 		if named(c.Reverse.Amounts) {
 			conv = t.fx
 		}
+		m.next = dates
 		if code := m.apply(lines, KindReversal, conv, r.fx != nil); code != "" {
 			return mFail(code)
 		}
+		m.noteDates(&c.Reverse.DateSpec, dates)
 		r.seq = m.head
 		r.entries = []EntryRef{{Seq: m.head, Kind: KindReversal}}
 		for i := range t.postings {
@@ -703,7 +921,11 @@ func (m *model) createTransfer(s *TransferSpec, id string) mResult {
 	if s.Pending {
 		kind = KindPending
 	}
-	t := &mTransfer{id: id, state: StatePosted, cur: s.Currency, ref: s.Reference, meta: mCopy(s.Metadata)}
+	dates, code := m.dating(&s.DateSpec)
+	if code != "" {
+		return mFail(code)
+	}
+	t := &mTransfer{id: id, state: StatePosted, cur: s.Currency, ref: s.Reference, meta: mCopy(s.Metadata), dates: dates}
 	if s.BalanceDebit || s.BalanceCredit {
 		// The lesser of the request and each flagged side's room, an unset
 		// limit counting as zero; the accounts' status and currency come
@@ -752,9 +974,11 @@ func (m *model) createTransfer(s *TransferSpec, id string) mResult {
 	for i, p := range t.postings {
 		lines = append(lines, t.line(i, p.dir, p.posted, p.amount-p.posted))
 	}
+	m.next = dates
 	if code := m.apply(lines, kind, t.fx, t.fx != nil); code != "" {
 		return mFail(code)
 	}
+	m.noteDates(&s.DateSpec, dates)
 	t.seq = m.head
 	t.entries = []EntryRef{{Seq: m.head, Kind: kind}}
 	if s.Pending {
@@ -764,6 +988,16 @@ func (m *model) createTransfer(s *TransferSpec, id string) mResult {
 	m.xfers[id] = t
 	m.order = append(m.order, id)
 	return mResult{item: -1, transfer: id, snapshot: m.snapshot(t), fx: t.fx != nil, cut: t.bal != nil && t.bal.Amount < t.bal.Requested}
+}
+
+// noteDates tallies how an entry its command dated was dated.
+func (m *model) noteDates(spec *DateSpec, d *Dates) {
+	switch {
+	case d != nil && d.AdjustedFrom != "":
+		m.tags = append(m.tags, "dated:adjusted")
+	case spec.EffectiveAt != nil || spec.ValueDate != "":
+		m.tags = append(m.tags, "dated:ok")
+	}
 }
 
 // room is how much a posting on side d can move through the account
@@ -909,21 +1143,76 @@ var (
 const maxFresh = 8
 
 // modelSetup opens the accounts every model run starts with: every
-// combination of normal side and limit in USD, a EUR and a JPY account, and
-// an exchange account in each of the three currencies.
+// combination of normal side and limit in USD, a EUR and a JPY account, an
+// exchange account in each of the three currencies, and a small chart of
+// accounts in USD: an asset tree three levels deep whose leaf is a contra
+// account, a revenue and an expense account. The workload adds more.
 func modelSetup() []Command {
+	chart := func(id string, typ AccountType, code, parent string, normal Direction) Command {
+		return Command{CreateAccount: &AccountSpec{ID: id, Currency: "USD", Type: typ, Code: code, Parent: parent, NormalBalance: normal}}
+	}
 	return []Command{
 		openAcct("a", "USD", Debit), openAcct("b", "USD", Credit), openAcct("c", "USD", Credit, "nonneg"),
 		openAcct("d", "USD", Debit, "nonneg"), openAcct("e", "USD", Debit, "nonpos"), openAcct("f", "USD", Credit, "nonpos"),
 		openAcct("g", "EUR", Credit), openAcct("j", "JPY", Credit),
 		openAcct("xu", "USD", Credit, "exchange"), openAcct("xe", "EUR", Debit, "exchange"), openAcct("xj", "JPY", Debit, "exchange"),
+		chart("as", TypeAsset, "1000", "", ""), chart("as1", "", "1100", "as", ""), chart("as2", "", "", "as1", Credit),
+		chart("rv", TypeRevenue, "4000", "", ""), chart("ex", TypeExpense, "5000", "", ""),
 	}
 }
 
 // newGen returns a generator over the accounts modelSetup opens, plus one
 // that never exists.
 func newGen(r *rand.Rand, m *model) *gen {
-	return &gen{r: r, m: m, accts: []string{"a", "b", "c", "d", "e", "f", "g", "h", "j", "xu", "xe", "xj"}}
+	return &gen{r: r, m: m, accts: []string{"a", "b", "c", "d", "e", "f", "g", "h", "j", "xu", "xe", "xj",
+		"as", "as1", "as2", "rv", "ex"}}
+}
+
+// genCodes are the account codes the generator gives new accounts: some
+// are taken by the accounts every run starts with.
+var genCodes = []string{"1000", "1200", "2000", "2100", "4000", "4200", "6000"}
+
+// genTypes are the types the generator gives new accounts, "" for none.
+var genTypes = []AccountType{"", "", TypeAsset, TypeLiability, TypeEquity, TypeRevenue, TypeExpense}
+
+// dates dates an entry that posts: on another value date, at another
+// effective time, or both, mostly within the days the generator closes.
+func (g *gen) dates() DateSpec {
+	var d DateSpec
+	switch g.r.Intn(3) {
+	case 0:
+		d.ValueDate = g.day(-12 + g.r.Intn(16))
+	case 1:
+		t := g.m.now.Add(time.Duration(g.r.Int63n(int64(15*24*time.Hour))) - 12*24*time.Hour).Round(time.Second)
+		d.EffectiveAt = &t
+	default:
+		d.ValueDate = g.day(-12 + g.r.Intn(16))
+		t := g.m.now.Add(time.Duration(g.r.Int63n(int64(15*24*time.Hour))) - 12*24*time.Hour).Round(time.Second)
+		d.EffectiveAt = &t
+	}
+	d.NextOpenPeriod = g.r.Intn(2) == 0
+	return d
+}
+
+// day is the day n days after the clock's.
+func (g *gen) day(n int) string { return g.m.now.UTC().AddDate(0, 0, n).Format(DateLayout) }
+
+// closePeriod closes a few more days, starting two weeks back, and now and
+// then a day already closed or one that has not ended.
+func (g *gen) closePeriod() Command {
+	last := g.day(-14)
+	if n := len(g.m.periods); n > 0 {
+		last = g.m.periods[n-1].through
+	}
+	t, _ := time.Parse(DateLayout, last)
+	through := t.AddDate(0, 0, 1+g.r.Intn(3)).Format(DateLayout)
+	switch g.r.Intn(8) {
+	case 0:
+		through = last
+	case 1:
+		through = g.day(0)
+	}
+	return Command{ClosePeriod: &ClosePeriodSpec{Through: through, Reason: "month end"}}
 }
 
 func (g *gen) labels() (string, map[string]string) {
@@ -1041,6 +1330,24 @@ func (g *gen) openAccount() Command {
 		s.Metadata = map[string]string{"tier": genTiers[g.r.Intn(len(genTiers))]}
 		if g.r.Intn(2) == 0 {
 			s.Metadata["region"] = genRegions[g.r.Intn(len(genRegions))]
+		}
+	}
+	// Half go in the chart: a type, a code and a parent each half the
+	// time, the parent mostly one of the newest accounts so trees grow
+	// deep, and the normal side mostly left to the type.
+	if g.r.Intn(2) == 0 {
+		s.Type = genTypes[g.r.Intn(len(genTypes))]
+		if g.r.Intn(2) == 0 {
+			s.Code = genCodes[g.r.Intn(len(genCodes))]
+		}
+		if g.r.Intn(3) != 0 {
+			s.Parent = g.accts[len(g.accts)-2-g.r.Intn(min(4, len(g.accts)-1))]
+			if g.r.Intn(3) == 0 {
+				s.Parent = g.accts[g.r.Intn(len(g.accts)-1)]
+			}
+		}
+		if (s.Type != "" || s.Parent != "") && g.r.Intn(3) != 0 {
+			s.NormalBalance = ""
 		}
 	}
 	return Command{CreateAccount: s}
@@ -1317,6 +1624,8 @@ func (g *gen) transfer() *TransferSpec {
 	g.r.Shuffle(len(s.Postings), func(i, j int) { s.Postings[i], s.Postings[j] = s.Postings[j], s.Postings[i] })
 	if g.r.Intn(10) < 4 {
 		s.Pending, s.TimeoutSeconds = true, 1+g.r.Int63n(5)
+	} else if g.r.Intn(4) == 0 {
+		s.DateSpec = g.dates()
 	}
 	s.Reference, s.Metadata = g.labels()
 	if g.r.Intn(8) == 0 {
@@ -1360,6 +1669,9 @@ func (g *gen) next() op {
 	if g.r.Intn(100) < 8 {
 		return newOp(k, g.lifecycle())
 	}
+	if g.r.Intn(100) == 0 {
+		return newOp(k, g.closePeriod())
+	}
 	switch x := g.r.Intn(100); {
 	case x < 4:
 		return newOp(k, g.openAccount())
@@ -1397,6 +1709,9 @@ func (g *gen) next() op {
 		id := g.pickTransfer(StatePosted)
 		rs := &ReverseSpec{TransferID: id, Amounts: g.amounts(id)}
 		rs.Reference, rs.Metadata = g.labels()
+		if g.r.Intn(4) == 0 {
+			rs.DateSpec = g.dates()
+		}
 		return newOp(k, Command{Reverse: rs})
 	case x < 95 && len(g.done) > 0:
 		return g.done[g.r.Intn(len(g.done))] // retry: same key, same request
@@ -1434,7 +1749,7 @@ func transferSnapshot(tr *Transfer) string {
 		fx = &mFX{base: tr.FX.Base, quote: tr.FX.Quote, rate: tr.FX.Rate, source: tr.FX.Source, quotedAt: tr.FX.QuotedAt}
 	}
 	return describeTransfer(tr.ID, tr.State, tr.Currency, ps, tr.Reverses, tr.Reference, tr.Metadata, tr.ExpiresAt, fx, tr.Balancing,
-		tr.Entries, tr.Reversals)
+		tr.Entries, tr.Reversals, tr.Dates)
 }
 
 // readRecords returns the records from index from onwards in the log of
@@ -1511,7 +1826,9 @@ func TestMatchesReferenceModel(t *testing.T) {
 		"ok:create_account", "ok:freeze_account", "ok:unfreeze_account", "ok:close_account", "ok:set_limit",
 		string(CodeAccountFrozen), string(CodeAccountClosed),
 		"ok:create_batch", "batch-rolled-back", "ok:increase_pending", "ok:extend_pending",
-		"balancing:ok", "balancing:cut", "balancing:no-room", "fx:ok", "fx:off-rate", "fx:reversed"} {
+		"balancing:ok", "balancing:cut", "balancing:no-room", "fx:ok", "fx:off-rate", "fx:reversed",
+		"chart:child", "chart:code-taken", "chart:type-mismatch", "rollup:overflow",
+		"ok:close_period", "dated:ok", "dated:adjusted", string(CodePeriodClosed)} {
 		if seen[want] == 0 {
 			t.Errorf("the workload never produced %q (saw %v)", want, seen)
 		}
@@ -1599,6 +1916,9 @@ func noteOutcome(seen map[string]int, c *Command, res mResult) {
 	if res.fx && c.Reverse != nil {
 		seen["fx:reversed"]++
 	}
+	for _, tag := range res.tags {
+		seen[tag]++
+	}
 }
 
 func opName(c *Command) string {
@@ -1625,6 +1945,8 @@ func opName(c *Command) string {
 		return "close_account"
 	case c.SetLimit != nil:
 		return "set_limit"
+	case c.ClosePeriod != nil:
+		return "close_period"
 	}
 	return "reverse"
 }
@@ -1897,7 +2219,7 @@ func compare(t *testing.T, round int, l *Ledger, m *model) {
 		if fmt.Sprint(got) != fmt.Sprint(want) || a.Version != ma.version {
 			t.Fatalf("round %d account %s: ledger %v v%d, model %v v%d", round, id, got, a.Version, want, ma.version)
 		}
-		if got, want := accountState(&a), ma.at(m.head); got != want {
+		if got, want := accountState(&a), m.accountAt(ma, m.head); got != want {
 			t.Fatalf("round %d account %s:\nledger %s\nmodel  %s", round, id, got, want)
 		}
 		// A point-in-time read: balance, version, status and limits as
@@ -1908,7 +2230,7 @@ func compare(t *testing.T, round int, l *Ledger, m *model) {
 			if err != nil {
 				t.Fatalf("round %d: %v", round, err)
 			}
-			if got, want := accountState(&a), ma.at(seq); got != want {
+			if got, want := accountState(&a), m.accountAt(ma, seq); got != want {
 				t.Fatalf("round %d account %s as of %d:\nledger %s\nmodel  %s", round, id, seq, got, want)
 			}
 		}
@@ -1930,6 +2252,12 @@ func compare(t *testing.T, round int, l *Ledger, m *model) {
 		}
 	}
 	if err := checkListings(l, m, rand.New(rand.NewSource(int64(round)<<20+int64(m.head)))); err != nil {
+		t.Fatalf("round %d: %v", round, err)
+	}
+	if err := checkRollups(l, m); err != nil {
+		t.Fatalf("round %d: %v", round, err)
+	}
+	if err := checkReports(l, m, rand.New(rand.NewSource(int64(round)<<24+int64(m.head)))); err != nil {
 		t.Fatalf("round %d: %v", round, err)
 	}
 	for id, mt := range m.xfers {

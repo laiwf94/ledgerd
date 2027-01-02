@@ -3225,7 +3225,18 @@ It also sends every richer transfer the API has:
   units off the rate, or through an account that is not an exchange
   account; and partial posts, increases and reversals of them with amounts
   scaled to keep the rate within rounding or miss it, amounts for only one
-  currency, and amounts that balance in sum but not in each currency.
+  currency, and amounts that balance in sum but not in each currency;
+- **the chart of accounts**: every run starts with a USD asset tree three
+  levels deep whose leaf is a contra account, a revenue and an expense
+  account. Half the accounts the workload opens get a
+  type, a code (some already taken), a parent (mostly one of the newest
+  accounts, so trees grow, sometimes in another currency, of another type
+  or not opened), and often no normal side, so the type implies it;
+- **dates and periods**: a quarter of single-phase transfers and
+  reversals give a value date, an effective time or both, from twelve days
+  back to three ahead, half of them with `next_open_period`; and now and
+  then `close_period` closes one to three more days from two weeks back,
+  or tries a day already closed or today.
 
 The model has its own rules for each: a batch runs its transfers in order
 and puts its maps and journal head back if one is refused, reporting the
@@ -3235,10 +3246,18 @@ as zero; an increase reserves more through the same line checks as a new
 hold and is refused on a balancing hold; an extension writes an entry with
 no lines and moves only the timeout; and a conversion is checked against
 its own `big.Rat` arithmetic and exponent table, not the ledger's
-`money` package. Returned and stored transfers are compared in full,
+`money` package. An account is placed by the model's own chart rules (a
+free code; a parent that exists, is open, is in the same currency and of
+the same type, and is less than eight levels deep; a type that implies
+the normal side), and a line on an account in a tree is checked against
+the roll-up of the account and of each ancestor, each summed afresh from
+the subtree's totals, so a posting that would overflow an ancestor is
+refused. The model dates each entry itself: refused with `period_closed`
+in a closed period, or moved to the first open day keeping the date it
+asked for. Returned and stored transfers are compared in full,
 including posting currencies, the rate and its source and quote time, the
 balancing record, the timeout, the list of entries with their sequence
-numbers and the reversals.
+numbers, the reversals and the dates.
 
 The order the writer chose is read back from the log (every operation carries
 an idempotency key, so even refusals are recorded), and a separate
@@ -3249,9 +3268,22 @@ account's history of totals, status changes and limit changes. After every
 round these must agree with the ledger:
 
 - every result code, every returned transfer and every returned account;
-- every account's balance, version, metadata, status and limits now, and
-  the same as of an earlier journal entry (a point-in-time read checked
-  against the model's histories), and its limit history;
+- every account's balance, version, metadata, status, limits, type, code,
+  parent, child count and roll-up now, and the same as of an earlier
+  journal entry (a point-in-time read checked against the model's
+  histories), and its limit history;
+- every roll-up equals the account's own totals plus its children's
+  roll-ups, all as the ledger returns them, and the model's sum of the
+  subtree;
+- the trial balance, the balance sheet and the income statement, for the
+  whole ledger and for three random queries a round (a period, sometimes
+  open-ended or backwards; a branch, sometimes of an account never opened;
+  a currency; an earlier entry; with and without zero accounts). Each
+  must equal, line for line in chart order and total for total, the
+  model's fold of its own journal by value date, with `big.Int` sums so
+  that a total past an int64 must be refused with `overflow`. Across the
+  whole ledger every currency must balance; and the trial balance of every
+  closed period must read the same at the entry it closed at as now;
 - every invariant;
 - per currency, across all accounts, debits posted equal credits posted and
   debits pending equal credits pending, summed from what the ledger

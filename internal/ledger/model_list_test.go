@@ -204,7 +204,7 @@ func checkListings(l *Ledger, m *model, r *rand.Rand) error {
 			return fmt.Errorf("accounts %+v: listed %d, model has %d (%v)", f, len(got), len(want), accountIDs(got))
 		}
 		for i := range got {
-			if g, w := accountState(&got[i]), want[i].at(m.head); g != w {
+			if g, w := accountState(&got[i]), m.accountAt(want[i], m.head); g != w {
 				return fmt.Errorf("accounts %+v item %d:\nlisted %s\nmodel  %s", f, i, g, w)
 			}
 		}
