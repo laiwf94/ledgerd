@@ -64,11 +64,22 @@ func TestPositionFollowsTheLog(t *testing.T) {
 	// A snapshot marker is a record.
 	l.Close()
 	l = openAt(t, dir, clock, func(o *Options) { o.SnapshotEvery = 1 })
+	// The writer may start with a snapshot of what recovery replayed; let
+	// it settle before counting from here.
+	if err := l.freshSnapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
 	at := check("reopened")
 	if _, err := l.Do(ctx, openAcct("fees", "USD", Credit), nil); err != nil {
 		t.Fatal(err)
 	}
-	waitSnapshots(l)
+	// Do returns before the writer reaches maybeSnapshot, and waiting on
+	// the idle token could make it skip. freshSnapshot marks the snapshot
+	// only if the writer has not, so the command is followed by exactly one
+	// marker, written before this returns.
+	if err := l.freshSnapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if p := check("a snapshot"); p != at+2 {
 		t.Fatalf("a command and its snapshot marker: position %d, want %d", p, at+2)
 	}
